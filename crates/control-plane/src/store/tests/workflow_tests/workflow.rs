@@ -1,0 +1,1358 @@
+//! Workflow store tests.
+
+use super::*;
+
+#[tokio::test]
+async fn rejects_invalid_dag_on_create() {
+    let s = temp_store().await;
+    let bad = vec![step("a", &["b"], WorkflowRole::Worker)];
+    assert!(s.create_workflow_template("x", &bad, &None).await.is_err());
+}
+#[tokio::test]
+async fn create_template_and_run_roundtrips() {
+    let s = temp_store().await;
+    let steps = vec![
+        step("a", &[], WorkflowRole::Architect),
+        step("b", &["a"], WorkflowRole::Worker),
+        step("c", &["a"], WorkflowRole::Verifier),
+    ];
+    let tpl = s
+        .create_workflow_template("build", &steps, &None)
+        .await
+        .unwrap();
+    assert!(tpl.id.starts_with("wft-"));
+    assert_eq!(tpl.steps.len(), 3);
+
+    let got = s.get_workflow_template(&tpl.id).await.unwrap().unwrap();
+    assert_eq!(got.steps.len(), 3);
+
+    let run = s
+        .create_workflow_run(&tpl.id, Some(r#"{"branch":"feat"}"#), None, None)
+        .await
+        .unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Pending);
+    assert_eq!(run.context.as_deref(), Some(r#"{"branch":"feat"}"#));
+
+    let run_got = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(run_got.id, run.id);
+
+    let steps_run = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(steps_run.len(), 3);
+    // Each step instance got one role-run; verify roles carried through.
+    let roles: Vec<_> = steps_run.iter().map(|x| x.role).collect();
+    assert!(roles.contains(&WorkflowRole::Architect));
+    assert!(roles.contains(&WorkflowRole::Worker));
+    assert!(roles.contains(&WorkflowRole::Verifier));
+
+    let all = s.list_workflow_runs(None, None).await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(
+        s.list_workflow_templates(None, None).await.unwrap().len(),
+        1
+    );
+}
+#[tokio::test]
+async fn unknown_template_rejected_on_run() {
+    let s = temp_store().await;
+    assert!(s
+        .create_workflow_run("wft-nope", None, None, None)
+        .await
+        .is_err());
+}
+#[tokio::test]
+async fn tick_activates_ready_step_and_is_idempotent() {
+    let s = temp_store().await;
+    // Single ready step (no deps) -> first tick spawns its task.
+    let tpl = s
+        .create_workflow_template("one", &[step("a", &[], WorkflowRole::Worker)], &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created.len(), 1);
+    let run_got = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(run_got.status, WorkflowRunStatus::Running);
+    let steps = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(steps[0].status, WorkflowStepStatus::Running);
+    assert!(steps[0].adapter.is_none() || steps[0].adapter.is_some());
+    // Second tick must not spawn another task (step already running).
+    let again = s.tick_workflow_run(&run.id).await.unwrap();
+    assert!(again.is_empty());
+}
+/// Plan 0.2 item 2.2: the background ticker and the complete_attempt
+// path can tick the same run concurrently. 20 simultaneous ticks must
+// still spawn exactly one task for the ready step (CAS, no duplicates).
+#[tokio::test]
+async fn concurrent_ticks_do_not_duplicate_step_tasks() {
+    let s = temp_store().await;
+    let tpl = s
+        .create_workflow_template("conc", &[step("a", &[], WorkflowRole::Worker)], &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..20 {
+        let st = s.clone();
+        let id = run.id.clone();
+        handles.push(tokio::spawn(async move { st.tick_workflow_run(&id).await }));
+    }
+    let mut spawned = 0usize;
+    for h in handles {
+        spawned += h.await.unwrap().unwrap().len();
+    }
+    assert_eq!(spawned, 1, "exactly one concurrent tick may spawn the step");
+    let steps = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(steps.len(), 1);
+    let task = s.step_task_id(&steps[0].id).await.unwrap();
+    assert!(task.is_some(), "step bound to exactly one task");
+}
+#[tokio::test]
+async fn retryable_step_retries_then_succeeds() {
+    let s = temp_store().await;
+    let steps = vec![agentgrid_common::WorkflowStep {
+        id: "a".into(),
+        prompt: "do a".into(),
+        depends_on: vec![],
+        role: WorkflowRole::Worker,
+        adapter: None,
+        requested_node_id: None,
+        base_commit: None,
+        retryable: Some(true),
+        max_attempts: Some(3),
+        expandable: None,
+    }];
+    let tpl = s
+        .create_workflow_template("retry", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 2,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+
+    // Tick -> first task.
+    let created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created.len(), 1);
+    // Assign + fail it; retryable step should respawn.
+    let a1 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a1.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a1.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 1,
+            commit_sha: None,
+            error_code: Some("agent_failed".into()),
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    let created2 = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created2.len(), 1, "retryable step must respawn a task");
+    let steps_run = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(steps_run[0].attempts, 1);
+    // Assign + succeed the retry.
+    let a2 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a2.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a2.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 0,
+            commit_sha: None,
+            error_code: None,
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let run_got = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(run_got.status, WorkflowRunStatus::Succeeded);
+}
+#[tokio::test]
+async fn integrator_failure_blocks_run_not_failed() {
+    let s = temp_store().await;
+    let steps = vec![step("a", &[], WorkflowRole::Integrator)];
+    let tpl = s
+        .create_workflow_template("integ", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 2,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+    let created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created.len(), 1);
+    let a1 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a1.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a1.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 1,
+            commit_sha: None,
+            error_code: Some("merge_conflict".into()),
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let steps_run = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(
+        steps_run[0].status,
+        WorkflowStepStatus::Blocked,
+        "integrator failure must block, not fail"
+    );
+    let run_got = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(
+        run_got.status,
+        WorkflowRunStatus::Blocked,
+        "run must be blocked, not failed"
+    );
+}
+#[tokio::test]
+async fn integrator_assignment_carries_upstream_worker_commits() {
+    // line 239: an integrator step's assignment lists the winning commit
+    // SHAs of its dependency steps under `upstream_commits` so the node can
+    // land them as an integration branch. Modeled end-to-end in the store:
+    // two parallel workers complete with commit SHAs, then tick activates
+    // the integrator step; `try_assign` must surface both SHAs.
+    let s = temp_store().await;
+    let steps = vec![
+        step("w1", &[], WorkflowRole::Worker),
+        step("w2", &[], WorkflowRole::Worker),
+        step("int", &["w1", "w2"], WorkflowRole::Integrator),
+    ];
+    let tpl = s
+        .create_workflow_template("int", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 4,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+
+    // activate w1 + w2.
+    let created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created.len(), 2, "both parallel workers activate");
+    let _ = created; // consume
+
+    // Complete worker 1 with a commit sha.
+    let a1 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a1.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a1.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 0,
+            commit_sha: Some("sha-worker-1".into()),
+            error_code: None,
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Complete worker 2 with a commit sha.
+    let a2 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a2.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a2.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 0,
+            commit_sha: Some("sha-worker-2".into()),
+            error_code: None,
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Workers done. status_by_id is updated as steps transition inside the
+    // loop (plan 534 fix), so ONE tick both advances the workers to
+    // Succeeded and activates the pending integrator whose deps are now met.
+    let act = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(act.len(), 1, "integrator activates after workers succeeded");
+
+    // try_assign the integrator task and confirm upstream_commits is set.
+    let int_a = s.try_assign("n1").await.unwrap().unwrap();
+    let mut got = int_a.upstream_commits.clone();
+    got.sort();
+    assert_eq!(
+        got,
+        vec!["sha-worker-1".to_string(), "sha-worker-2".to_string()],
+        "integrator carries upstream worker commit SHAs",
+    );
+    // Stage 8 / line 257: parallel task_ids are also surfaced so the node
+    // can fetch each worker's changes.patch artifact as a fallback when
+    // the SHA is not reachable via a shared Git remote.
+    assert_eq!(
+        int_a.upstream_commits.len(),
+        int_a.upstream_task_ids.len(),
+        "upstream_task_ids parallel to upstream_commits",
+    );
+    assert!(
+        !int_a.upstream_task_ids.is_empty(),
+        "integrator carries upstream worker task ids",
+    );
+}
+#[tokio::test]
+async fn verifier_assignment_carries_upstream_worker_commit_for_isolation() {
+    // line 240: an independent verifier step should start from the worker's
+    // commit (so it can review the change) but never see the worker's
+    // private transcripts. Modeling: verifier's `upstream_commits` carries
+    // the worker's winning SHA (cherry-pick lands the worker tree on the
+    // verifier's base) — the handoff block only references the SHA + summary,
+    // never the transcript, so isolation holds by construction.
+    let s = temp_store().await;
+    let steps = vec![
+        step("w1", &[], WorkflowRole::Worker),
+        step("ver", &["w1"], WorkflowRole::Verifier),
+    ];
+    let tpl = s
+        .create_workflow_template("v", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 2,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+
+    // Activate + complete the worker with a commit.
+    let _ = s.tick_workflow_run(&run.id).await.unwrap();
+    let a = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 0,
+            commit_sha: Some("sha-worker-1".into()),
+            error_code: None,
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    // One tick: worker -> Succeeded and verifier activates in the same pass
+    // (status_by_id updates in-loop, plan 534 fix).
+    let act = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(act.len(), 1, "verifier activates after worker succeeded");
+
+    let v = s.try_assign("n1").await.unwrap().unwrap();
+    assert_eq!(
+        v.upstream_commits,
+        vec!["sha-worker-1".to_string()],
+        "verifier carries the worker's winning commit SHA (no transcript)",
+    );
+    assert_eq!(
+        v.upstream_task_ids.len(),
+        1,
+        "verifier carries the upstream worker task id for patch fallback",
+    );
+}
+#[tokio::test]
+async fn retryable_step_exhausting_repair_budget_escalates_blocked() {
+    // Stage 13 repair escalation: a `retryable` step that exhausts its
+    // `max_attempts` escalates to a human (run `Blocked`) instead of
+    // hard-failing the run. A non-retryable worker still fails fast.
+    let s = temp_store().await;
+    let steps_retry = vec![agentgrid_common::WorkflowStep {
+        id: "a".into(),
+        prompt: "do a".into(),
+        depends_on: vec![],
+        role: WorkflowRole::Worker,
+        adapter: None,
+        requested_node_id: None,
+        base_commit: None,
+        retryable: Some(true),
+        max_attempts: Some(2),
+        expandable: None,
+    }];
+    let tpl = s
+        .create_workflow_template("rep", &steps_retry, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 2,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+
+    // attempt 1 -> fail
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let a1 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a1.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a1.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 1,
+            commit_sha: None,
+            error_code: Some("agent_failed".into()),
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    // attempt 2 -> fail (exhausts max_attempts=2)
+    let a2 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a2.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a2.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 1,
+            commit_sha: None,
+            error_code: Some("agent_failed".into()),
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    // Repair budget exhausted -> step Blocked (escalation), run Blocked.
+    let rs = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(rs[0].status, WorkflowStepStatus::Blocked, "escalation");
+    let after = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(
+        after.status,
+        WorkflowRunStatus::Blocked,
+        "escalation parks the run"
+    );
+
+    // Sanity: a non-retryable worker fails the run outright on the first
+    // attempt (fast fail).
+    let steps_hard = vec![agentgrid_common::WorkflowStep {
+        id: "h".into(),
+        prompt: "do h".into(),
+        depends_on: vec![],
+        role: WorkflowRole::Worker,
+        adapter: None,
+        requested_node_id: None,
+        base_commit: None,
+        retryable: Some(false),
+        max_attempts: Some(1),
+        expandable: None,
+    }];
+    let tpl2 = s
+        .create_workflow_template("hard", &steps_hard, &None)
+        .await
+        .unwrap();
+    let run2 = s
+        .create_workflow_run(&tpl2.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    s.tick_workflow_run(&run2.id).await.unwrap();
+    let b1 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&b1.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &b1.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 1,
+            commit_sha: None,
+            error_code: Some("agent_failed".into()),
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    s.tick_workflow_run(&run2.id).await.unwrap();
+    let rs2 = s.get_workflow_run_steps(&run2.id).await.unwrap();
+    assert_eq!(rs2[0].status, WorkflowStepStatus::Failed, "fast fail");
+    let after2 = s.get_workflow_run(&run2.id).await.unwrap().unwrap();
+    assert_eq!(after2.status, WorkflowRunStatus::Failed);
+}
+#[tokio::test]
+async fn approval_timeout_blocks_linked_step() {
+    let s = temp_store().await;
+    let steps = vec![step("a", &[], WorkflowRole::Architect)];
+    let tpl = s
+        .create_workflow_template("ap", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 2,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+    let _ = s.tick_workflow_run(&run.id).await.unwrap();
+    let a1 = s.try_assign("n1").await.unwrap().unwrap();
+    let steps_run = s.get_workflow_run_steps(&run.id).await.unwrap();
+    let step_id = steps_run[0].id.clone();
+    // Approval already expired, linked to the running step.
+    let _ = s
+        .create_approval(
+            &a1.task_id,
+            &a1.attempt_id,
+            None,
+            "run Bash",
+            -10,
+            Some(&step_id),
+            "step",
+        )
+        .await
+        .unwrap();
+    let n = s.tick_approval_expiry().await.unwrap();
+    assert_eq!(n, 1, "one approval should expire");
+    let steps_run = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(
+        steps_run[0].status,
+        WorkflowStepStatus::Blocked,
+        "timed-out approval must block the step, not hang"
+    );
+    let run_got = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(
+        run_got.status,
+        WorkflowRunStatus::Blocked,
+        "run must be blocked, not left hanging"
+    );
+}
+#[tokio::test]
+async fn worker_failure_still_fails_run() {
+    let s = temp_store().await;
+    let steps = vec![step("a", &[], WorkflowRole::Worker)];
+    let tpl = s
+        .create_workflow_template("w", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 2,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+    let created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created.len(), 1);
+    let a1 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a1.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a1.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 1,
+            commit_sha: None,
+            error_code: Some("agent_failed".into()),
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let steps_run = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(steps_run[0].status, WorkflowStepStatus::Failed);
+    let run_got = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(run_got.status, WorkflowRunStatus::Failed);
+}
+#[tokio::test]
+async fn workflow_run_projection_exposes_roles_nodes_verdicts() {
+    let s = temp_store().await;
+    let steps = vec![
+        step("arch", &[], WorkflowRole::Architect),
+        step("work", &["arch"], WorkflowRole::Worker),
+    ];
+    let tpl = s
+        .create_workflow_template("p", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 2,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+    let created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created.len(), 1);
+    let a1 = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&a1.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a1.attempt_id,
+        &agentgrid_common::CompleteAttemptRequest {
+            exit_code: 0,
+            commit_sha: None,
+            error_code: None,
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    // Tick until the worker (dependent on arch) is spawned.
+    for _ in 0..4 {
+        s.tick_workflow_run(&run.id).await.unwrap();
+    }
+
+    let proj = s
+        .get_workflow_run_projection(&run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(proj.steps.len(), 2);
+    let arch = proj.steps.iter().find(|x| x.step_id == "arch").unwrap();
+    assert_eq!(arch.role, WorkflowRole::Architect);
+    assert_eq!(arch.verdict, "succeeded");
+    assert_eq!(arch.node_id.as_deref(), Some("n1"));
+    assert!(arch.task_id.is_some());
+    // Stage 11.6: timing lands on transitions for the span waterfall.
+    assert!(arch.started_at.is_some(), "started_at set when step ran");
+    assert!(arch.finished_at.is_some(), "finished_at set on terminal");
+    let work = proj.steps.iter().find(|x| x.step_id == "work").unwrap();
+    assert_eq!(work.role, WorkflowRole::Worker);
+    assert!(work.task_id.is_some(), "worker task should be spawned");
+    assert_eq!(work.node_id, None, "worker not assigned yet");
+}
+#[tokio::test]
+async fn workflow_projection_surfaces_budget_snapshot_when_template_has_budget() {
+    // Stage 13 Loop Engineering: a projection of a run whose template
+    // declares a budget carries a `BudgetSnapshot` with the observable
+    // usage and a breach once a ceiling is exceeded. A template with no
+    // budget yields no snapshot.
+    let s = temp_store().await;
+    let steps = vec![step("a", &[], WorkflowRole::Worker)];
+    // No budget -> snapshot is None.
+    let tpl_none = s
+        .create_workflow_template("nobud", &steps, &None)
+        .await
+        .unwrap();
+    let run_none = s
+        .create_workflow_run(&tpl_none.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    let proj_none = s
+        .get_workflow_run_projection(&run_none.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(proj_none.budget.is_none(), "no budget => no snapshot");
+
+    // With max_rounds = 0 the first tick starts the single root step
+    // (rounds pre-checked at 0), and the second tick breaches.
+    let budget = WorkflowBudget {
+        max_rounds: Some(0),
+        ..Default::default()
+    };
+    let tpl = s
+        .create_workflow_template("looped", &steps, &Some(budget))
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    // Snapshot mid-run before the breach fires: no breach yet.
+    let mid = s
+        .get_workflow_run_projection(&run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let snap = mid.budget.expect("budget template -> snapshot present");
+    assert_eq!(snap.limits.max_rounds, Some(0));
+    assert_eq!(snap.usage.rounds, 1, "one task started => rounds=1");
+    // Rounds=1 > 0 => breach.
+    assert!(snap.breach.is_some(), "rounds 1 > 0 must breach");
+    assert_eq!(snap.breach.as_ref().unwrap().field, "max_rounds");
+    // Tick again parks the run Blocked (enforcement path).
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let after = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(after.status, WorkflowRunStatus::Blocked);
+}
+/// Competitor-gap feature (GitHub write-back): create + show round-trips
+/// the new task columns (and the assignment carries them to the node).
+#[tokio::test]
+async fn github_writeback_fields_round_trip() {
+    let s = temp_store().await;
+    let (token, _) = s.create_enrollment_token().await.unwrap();
+    let node = EnrollRequest {
+        token,
+        name: "gh-node".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 2,
+        agent_version: "test".into(),
+        protocol_version: None,
+        permission_interception: "wrapper".into(),
+        public_key: None,
+    };
+    let node_id = s.enroll_node(&node).await.unwrap().expect("enroll").node_id;
+    let view = s
+        .create_task(&CreateTaskRequest {
+            prompt: "push me".into(),
+            repository: String::new(),
+            adapter: "mock".into(),
+            requested_node_id: None,
+            timeout_secs: None,
+            validation_command: None,
+            base_commit: None,
+            parent_acp_session_id: None,
+            security_profile: None,
+            network_mode: None,
+            group_id: None,
+            agent_id: None,
+            consensus_group_id: None,
+            consensus_member: None,
+            opencode_override: None,
+            github_push: true,
+            github_repo: Some("acme/demo".into()),
+            github_issue: Some(7),
+            github_base_ref: Some("develop".into()),
+            github_create: false,
+            max_attempts: 1,
+            retry_on_node_loss: None,
+            consensus_mode: None,
+            review_of: None,
+            max_tokens: None,
+            max_cost_cents: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.github_repo.as_deref(), Some("acme/demo"));
+    assert_eq!(view.github_issue, Some(7));
+
+    // show_task echoes the same columns.
+    let shown = s.show_task(&view.id).await.unwrap().unwrap();
+    assert_eq!(shown.github_repo.as_deref(), Some("acme/demo"));
+    assert_eq!(shown.github_issue, Some(7));
+    assert_eq!(shown.github_base_ref.as_deref(), Some("develop"));
+
+    // The assignment ships the metadata to the node.
+    let a = s.try_assign(&node_id).await.unwrap().unwrap();
+    assert!(a.github_push);
+    assert_eq!(a.github_repo.as_deref(), Some("acme/demo"));
+    assert_eq!(a.github_issue, Some(7));
+    assert_eq!(a.github_base_ref.as_deref(), Some("develop"));
+}
+#[tokio::test]
+async fn cancel_workflow_run_cancels_steps_and_tasks() {
+    let s = temp_store().await;
+    let steps = vec![WorkflowStep {
+        id: "a".into(),
+        prompt: "do".into(),
+        depends_on: vec![],
+        role: WorkflowRole::Worker,
+        adapter: None,
+        requested_node_id: None,
+        base_commit: None,
+        retryable: None,
+        max_attempts: None,
+        expandable: None,
+    }];
+    let t = s
+        .create_workflow_template("t", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&t.id, None, None, None)
+        .await
+        .unwrap();
+    // Link the step to a queued task, then cancel the whole run.
+    let task_id = "task-x";
+    sqlx::query(
+        "INSERT INTO tasks (id, repository, prompt, adapter, status, created_at, timeout_secs) \
+         VALUES (?, '', 'p', 'mock', 'queued', ?, 60)",
+    )
+    .bind(task_id)
+    .bind(now_iso())
+    .execute(&s.pool)
+    .await
+    .unwrap();
+    let step_run_id: String = sqlx::query_scalar("SELECT id FROM workflow_steps WHERE run_id = ?")
+        .bind(&run.id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO role_runs (id, step_run_id, task_id, role, created_at) VALUES (?, ?, ?, 'Worker', ?)")
+        .bind(Uuid::new_v4().to_string())
+        .bind(&step_run_id)
+        .bind(task_id)
+        .bind(now_iso())
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert!(s.cancel_workflow_run(&run.id).await.unwrap());
+    let run_status: String = sqlx::query_scalar("SELECT status FROM workflow_runs WHERE id = ?")
+        .bind(&run.id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(run_status, "cancelled");
+    let step_status: String = sqlx::query_scalar("SELECT status FROM workflow_steps WHERE id = ?")
+        .bind(&step_run_id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(step_status, "cancelled");
+    let task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?")
+        .bind(task_id)
+        .fetch_one(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(task_status, "cancelled");
+    // Already terminal: cancelling again is a no-op.
+    assert!(!s.cancel_workflow_run(&run.id).await.unwrap());
+}
+#[tokio::test]
+async fn acp_session_resume_links_conversation_turns() {
+    // Stage 11.5: a finished turn's acp_session_id should be the parent of
+    // the next turn's task assignment, so the agent resumes instead of
+    // re-reading the transcript.
+    let s = temp_store().await;
+    let (token, _) = s.create_enrollment_token().await.unwrap();
+    let node = EnrollRequest {
+        token,
+        name: "n".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec![String::new()],
+        max_concurrency: 2,
+        agent_version: "test".into(),
+        protocol_version: None,
+        permission_interception: "wrapper".into(),
+        public_key: None,
+    };
+    let node_id = s.enroll_node(&node).await.unwrap().expect("enroll").node_id;
+
+    let conv = s.create_conversation("mock", "").await.unwrap();
+
+    // Turn 1: a task with no resume parent.
+    let t1 = s
+        .create_task(&CreateTaskRequest {
+            prompt: "hello".into(),
+            repository: String::new(),
+            adapter: "mock".into(),
+            requested_node_id: None,
+            timeout_secs: Some(60),
+            validation_command: None,
+            base_commit: None,
+            parent_acp_session_id: None,
+            security_profile: None,
+            network_mode: None,
+            group_id: None,
+            agent_id: None,
+            consensus_group_id: None,
+            consensus_member: None,
+            opencode_override: None,
+            github_push: false,
+            github_repo: None,
+            github_issue: None,
+            github_base_ref: None,
+            github_create: false,
+            max_attempts: 1,
+            retry_on_node_loss: None,
+            consensus_mode: None,
+            review_of: None,
+            max_tokens: None,
+            max_cost_cents: None,
+        })
+        .await
+        .unwrap();
+    s.append_conversation_message(&conv.id, "user", "hello", Some(&t1.id))
+        .await
+        .unwrap();
+    let a1 = s.try_assign(&node_id).await.unwrap().expect("assign t1");
+    assert_eq!(a1.parent_acp_session_id, None, "first turn has no parent");
+    // Before completion, there is no resumable session.
+    assert_eq!(
+        s.last_conversation_acp_session(&conv.id).await.unwrap(),
+        None
+    );
+    s.ack_attempt(&a1.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &a1.attempt_id,
+        &CompleteAttemptRequest {
+            exit_code: 0,
+            commit_sha: None,
+            error_code: None,
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: Some("sess-1".into()),
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    // After completion, the session is resumable.
+    assert_eq!(
+        s.last_conversation_acp_session(&conv.id).await.unwrap(),
+        Some("sess-1".to_string())
+    );
+
+    // Turn 2: the API handler would set parent = the resumable session.
+    let parent = s.last_conversation_acp_session(&conv.id).await.unwrap();
+    let t2 = s
+        .create_task(&CreateTaskRequest {
+            prompt: "again".into(),
+            repository: String::new(),
+            adapter: "mock".into(),
+            requested_node_id: None,
+            timeout_secs: Some(60),
+            validation_command: None,
+            base_commit: None,
+            parent_acp_session_id: parent,
+            security_profile: None,
+            network_mode: None,
+            group_id: None,
+            agent_id: None,
+            consensus_group_id: None,
+            consensus_member: None,
+            opencode_override: None,
+            github_push: false,
+            github_repo: None,
+            github_issue: None,
+            github_base_ref: None,
+            github_create: false,
+            max_attempts: 1,
+            retry_on_node_loss: None,
+            consensus_mode: None,
+            review_of: None,
+            max_tokens: None,
+            max_cost_cents: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        s.show_task(&t2.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .parent_acp_session_id,
+        Some("sess-1".to_string())
+    );
+    let a2 = s.try_assign(&node_id).await.unwrap().expect("assign t2");
+    assert_eq!(
+        a2.parent_acp_session_id.as_deref(),
+        Some("sess-1"),
+        "assignment carries the resume parent"
+    );
+}
+#[tokio::test]
+async fn conversation_append_allocates_unique_seq_under_concurrency() {
+    // Hardening P2 item 21: concurrent appends to the same conversation
+    // must each get a distinct, gap-free sequence. The per-message seq is
+    // now allocated atomically by a single INSERT ... (SELECT MAX+1), with
+    // a UNIQUE(conversation_id, seq) index backstopping the invariant.
+    let s = temp_store().await;
+    let conv = s.create_conversation("mock", "").await.unwrap();
+    const N: usize = 32;
+    let mut handles = Vec::with_capacity(N);
+    for i in 0..N {
+        let s = s.clone();
+        let id = conv.id.clone();
+        handles.push(tokio::spawn(async move {
+            s.append_conversation_message(&id, "user", &format!("m{i}"), None)
+                .await
+                .unwrap()
+        }));
+    }
+    let mut seqs = Vec::with_capacity(N);
+    for h in handles {
+        seqs.push(h.await.unwrap());
+    }
+    // Each append returned a distinct seq in 1..=N.
+    seqs.sort_unstable();
+    let expected: Vec<i64> = (1..=N as i64).collect();
+    assert_eq!(seqs, expected, "sequences must be unique and gap-free");
+    // And the persisted rows agree with the returned seqs.
+    let msgs = s
+        .list_conversation_messages(&conv.id, 0, 1000)
+        .await
+        .unwrap();
+    let persisted: Vec<i64> = msgs.iter().map(|m| m.seq).collect();
+    assert_eq!(persisted, expected);
+}
+#[tokio::test]
+async fn conversation_messages_pagination_works() {
+    // Hardening P2 item 20: cursor pagination for conversation messages.
+    let s = temp_store().await;
+    let conv = s.create_conversation("mock", "").await.unwrap();
+    for i in 1..=10 {
+        s.append_conversation_message(&conv.id, "user", &format!("msg{i}"), None)
+            .await
+            .unwrap();
+    }
+    // First page: after_seq=0, limit=3
+    let page1 = s.list_conversation_messages(&conv.id, 0, 3).await.unwrap();
+    assert_eq!(page1.len(), 3);
+    assert_eq!(page1[0].seq, 1);
+    assert_eq!(page1[2].seq, 3);
+    // Second page: after_seq=3, limit=3
+    let page2 = s.list_conversation_messages(&conv.id, 3, 3).await.unwrap();
+    assert_eq!(page2.len(), 3);
+    assert_eq!(page2[0].seq, 4);
+    assert_eq!(page2[2].seq, 6);
+    // Third page: after_seq=6, limit=3
+    let page3 = s.list_conversation_messages(&conv.id, 6, 3).await.unwrap();
+    assert_eq!(page3.len(), 3);
+    assert_eq!(page3[0].seq, 7);
+    assert_eq!(page3[2].seq, 9);
+    // Fourth page: after_seq=9, limit=3 (only 1 remaining)
+    let page4 = s.list_conversation_messages(&conv.id, 9, 3).await.unwrap();
+    assert_eq!(page4.len(), 1);
+    assert_eq!(page4[0].seq, 10);
+    // After end: after_seq=10, limit=3
+    let page5 = s.list_conversation_messages(&conv.id, 10, 3).await.unwrap();
+    assert_eq!(page5.len(), 0);
+    // Limit clamping: limit=0 -> 1, limit=2000 -> 1000
+    let clamped = s.list_conversation_messages(&conv.id, 0, 0).await.unwrap();
+    assert_eq!(clamped.len(), 1);
+    let clamped2 = s
+        .list_conversation_messages(&conv.id, 0, 2000)
+        .await
+        .unwrap();
+    assert_eq!(clamped2.len(), 10);
+}
+#[tokio::test]
+async fn budget_enforcement_parks_run_blocked_on_rounds_breach() {
+    // Stage 13 Loop Engineering: a template with `max_rounds = 0` allows
+    // zero step starts past the budget. The first tick starts both root
+    // steps (both ready, no deps); the next tick's pre-check then finds
+    // rounds >= 1 > 0 => breach => run `Blocked`, and a further tick stays
+    // Blocked (terminal-until-approval).
+    let s = temp_store().await;
+    let steps = vec![
+        step("a", &[], WorkflowRole::Worker),
+        step("b", &[], WorkflowRole::Worker),
+    ];
+    let budget = WorkflowBudget {
+        max_rounds: Some(0),
+        ..Default::default()
+    };
+    let tpl = s
+        .create_workflow_template("looped", &steps, &Some(budget))
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, None, None)
+        .await
+        .unwrap();
+    // First tick: runsatе both root steps (no deps). Rounds is 0 at the
+    // pre-check (nothing past Pending yet), so no breach this tick.
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let s1 = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(
+        s1.status,
+        WorkflowRunStatus::Running,
+        "first tick starts steps; budget not yet breached"
+    );
+    let started = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(
+        started
+            .iter()
+            .filter(|s| s.status == WorkflowStepStatus::Running)
+            .count(),
+        2,
+        "both root steps started on the first tick"
+    );
+
+    // Second tick pre-checks the budget: two steps past Pending =>
+    // rounds=2 > 0 => breach => run Blocked.
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let s2 = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(
+        s2.status,
+        WorkflowRunStatus::Blocked,
+        "budget breach parks Blocked"
+    );
+    let after = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|s| s.status == WorkflowStepStatus::Running)
+            .count(),
+        2,
+        "started steps remain Running; no further activity on the blocked run"
+    );
+    // A further tick stays Blocked (terminal-until-approval).
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let s3 = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(s3.status, WorkflowRunStatus::Blocked);
+}
+#[tokio::test]
+async fn circuit_breaker_trips_on_repeated_step_to_step_handoffs() {
+    // Stage 13: a tight ping-pong of step->step handoffs with the same
+    // (from, to) pair trips the repeated-handoffs circuit breaker. A
+    // broadcast to `*` resets the streak (a step-succeeded broadcast to all
+    // downstream steps is a healthy flow, not a solo ping-pong).
+    let s = temp_store().await;
+    let steps = vec![
+        step("a", &[], WorkflowRole::Worker),
+        step("b", &[], WorkflowRole::Worker),
+    ];
+    let budget = WorkflowBudget {
+        max_repeated_handoffs: Some(2),
+        ..Default::default()
+    };
+    let tpl = s
+        .create_workflow_template("looped", &steps, &Some(budget))
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, None, None)
+        .await
+        .unwrap();
+    // a->b, a->b (streak 2) then broadcast a->* (streak reset, still 2).
+    for _ in 0..2 {
+        s.emit_workflow_message(
+            &run.id,
+            "a",
+            "b",
+            agentgrid_common::AgentMessageKind::Output,
+            "out",
+        )
+        .await
+        .unwrap();
+    }
+    s.emit_workflow_message(
+        &run.id,
+        "a",
+        "*",
+        agentgrid_common::AgentMessageKind::Output,
+        "broadcast",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        s.workflow_repeated_handoffs(&run.id).await.unwrap(),
+        2,
+        "streak is the longest consecutive same-pair run; broadcast resets"
+    );
+    // The check uses `>` (not `>=`), so streak=2 vs limit=2 is fine. Keep
+    // going to streak 3 to trip the breaker (3 > 2).
+    for _ in 0..3 {
+        s.emit_workflow_message(
+            &run.id,
+            "a",
+            "b",
+            agentgrid_common::AgentMessageKind::Output,
+            "out",
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        s.workflow_repeated_handoffs(&run.id).await.unwrap(),
+        3,
+        "streak grows past the breaker threshold"
+    );
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let after = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(
+        after.status,
+        WorkflowRunStatus::Blocked,
+        "repeated-handoffs breaker trips -> Blocked"
+    );
+}
+#[tokio::test]
+async fn parallel_ready_steps_of_same_repo_activate_in_one_tick() {
+    // Stage 7.2: two independent (no deps) worker steps pointing at the
+    // same repository must be activated in a single tick — both get tasks
+    // queued (later run as independent worktrees under the per-repo lock).
+    // The push does NOT serialize the steps: each gets its own task_id and
+    // both are `Running`.
+    let s = temp_store().await;
+    let steps = vec![
+        step("a", &[], WorkflowRole::Worker),
+        step("b", &[], WorkflowRole::Worker),
+    ];
+    let tpl = s
+        .create_workflow_template("par", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, Some("repo-x"), None, None)
+        .await
+        .unwrap();
+    let created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created.len(), 2, "both root steps activate in one tick");
+    let st = s.get_workflow_run_steps(&run.id).await.unwrap();
+    let running: Vec<_> = st
+        .iter()
+        .filter(|x| x.status == WorkflowStepStatus::Running)
+        .collect();
+    assert_eq!(running.len(), 2, "both steps Running");
+    // Each step has a distinct task_id (one worktree per step later).
+    let mut tasks = std::collections::HashSet::new();
+    for r in &running {
+        let t = s.step_task_id(&r.id).await.unwrap().unwrap();
+        assert!(tasks.insert(t), "distinct task per parallel step");
+    }
+    assert_eq!(tasks.len(), 2, "two distinct task ids");
+}
+#[tokio::test]
+async fn upsert_discovered_skills_defaults_untrusted_and_preserves_operator_decision() {
+    // Stage 9.2: a heartbeat that reports a new skill lands it as
+    // untrusted; a second heartbeat does not duplicate or flip trust; an
+    // operator decision (trusted) survives subsequent discovery.
+    let s = temp_store().await;
+    // Fresh skill -> untrusted discovery row.
+    s.upsert_discovered_skills(&[("git-helper".into(), "user".into())])
+        .await
+        .unwrap();
+    let v = s.get_skill_trust("git-helper", "user").await.unwrap();
+    assert!(!v.trusted, "freshly discovered defaults untrusted");
+    // Idempotent: a second heartbeat with the same discovery changes nothing.
+    s.upsert_discovered_skills(&[("git-helper".into(), "user".into())])
+        .await
+        .unwrap();
+    let v = s.get_skill_trust("git-helper", "user").await.unwrap();
+    assert!(!v.trusted);
+    // Operator trusts it; a later discovery must NOT revert trust.
+    s.set_skill_trust("git-helper", "user", true, "alice")
+        .await
+        .unwrap();
+    s.upsert_discovered_skills(&[("git-helper".into(), "user".into())])
+        .await
+        .unwrap();
+    let v = s.get_skill_trust("git-helper", "user").await.unwrap();
+    assert!(v.trusted, "operator decision preserved across discovery");
+    assert_eq!(v.decided_by.as_deref(), Some("alice"));
+    // Empty discovery is a cheap no-op (does not error).
+    s.upsert_discovered_skills(&[]).await.unwrap();
+}
