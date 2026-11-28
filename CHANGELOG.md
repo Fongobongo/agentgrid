@@ -296,6 +296,12 @@
 
 ### Changed
 
+- **Relay listener supports TLS and optional mTLS.** `AGENTGRID_RELAY_TLS_CERT`
+  + `_KEY` (or `--tls-cert`/`--tls-key` on `agentgrid-cp-edge`) terminate TLS;
+  `AGENTGRID_RELAY_TLS_CLIENT_CA` requires a client certificate. Half-configured
+  TLS fails at startup and a TLS relay must be announced as `https://`. Without
+  TLS the old trusted-segment/WireGuard rule still applies.
+
 - **Hot-path env reads became typed config.** The control plane parses its
   capacity/health knobs once when the store opens and uses them on every
   assignment and eligibility query; the node parses heartbeat thresholds once

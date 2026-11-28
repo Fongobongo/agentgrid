@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use agentgrid_edge::{serve, Edge, EdgeConfig, HaUpstream, Upstream};
+use agentgrid_edge::{serve, Edge, EdgeConfig, HaUpstream, TlsConfig, Upstream};
 
 #[derive(Parser)]
 #[command(name = "agentgrid-cp-edge", version, about)]
@@ -43,6 +43,15 @@ struct Args {
     /// expected to sit behind the operator's own network policy.
     #[arg(long, env = "AGENTGRID_EDGE_ALLOW")]
     allow: Option<String>,
+    /// PEM certificate chain for TLS termination. Requires --tls-key.
+    #[arg(long, env = "AGENTGRID_EDGE_TLS_CERT")]
+    tls_cert: Option<String>,
+    /// PEM private key for TLS termination. Requires --tls-cert.
+    #[arg(long, env = "AGENTGRID_EDGE_TLS_KEY")]
+    tls_key: Option<String>,
+    /// PEM client CA. When set, peers must present a certificate signed by it.
+    #[arg(long, env = "AGENTGRID_EDGE_TLS_CLIENT_CA")]
+    tls_client_ca: Option<String>,
 }
 
 #[tokio::main]
@@ -80,6 +89,11 @@ async fn main() -> anyhow::Result<()> {
         // restriction exists for the node-hosted relay, which carries a peer's
         // `/v1/node/` traffic and nothing else.
         allowed_paths: vec![],
+        tls: TlsConfig::from_paths(
+            args.tls_cert.as_deref(),
+            args.tls_key.as_deref(),
+            args.tls_client_ca.as_deref(),
+        )?,
     })?;
     let listen: std::net::SocketAddr = args.listen.parse()?;
     let listener = tokio::net::TcpListener::bind(listen).await?;

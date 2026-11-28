@@ -144,11 +144,13 @@ refusals, and a non-loopback listen **refuses to start** without
 `AGENTGRID_RELAY_ALLOW` (`relay.rs:262`). A loopback listener without an
 allow-list logs a warning.
 
-The listener itself is still plain HTTP. Node credentials and any JWT a client
-sends over the relay cross the peer link in clear text. `docs/runbook-transport.md`
-and `docs/agent-ops.md` state that the peer→relay leg requires WireGuard, an
-ssh tunnel or a trusted network segment. To close natively: TLS/mTLS on the
-relay listener.
+The listener now supports native TLS and optional mTLS. Set
+`AGENTGRID_RELAY_TLS_CERT` + `AGENTGRID_RELAY_TLS_KEY` (or the edge binary's
+`--tls-cert`/`--tls-key`) to terminate TLS; add `AGENTGRID_RELAY_TLS_CLIENT_CA`
+to require a peer certificate signed by that CA. A half-configured pair is a
+startup error, and a TLS relay must be announced as `https://`. Without TLS the
+historical rule still applies: WireGuard, an ssh tunnel or a trusted network
+segment (`docs/runbook-transport.md`).
 
 ### R4 (finding 13): sync HA has no client idempotency or group commit
 

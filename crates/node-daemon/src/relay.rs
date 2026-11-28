@@ -67,6 +67,12 @@ pub const DEFAULT_MAX_HOPS: u32 = 3;
 /// `AGENTGRID_RELAY_LISTEN` — the address the relay binds.
 pub const LISTEN_ENV: &str = "AGENTGRID_RELAY_LISTEN";
 
+/// PEM certificate/key for relay TLS termination (both required).
+pub const TLS_CERT_ENV: &str = "AGENTGRID_RELAY_TLS_CERT";
+pub const TLS_KEY_ENV: &str = "AGENTGRID_RELAY_TLS_KEY";
+/// Optional PEM client CA: when set, peers must present a signed certificate.
+pub const TLS_CLIENT_CA_ENV: &str = "AGENTGRID_RELAY_TLS_CLIENT_CA";
+
 /// `AGENTGRID_RELAY_ADVERTISE` — the address peers should dial.
 pub const ADVERTISE_ENV: &str = "AGENTGRID_RELAY_ADVERTISE";
 
@@ -369,16 +375,34 @@ pub async fn start(cfg: &Config, relay: RelayConfig) -> Result<()> {
              on this host can use it"
         );
     }
-    // The peer → relay hop is plain HTTP, so a node credential crosses it in
-    // clear text. The relay cannot fix that by itself: it would have to
-    // terminate TLS with a certificate the peer's control-plane client
-    // verifies, and that client trusts the system roots only. The honest
-    // answer is the layer below — see docs/runbook-transport.md.
-    tracing::warn!(
-        listen = %relay.listen,
-        "peer relay carries node credentials over plain HTTP: run it on a trusted segment \
-         or inside WireGuard / an ssh tunnel (docs/runbook-transport.md, \"Relay transport\")"
-    );
+    let tls = agentgrid_edge::TlsConfig::from_paths(
+        std::env::var(TLS_CERT_ENV).ok().as_deref(),
+        std::env::var(TLS_KEY_ENV).ok().as_deref(),
+        std::env::var(TLS_CLIENT_CA_ENV).ok().as_deref(),
+    )
+    .with_context(|| format!("{TLS_CERT_ENV}/{TLS_KEY_ENV}/{TLS_CLIENT_CA_ENV}"))?;
+    if tls.is_some() {
+        if let Some(announce) = &relay.announce {
+            if announce.starts_with("http://") {
+                anyhow::bail!(
+                    "a TLS relay must be announced as https:// (got {announce}); \
+                     set AGENTGRID_RELAY_ADVERTISE=https://<host>:{}",
+                    relay.listen.port()
+                );
+            }
+        }
+        tracing::info!(
+            listen = %relay.listen,
+            mtls = tls.as_ref().is_some_and(|t| t.client_ca.is_some()),
+            "peer relay terminates TLS"
+        );
+    } else {
+        tracing::warn!(
+            listen = %relay.listen,
+            "peer relay carries node credentials over plain HTTP: run it on a trusted segment, \
+             inside WireGuard / an ssh tunnel, or set {TLS_CERT_ENV}/{TLS_KEY_ENV} for TLS"
+        );
+    }
     match &relay.announce {
         Some(url) => tracing::info!(
             listen = %relay.listen,
@@ -416,6 +440,7 @@ pub async fn start(cfg: &Config, relay: RelayConfig) -> Result<()> {
         // The trailing slash matters: `/v1/nodes` is the admin node list and
         // must not match.
         allowed_paths: vec!["/v1/node/".to_string()],
+        tls,
     })?;
     let listener = tokio::net::TcpListener::bind(relay.listen)
         .await

@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
+use axum::extract::connect_info::Connected;
 use axum::extract::ws::{
     CloseFrame as ClientClose, Message as ClientMessage, WebSocket, WebSocketUpgrade,
 };
@@ -35,6 +36,7 @@ use axum::http::{header, HeaderMap, HeaderName, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use axum::serve::IncomingStream;
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
@@ -73,6 +75,41 @@ pub struct HaUpstream {
     pub token: String,
 }
 
+/// TLS termination for the relay/edge listener. `client_ca` turns on mTLS:
+/// peers must present a certificate signed by that CA. Without it the
+/// listener uses ordinary server-side TLS.
+#[derive(Clone, Debug)]
+pub struct TlsConfig {
+    pub cert: std::path::PathBuf,
+    pub key: std::path::PathBuf,
+    pub client_ca: Option<std::path::PathBuf>,
+}
+
+impl TlsConfig {
+    /// `None` when neither side configured anything; a half-configured pair is
+    /// a startup error instead of a silently plaintext listener.
+    pub fn from_paths(
+        cert: Option<&str>,
+        key: Option<&str>,
+        client_ca: Option<&str>,
+    ) -> anyhow::Result<Option<Self>> {
+        match (cert, key) {
+            (None, None) => {
+                if client_ca.is_some() {
+                    anyhow::bail!("a client CA requires a TLS certificate and key");
+                }
+                Ok(None)
+            }
+            (Some(cert), Some(key)) => Ok(Some(Self {
+                cert: std::path::PathBuf::from(cert),
+                key: std::path::PathBuf::from(key),
+                client_ca: client_ca.map(std::path::PathBuf::from),
+            })),
+            _ => anyhow::bail!("TLS certificate and key must be set together"),
+        }
+    }
+}
+
 /// Everything needed to build a forwarder.
 pub struct EdgeConfig {
     pub upstream: Upstream,
@@ -107,6 +144,9 @@ pub struct EdgeConfig {
     /// relay host that is itself compromised can read every peer credential
     /// that crosses it. [`crate::relay`] sets this to `/v1/node/`.
     pub allowed_paths: Vec<String>,
+    /// Optional TLS termination. `None` keeps the historical plaintext
+    /// listener; peers must then be on a trusted segment (WireGuard/ssh).
+    pub tls: Option<TlsConfig>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +177,7 @@ pub struct Edge {
     allowed_sources: Vec<Cidr>,
     max_hops: Option<u32>,
     allowed_paths: Vec<String>,
+    tls: Option<TlsConfig>,
     /// Only used by [`Upstream::Ha`]; the fixed variant has nothing to cache.
     leader: tokio::sync::RwLock<Option<CachedLeader>>,
     metrics: Metrics,
@@ -178,6 +219,7 @@ impl Edge {
             allowed_sources: cfg.allowed_sources,
             max_hops: cfg.max_hops,
             allowed_paths: cfg.allowed_paths,
+            tls: cfg.tls,
             leader: tokio::sync::RwLock::new(None),
             metrics: Metrics::default(),
         }))
@@ -356,16 +398,113 @@ pub fn app(edge: Arc<Edge>) -> Router {
         .layer(middleware::from_fn_with_state(hops, guard_hops))
 }
 
+/// rustls-backed listener. A failed handshake is logged and skipped: a peer
+/// presenting a bogus certificate must not take the whole relay down.
+struct TlsListener {
+    tcp: tokio::net::TcpListener,
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl axum::serve::Listener for TlsListener {
+    type Io = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            match self.tcp.accept().await {
+                Ok((stream, addr)) => match self.acceptor.accept(stream).await {
+                    Ok(tls) => return (tls, addr),
+                    Err(e) => tracing::warn!(%addr, error = %e, "relay TLS handshake failed"),
+                },
+                Err(e) => {
+                    tracing::error!(error = %e, "relay accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.tcp.local_addr()
+    }
+}
+
+fn tls_acceptor(cfg: &TlsConfig) -> anyhow::Result<tokio_rustls::TlsAcceptor> {
+    use rustls::pki_types::pem::PemObject;
+    let certs = rustls::pki_types::CertificateDer::pem_file_iter(&cfg.cert)
+        .map_err(|e| anyhow::anyhow!("read relay TLS cert {}: {e}", cfg.cert.display()))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let key = rustls::pki_types::PrivateKeyDer::pem_file_iter(&cfg.key)
+        .map_err(|e| anyhow::anyhow!("read relay TLS key {}: {e}", cfg.key.display()))?
+        .next()
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("no private key in {}", cfg.key.display()))?;
+    let builder = rustls::ServerConfig::builder();
+    let config = match &cfg.client_ca {
+        Some(path) => {
+            let mut roots = rustls::RootCertStore::empty();
+            for cert in rustls::pki_types::CertificateDer::pem_file_iter(path)
+                .map_err(|e| anyhow::anyhow!("read relay client CA {}: {e}", path.display()))?
+            {
+                roots.add(cert?)?;
+            }
+            let verifier =
+                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots)).build()?;
+            builder
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(certs, key)?
+        }
+        None => builder.with_no_client_auth().with_single_cert(certs, key)?,
+    };
+    Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
 pub async fn serve(edge: Arc<Edge>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
     let listen = listener.local_addr()?;
-    let app = app(edge);
-    tracing::info!(%listen, "forwarder listening");
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await?;
+    let app = app(edge.clone());
+    let service = app.into_make_service_with_connect_info::<PeerAddr>();
+    match &edge.tls {
+        Some(tls) => {
+            let acceptor = tls_acceptor(tls)?;
+            tracing::info!(%listen, mtls = tls.client_ca.is_some(), "relay listening with TLS");
+            axum::serve(
+                TlsListener {
+                    tcp: listener,
+                    acceptor,
+                },
+                service,
+            )
+            .await?;
+        }
+        None => {
+            tracing::info!(%listen, "forwarder listening");
+            axum::serve(listener, service).await?;
+        }
+    }
     Ok(())
+}
+
+/// Direct peer address. Wrapped so `Connected` can be implemented for both
+/// listeners (axum only provides it for the plain `TcpListener`).
+#[derive(Clone, Copy, Debug)]
+struct PeerAddr(SocketAddr);
+
+impl std::fmt::Display for PeerAddr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<'a> Connected<IncomingStream<'a, tokio::net::TcpListener>> for PeerAddr {
+    fn connect_info(stream: IncomingStream<'a, tokio::net::TcpListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
+impl<'a> Connected<IncomingStream<'a, TlsListener>> for PeerAddr {
+    fn connect_info(stream: IncomingStream<'a, TlsListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
 }
 
 /// The count already on the request, or 0.
@@ -396,11 +535,11 @@ fn next_hop(seen: Option<&str>, max: u32) -> Result<u32, u32> {
 /// Reject peers outside `allowed_sources` before any body is read.
 async fn guard_sources(
     State(state): State<Arc<Edge>>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    ConnectInfo(addr): ConnectInfo<PeerAddr>,
     req: Request,
     next: Next,
 ) -> Response {
-    if state.source_allowed(addr.ip()) {
+    if state.source_allowed(addr.0.ip()) {
         return next.run(req).await;
     }
     state
@@ -966,6 +1105,7 @@ mod tests {
             allowed_sources: vec![],
             max_hops: None,
             allowed_paths: vec![],
+            tls: None,
         })
         .expect("edge")
     }
@@ -980,6 +1120,7 @@ mod tests {
             allowed_sources: vec![],
             max_hops: None,
             allowed_paths: vec![],
+            tls: None,
         })
         .expect("relay")
     }
@@ -1100,6 +1241,7 @@ mod tests {
             allowed_sources: vec![],
             max_hops,
             allowed_paths: vec![],
+            tls: None,
         })
         .expect("relay")
     }
@@ -1193,6 +1335,7 @@ mod tests {
             allowed_sources: vec![],
             max_hops: Some(3),
             allowed_paths: vec!["/v1/node/".to_string()],
+            tls: None,
         })
         .expect("relay");
         let base = start_forwarder(Arc::clone(&edge)).await;
@@ -1302,6 +1445,7 @@ mod tests {
             allowed_sources: vec![],
             max_hops: Some(3),
             allowed_paths: vec!["/v1/node/".to_string()],
+            tls: None,
         })
         .expect("relay");
         let base = start_forwarder(Arc::clone(&edge)).await;
@@ -1346,6 +1490,7 @@ mod tests {
                 allowed_sources: vec![],
                 max_hops: None,
                 allowed_paths: vec![bad.to_string()],
+                tls: None,
             })
             .err()
             .expect("a prefix without a trailing slash must not build an edge");
@@ -1623,6 +1768,7 @@ mod tests {
             allowed_sources: vec![],
             max_hops: None,
             allowed_paths: vec![],
+            tls: None,
         })
         .expect("relay");
 
@@ -1685,6 +1831,7 @@ mod tests {
             allowed_sources: vec![Cidr::parse("10.0.0.0/8").unwrap()],
             max_hops: None,
             allowed_paths: vec![],
+            tls: None,
         })
         .expect("relay");
         assert!(closed.source_allowed("10.9.9.9".parse().unwrap()));
@@ -1702,5 +1849,20 @@ mod tests {
         // A typo in one entry must fail the whole list rather than silently
         // widening or narrowing who may use the relay.
         assert!(parse_allowlist(Some("10.0.0.0/8,10.0.0.0/99")).is_err());
+    }
+
+    #[test]
+    fn tls_config_is_all_or_nothing() {
+        assert!(TlsConfig::from_paths(None, None, None).unwrap().is_none());
+        assert!(TlsConfig::from_paths(Some("cert.pem"), None, None).is_err());
+        assert!(TlsConfig::from_paths(None, Some("key.pem"), None).is_err());
+        assert!(TlsConfig::from_paths(None, None, Some("ca.pem")).is_err());
+        let mtls = TlsConfig::from_paths(Some("cert.pem"), Some("key.pem"), Some("ca.pem"))
+            .unwrap()
+            .expect("mTLS config");
+        assert!(mtls.client_ca.is_some());
+        // A half-configured listener must never silently fall back to
+        // plaintext, and missing files fail at startup rather than per beat.
+        assert!(tls_acceptor(&mtls).is_err());
     }
 }

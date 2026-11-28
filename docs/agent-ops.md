@@ -351,8 +351,10 @@ what `ag nodes ls` shows in `RELAY` and what `--via` resolves to.
 way into the control plane, and an unlisted one is a way in for every host that
 can reach the port. A loopback listen is the exception (ssh tunnel, sidecar).
 The relay also carries **`/v1/node/` only** — the rest of the API answers `404`
-there, so the port is not a second front door. See "Relay transport" in
-`docs/runbook-transport.md` for the encryption requirement below the relay.
+there, so the port is not a second front door. TLS/mTLS is native: set
+`AGENTGRID_RELAY_TLS_CERT`/`_KEY` and optionally `_CLIENT_CA`, then advertise the
+relay as `https://`. Without TLS, see "Relay transport" in
+`docs/runbook-transport.md` for the required encryption below the relay.
 
 Every refusal is deliberate:
 
