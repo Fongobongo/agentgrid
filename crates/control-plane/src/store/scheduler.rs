@@ -197,10 +197,7 @@ impl Store {
         // (heartbeat) already degrades the node; this is the control-plane's
         // own ceiling. Env `AGENTGRID_DISK_CRITICAL_MB` (default 512 MiB).
         {
-            let crit_mb = std::env::var("AGENTGRID_DISK_CRITICAL_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(512);
+            let crit_mb = self.limits.critical_disk_mb;
             let free = self.free_bytes() / (1024 * 1024);
             if crit_mb > 0 && free < crit_mb {
                 tracing::warn!(
@@ -272,9 +269,7 @@ impl Store {
         // floor covering an LLM stream + adapter + git worktree.
         // Env `AGENTGRID_CAPACITY_PRESSURE=0` disables the gate — test rigs
         // and tiny dev machines may need to bypass it; production keeps it on.
-        let gate_on = std::env::var("AGENTGRID_CAPACITY_PRESSURE")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let gate_on = self.limits.capacity_pressure;
         if gate_on {
             let active_rss: i64 = node.try_get("active_rss_mib").unwrap_or(0);
             let max_rss: i64 = node.try_get("max_rss_mib").unwrap_or(1024);
@@ -326,10 +321,7 @@ impl Store {
             } else {
                 node.try_get("mem_available_mb").unwrap_or(0)
             };
-            let min_free_mb: i64 = std::env::var("AGENTGRID_MIN_FREE_MEM_MB")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(1024);
+            let min_free_mb: i64 = self.limits.min_free_mem_mb as i64;
             if mem_avail > 0 && mem_avail < min_free_mb {
                 let _ = tx.rollback().await;
                 tracing::info!(
@@ -346,10 +338,7 @@ impl Store {
         // work (git clone + worktree would fail midway). 0 = unknown -> admit.
         {
             let disk_mb: i64 = node.try_get("free_disk_mb").unwrap_or(0);
-            let min_disk_mb: i64 = std::env::var("AGENTGRID_MIN_FREE_DISK_MB")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2048);
+            let min_disk_mb: i64 = self.limits.min_free_disk_mb as i64;
             if disk_mb > 0 && disk_mb < min_disk_mb {
                 let _ = tx.rollback().await;
                 tracing::info!(node_id, disk_mb, min_disk_mb, "rejected_due_to_low_disk");
@@ -364,14 +353,8 @@ impl Store {
         // an already saturated host. Negative/zero threshold disables.
         {
             let load: f64 = node.try_get("load_avg").unwrap_or(0.0);
-            let cpus: f64 = std::env::var("AGENTGRID_CPUS_PER_NODE")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.0);
-            let max_per_cpu: f64 = std::env::var("AGENTGRID_MAX_LOAD_PER_CPU")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(2.0);
+            let cpus: f64 = self.limits.cpus_per_node;
+            let max_per_cpu: f64 = self.limits.max_load_per_cpu;
             if max_per_cpu > 0.0 && load > 0.0 {
                 // Per-node CPU count wins when the operator pinned it;
                 // otherwise the node's own cpu count (reported alongside
@@ -469,6 +452,7 @@ impl Store {
                 security_profile.as_deref(),
                 network_mode.as_deref(),
                 repo_reqs.get(&repository).and_then(|o| o.as_ref()),
+                &self.limits,
             )
             .is_empty()
             {
@@ -862,6 +846,7 @@ impl Store {
                 security_profile.as_deref(),
                 network_mode.as_deref(),
                 repo_requirements.as_ref(),
+                &self.limits,
             );
             if avoid_blocked && avoided.as_deref() == Some(n.id.as_str()) {
                 reasons.push(

@@ -58,9 +58,67 @@ const ACK_DEADLINE_SECS: i64 = 30;
 /// Hardening P0 item 9: server-side page size cap for `GET /v1/tasks/{id}/events`.
 const DEFAULT_EVENT_PAGE: u64 = 1000;
 
+/// Operator knobs that used to be re-read from the process environment on
+/// every assignment (and on every eligibility query). Parsed once when the
+/// store opens: a bad value falls back to the same default it used to, but
+/// the fallback is now deterministic for the lifetime of the store.
+#[derive(Clone, Debug)]
+pub(crate) struct StoreLimits {
+    pub(crate) critical_disk_mb: u64,
+    pub(crate) capacity_pressure: bool,
+    pub(crate) min_free_mem_mb: u64,
+    pub(crate) min_free_disk_mb: u64,
+    pub(crate) cpus_per_node: f64,
+    pub(crate) max_load_per_cpu: f64,
+}
+
+impl Default for StoreLimits {
+    fn default() -> Self {
+        Self {
+            critical_disk_mb: 512,
+            capacity_pressure: true,
+            min_free_mem_mb: 1024,
+            min_free_disk_mb: 2048,
+            cpus_per_node: 0.0,
+            max_load_per_cpu: 2.0,
+        }
+    }
+}
+
+impl StoreLimits {
+    fn from_env() -> Self {
+        let defaults = Self::default();
+        let u64_env = |name: &str, fallback: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(fallback)
+        };
+        let f64_env = |name: &str, fallback: f64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(fallback)
+        };
+        Self {
+            critical_disk_mb: u64_env("AGENTGRID_DISK_CRITICAL_MB", defaults.critical_disk_mb),
+            capacity_pressure: std::env::var("AGENTGRID_CAPACITY_PRESSURE")
+                .map(|v| v != "0")
+                .unwrap_or(defaults.capacity_pressure),
+            min_free_mem_mb: u64_env("AGENTGRID_MIN_FREE_MEM_MB", defaults.min_free_mem_mb),
+            min_free_disk_mb: u64_env("AGENTGRID_MIN_FREE_DISK_MB", defaults.min_free_disk_mb),
+            cpus_per_node: f64_env("AGENTGRID_CPUS_PER_NODE", defaults.cpus_per_node),
+            max_load_per_cpu: f64_env("AGENTGRID_MAX_LOAD_PER_CPU", defaults.max_load_per_cpu),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub pool: SqlitePool,
+    /// Capacity/health thresholds, parsed once at open (hot-path env reads
+    /// used to happen on every assignment and every eligibility query).
+    limits: std::sync::Arc<StoreLimits>,
     /// Database file path (metrics, HA snapshots, in-place restore).
     db_path: std::path::PathBuf,
     artifact_root: std::path::PathBuf,
@@ -660,6 +718,7 @@ impl Store {
         let _ = std::fs::create_dir_all(&artifact_root);
         Ok(Self {
             pool,
+            limits: std::sync::Arc::new(StoreLimits::from_env()),
             db_path: std::path::PathBuf::from(db_path),
             artifact_root,
             ha_gate,
@@ -1168,6 +1227,7 @@ fn node_ineligibility(
     security_profile: Option<&str>,
     task_network_mode: Option<&str>,
     repo_requirements: Option<&agentgrid_common::RepoRequirements>,
+    limits: &StoreLimits,
 ) -> Vec<String> {
     let mut reasons = Vec::new();
     if node.status != NodeStatus::Online {
@@ -1193,20 +1253,14 @@ fn node_ineligibility(
     } else {
         node.mem_available_mb
     };
-    let min_mem: u64 = std::env::var("AGENTGRID_MIN_FREE_MEM_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1024);
+    let min_mem: u64 = limits.min_free_mem_mb;
     if node_free_mem > 0 && node_free_mem < min_mem {
         reasons.push(format!(
             "low host memory ({} MiB free < {} MiB)",
             node_free_mem, min_mem
         ));
     }
-    let min_disk: u64 = std::env::var("AGENTGRID_MIN_FREE_DISK_MB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2048);
+    let min_disk: u64 = limits.min_free_disk_mb;
     if node.free_disk_mb > 0 && node.free_disk_mb < min_disk {
         reasons.push(format!(
             "low disk on workspace root ({} MiB free < {} MiB)",
@@ -1238,10 +1292,7 @@ fn node_ineligibility(
     // AGENTGRID_MAX_LOAD_PER_CPU (default 2.0) is visible pressure. cpu_count
     // 0 = legacy node -> assume 1 CPU (conservative: a busy single-core
     // host shows up instead of silently queueing more work).
-    let max_per_cpu: f64 = std::env::var("AGENTGRID_MAX_LOAD_PER_CPU")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2.0);
+    let max_per_cpu: f64 = limits.max_load_per_cpu;
     if max_per_cpu > 0.0 && node.load_avg > 0.0 {
         let cpus = if node.cpu_count > 0 {
             node.cpu_count

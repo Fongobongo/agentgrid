@@ -225,6 +225,52 @@ impl PressureState {
     }
 }
 
+/// Operator knobs for the heartbeat loop, parsed once at startup. They used
+/// to be re-read from the process environment on every beat (and the sandbox
+/// limit flags three times per beat), which made a long-running node's
+/// advertised policy depend on ambient env changes.
+#[derive(Clone, Debug)]
+struct HeartbeatConfig {
+    min_free_disk_mb: u64,
+    hard_disk_low_mb: u64,
+    max_load_per_cpu: f64,
+    max_rss_mib: u64,
+    reserved_mem_mb: u64,
+    sandbox_limits_configured: bool,
+    no_jitter: bool,
+    home: Option<std::path::PathBuf>,
+}
+
+impl HeartbeatConfig {
+    fn from_env() -> Self {
+        let u64_env = |name: &str, fallback: u64| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(fallback)
+        };
+        Self {
+            min_free_disk_mb: u64_env("AGENTGRID_MIN_FREE_DISK_MB", 5120),
+            hard_disk_low_mb: u64_env("AGENTGRID_DISK_LOW_MB", 1024),
+            max_load_per_cpu: std::env::var("AGENTGRID_MAX_LOAD_PER_CPU")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2.0),
+            max_rss_mib: u64_env("AGENTGRID_MAX_RSS_MIB", 0),
+            reserved_mem_mb: u64_env("AGENTGRID_RESERVED_MEM_MB", 256),
+            sandbox_limits_configured: [
+                "AGENTGRID_SANDBOX_PIDS_LIMIT",
+                "AGENTGRID_SANDBOX_MEMORY",
+                "AGENTGRID_SANDBOX_CPUS",
+            ]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some()),
+            no_jitter: std::env::var_os("AGENTGRID_HEARTBEAT_NO_JITTER").is_some(),
+            home: std::env::var_os("HOME").map(std::path::PathBuf::from),
+        }
+    }
+}
+
 /// loop: a connect/timeout marks the current proxy dead and the next beat
 /// is sent over a rebuilt client against the next pool entry.
 pub fn spawn_heartbeat(
@@ -233,6 +279,7 @@ pub fn spawn_heartbeat(
     sem: Arc<Semaphore>,
     mk_client: Option<std::sync::Arc<dyn Fn() -> Client + Send + Sync>>,
 ) {
+    let limits = HeartbeatConfig::from_env();
     tokio::spawn(async move {
         let mut client = client;
         // Plan 6.10: cheap per-beat pseudo-random roll for the interval
@@ -277,17 +324,11 @@ pub fn spawn_heartbeat(
             // node; 5 consecutive good beats restore it). One-off spikes are
             // absorbed instead of flapping the fleet.
             let free_disk = read_free_disk_mb(&cfg.workspace_root);
-            let min_disk_mb = std::env::var("AGENTGRID_MIN_FREE_DISK_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(5120);
+            let min_disk_mb = limits.min_free_disk_mb;
             let disk_bad = free_disk > 0 && free_disk < min_disk_mb;
             let load = read_load_avg();
             let cpu_count = read_cpu_count().max(1);
-            let max_load_per_cpu = std::env::var("AGENTGRID_MAX_LOAD_PER_CPU")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
-                .unwrap_or(2.0);
+            let max_load_per_cpu = limits.max_load_per_cpu;
             let load_bad = max_load_per_cpu > 0.0
                 && load > 0.0
                 && load / f64::from(cpu_count) > max_load_per_cpu;
@@ -306,10 +347,7 @@ pub fn spawn_heartbeat(
             // The old single-beat disk floor (AGENTGRID_DISK_LOW_MB) remains
             // as an immediate hard stop for a nearly-full disk — that one
             // must not wait for hysteresis (the next clone would ENOSPC).
-            let hard_disk_low_mb = std::env::var("AGENTGRID_DISK_LOW_MB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(1024);
+            let hard_disk_low_mb = limits.hard_disk_low_mb;
             let hard_disk_low = free_disk > 0 && free_disk < hard_disk_low_mb;
             if hard_disk_low {
                 tracing::warn!(
@@ -328,7 +366,7 @@ pub fn spawn_heartbeat(
             };
 
             // Collect discovered skills (best-effort, never blocks heartbeat).
-            let hb_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let hb_home = limits.home.clone();
             let hb_roots =
                 agentgrid_skills::standard_roots(&cfg.workspace_root, hb_home.as_deref());
             let hb_discovered = agentgrid_skills::discover(&hb_roots).0;
@@ -349,10 +387,7 @@ pub fn spawn_heartbeat(
             // own ceiling (`AGENTGRID_MAX_RSS_MIB`, MiB) so a small host
             // (Termux 256, RPi 512) can lower the gate instead of being let
             // through into OOM. 0 = unset → CP keeps its row value.
-            let max_rss_mib = std::env::var("AGENTGRID_MAX_RSS_MIB")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(0);
+            let max_rss_mib = limits.max_rss_mib;
             // Outbox/artifact scans are synchronous disk I/O; keep them off
             // the runtime.
             let hb_outbox_root = cfg.outbox_root.clone();
@@ -411,12 +446,7 @@ pub fn spawn_heartbeat(
                 // Plan 6.10: report MemAvailable minus the operator-reserved
                 // slice (default 256 MiB for the OS + daemons) as the memory
                 // the scheduler may hand to new attempts. Saturates at 0.
-                free_memory_mb: read_mem_available_mb().saturating_sub(
-                    std::env::var("AGENTGRID_RESERVED_MEM_MB")
-                        .ok()
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(256),
-                ),
+                free_memory_mb: read_mem_available_mb().saturating_sub(limits.reserved_mem_mb),
                 free_disk_mb: free_disk,
                 mem_available_mb: read_mem_available_mb(),
                 active_attempts: active,
@@ -470,9 +500,7 @@ pub fn spawn_heartbeat(
                 enforced_limits: match cfg.sandbox {
                     sandbox::SandboxKind::Docker => {
                         sandbox::effective_egress_isolated(cfg.sandbox, &cfg.network_mode)
-                            && (std::env::var("AGENTGRID_SANDBOX_PIDS_LIMIT").is_ok()
-                                || std::env::var("AGENTGRID_SANDBOX_MEMORY").is_ok()
-                                || std::env::var("AGENTGRID_SANDBOX_CPUS").is_ok())
+                            && limits.sandbox_limits_configured
                     }
                     // Plan 6.11: a systemd scope enforces kernel-side limits
                     // whenever any ceiling is configured (env knob or profile
@@ -480,11 +508,7 @@ pub fn spawn_heartbeat(
                     // the honest node-wide signal). Egress is NOT isolated by
                     // a scope (no network namespace) — enforced_limits only
                     // claims resource limits, same field as docker.
-                    sandbox::SandboxKind::Systemd => {
-                        std::env::var("AGENTGRID_SANDBOX_PIDS_LIMIT").is_ok()
-                            || std::env::var("AGENTGRID_SANDBOX_MEMORY").is_ok()
-                            || std::env::var("AGENTGRID_SANDBOX_CPUS").is_ok()
-                    }
+                    sandbox::SandboxKind::Systemd => limits.sandbox_limits_configured,
                     sandbox::SandboxKind::None => false,
                     // ADR 0022: bwrap unshares the mount/pid/net/ipc
                     // namespaces but has no cgroup knobs, so no resource
@@ -628,7 +652,7 @@ pub fn spawn_heartbeat(
             roll_state ^= roll_state >> 7;
             roll_state ^= roll_state << 17;
             let roll = (roll_state % 1_000_000) as f64 / 1_000_000.0;
-            let interval = if std::env::var_os("AGENTGRID_HEARTBEAT_NO_JITTER").is_some() {
+            let interval = if limits.no_jitter {
                 cfg.heartbeat_secs
             } else {
                 jittered_interval(cfg.heartbeat_secs, roll)

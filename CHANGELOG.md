@@ -296,6 +296,12 @@
 
 ### Changed
 
+- **Hot-path env reads became typed config.** The control plane parses its
+  capacity/health knobs once when the store opens and uses them on every
+  assignment and eligibility query; the node parses heartbeat thresholds once
+  at spawn instead of re-reading them (and the sandbox limit flags three
+  times) on every beat. Values and defaults are unchanged.
+
 - **CLI and DTO monoliths split into modules.** `cli/main.rs` now holds only
   the entry point and exit-code mapping; clap arguments live in `args.rs` and
   command handlers in `commands.rs`. `common/lib.rs` is a facade that
