@@ -491,7 +491,7 @@ pub fn is_safe_artifact_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
-#[path = "store/tests.rs"]
+#[path = "store/tests/mod.rs"]
 mod store_tests;
 fn sha256_hex(s: &str) -> String {
     agentgrid_common::sha256_hex(s.as_bytes())

@@ -1,0 +1,1149 @@
+#![allow(unused_imports)]
+
+//! Workflow schedules, runs, step projections, and the background ticker
+//! (Stage 6 / 8 / 14). Extracted from `store.rs`.
+
+use super::{
+    from_snake, iso_to_unix, now_iso, page_limit, parse_autonomy_level, role_str_status,
+    schedule_from_row, unix_to_iso, workflow_budget_from_col, KEYSET_ORDER, KEYSET_PREDICATE,
+};
+use crate::Store;
+use agentgrid_common::{
+    CreateTaskRequest, TaskStatus, WorkflowBudget, WorkflowRole, WorkflowRun, WorkflowRunStatus,
+    WorkflowSchedule, WorkflowScheduleCreate, WorkflowStep, WorkflowStepRun, WorkflowStepStatus,
+    WorkflowTemplate,
+};
+use anyhow::Result;
+use sqlx::Row;
+use uuid::Uuid;
+
+impl Store {
+    /// Instantiate a template into a run. Creates one step instance per
+    /// template step and one role-run per step (for its declared role).
+    pub async fn create_workflow_run(
+        &self,
+        template_id: &str,
+        context: Option<&str>,
+        repository: Option<&str>,
+        base_commit: Option<&str>,
+    ) -> Result<WorkflowRun> {
+        self.create_workflow_run_full(
+            template_id,
+            &agentgrid_common::CreateWorkflowRunRequest {
+                context: context.map(|s| s.to_string()),
+                repository: repository.map(|s| s.to_string()),
+                base_commit: base_commit.map(|s| s.to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Full version: project-assembly run options (auto-approve, GitHub
+    /// target) ride along. The routes handler passes the request body
+    /// straight through.
+    pub async fn create_workflow_run_full(
+        &self,
+        template_id: &str,
+        req: &agentgrid_common::CreateWorkflowRunRequest,
+    ) -> Result<WorkflowRun> {
+        agentgrid_common::validate_github_refs(
+            req.github_push,
+            req.github_repo.as_deref(),
+            req.github_issue,
+            req.github_create,
+        )
+        .map_err(|e| anyhow::anyhow!("invalid run github target: {e}"))?;
+        let tpl = self
+            .get_workflow_template(template_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unknown workflow template {template_id}"))?;
+        let run_id = format!("wfr-{}", Uuid::new_v4());
+        let created_at = now_iso();
+        let mut tx = self.write_txn().await?;
+        sqlx::query(
+        "INSERT INTO workflow_runs (id, template_id, status, context, repository, base_commit, auto_approve_plan, github_push, github_repo, github_issue, github_create, created_at, finished_at) \
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+    )
+    .bind(&run_id)
+    .bind(template_id)
+    .bind(req.context.as_deref())
+    .bind(req.repository.as_deref())
+    .bind(req.base_commit.as_deref())
+    .bind(req.auto_approve_plan)
+    .bind(req.github_push)
+    .bind(req.github_repo.as_deref())
+    .bind(req.github_issue)
+    .bind(req.github_create)
+    .bind(&created_at)
+    .execute(&mut *tx)
+    .await?;
+        for step in &tpl.steps {
+            let step_run_id = format!("wfs-{}", Uuid::new_v4());
+            let depends_json = serde_json::to_string(&step.depends_on)?;
+            sqlx::query(
+            "INSERT INTO workflow_steps \
+             (id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
+        )
+        .bind(&step_run_id)
+        .bind(&run_id)
+        .bind(&step.id)
+        .bind(&step.prompt)
+        .bind(&depends_json)
+        .bind(role_str_status(step.role))
+        .bind(&step.adapter)
+        .bind(step.requested_node_id.as_deref())
+        .bind(step.base_commit.as_deref())
+        .bind(step.retryable.map(|b| if b { 1i64 } else { 0 }))
+        .bind(step.max_attempts.map(|m| m as i64))
+        .bind(0i64)
+        .bind(&created_at)
+        .bind(step.expandable.map(|b| if b { 1i64 } else { 0 }))
+        .execute(&mut *tx)
+        .await?;
+            let role_run_id = format!("wrr-{}", Uuid::new_v4());
+            sqlx::query(
+                "INSERT INTO role_runs (id, step_run_id, role, task_id, status, created_at) \
+             VALUES (?, ?, ?, NULL, 'pending', ?)",
+            )
+            .bind(&role_run_id)
+            .bind(&step_run_id)
+            .bind(role_str_status(step.role))
+            .bind(&created_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(WorkflowRun {
+            id: run_id,
+            template_id: template_id.to_string(),
+            status: WorkflowRunStatus::Pending,
+            created_at,
+            finished_at: None,
+            context: req.context.clone(),
+            repository: req.repository.clone(),
+            base_commit: req.base_commit.clone(),
+            auto_approve_plan: req.auto_approve_plan,
+            github_push: req.github_push,
+            github_repo: req.github_repo.clone(),
+            github_issue: req.github_issue,
+            github_create: req.github_create,
+            assembly: false,
+            adapter: None,
+        })
+    }
+
+    /// One-button assembly (`POST /v1/assembly`): build an ephemeral template
+    /// (one expandable architect step carrying the composed goal prompt),
+    /// start a run marked `assembly`, and return it. The usual machinery
+    /// carries it from there: ticks activate the architect, its plan pauses
+    /// `PlanReady` (or auto-expands), approval appends the collector, workers
+    /// fan out, the collector merges, write-back publishes.
+    pub async fn create_assembly_run(
+        &self,
+        req: &agentgrid_common::AssemblyRequest,
+        prompt_limit: usize,
+    ) -> Result<WorkflowRun> {
+        if req.goal.trim().is_empty() {
+            anyhow::bail!("goal must not be empty");
+        }
+        if req.goal.len() > prompt_limit {
+            anyhow::bail!("goal exceeds prompt limit");
+        }
+        agentgrid_common::validate_github_refs(
+            req.github_push,
+            req.github_repo.as_deref(),
+            req.github_issue,
+            req.github_create,
+        )
+        .map_err(|e| anyhow::anyhow!("invalid assembly github target: {e}"))?;
+        let adapter = req.adapter.clone().unwrap_or_else(|| "mock".to_string());
+        let arch = agentgrid_common::WorkflowStep {
+            id: "arch".into(),
+            prompt: agentgrid_common::assembly_architect_prompt(&req.goal, &adapter),
+            depends_on: vec![],
+            role: agentgrid_common::WorkflowRole::Architect,
+            adapter: Some(adapter.clone()),
+            requested_node_id: None,
+            base_commit: req.base_commit.clone(),
+            retryable: None,
+            max_attempts: None,
+            expandable: Some(true),
+        };
+        let tpl = self
+            .create_workflow_template(
+                &format!("assembly-{}", &Uuid::new_v4().to_string()[..8]),
+                &[arch],
+                &if req.auto_approve_plan && req.budget.is_none() {
+                    Some(agentgrid_common::default_assembly_budget())
+                } else {
+                    req.budget.clone()
+                },
+            )
+            .await?;
+        let run = self
+            .create_workflow_run_full(
+                &tpl.id,
+                &agentgrid_common::CreateWorkflowRunRequest {
+                    context: req.context.clone(),
+                    repository: req.repository.clone(),
+                    base_commit: req.base_commit.clone(),
+                    auto_approve_plan: req.auto_approve_plan,
+                    github_push: req.github_push,
+                    github_repo: req.github_repo.clone(),
+                    github_issue: req.github_issue,
+                    github_create: req.github_create,
+                },
+            )
+            .await?;
+        self.write_one(
+            sqlx::query("UPDATE workflow_runs SET assembly = 1, adapter = ? WHERE id = ?")
+                .bind(&adapter)
+                .bind(&run.id),
+        )
+        .await?;
+        Ok(WorkflowRun {
+            assembly: true,
+            adapter: Some(adapter),
+            ..run
+        })
+    }
+
+    pub async fn get_workflow_run(&self, id: &str) -> Result<Option<WorkflowRun>> {
+        let row = sqlx::query(
+        "SELECT id, template_id, status, context, repository, base_commit, auto_approve_plan, github_push, github_repo, github_issue, github_create, assembly, adapter, created_at, finished_at \
+         FROM workflow_runs WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&self.pool)
+    .await?;
+        Ok(row.map(|r| WorkflowRun {
+            id: r.try_get("id").unwrap_or_default(),
+            template_id: r.try_get("template_id").unwrap_or_default(),
+            status: from_snake(&r.try_get::<String, _>("status").unwrap_or_default())
+                .unwrap_or(WorkflowRunStatus::Pending),
+            created_at: r.try_get("created_at").unwrap_or_default(),
+            finished_at: r.try_get("finished_at").ok(),
+            context: r.try_get("context").ok(),
+            repository: r.try_get("repository").ok(),
+            base_commit: r
+                .try_get::<Option<String>, _>("base_commit")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty()),
+            auto_approve_plan: r
+                .try_get::<bool, _>("auto_approve_plan")
+                .unwrap_or_default(),
+            github_push: r.try_get::<bool, _>("github_push").unwrap_or_default(),
+            github_repo: r.try_get::<Option<String>, _>("github_repo").ok().flatten(),
+            github_issue: r.try_get::<Option<i64>, _>("github_issue").ok().flatten(),
+            github_create: r.try_get::<bool, _>("github_create").unwrap_or_default(),
+            assembly: r.try_get::<bool, _>("assembly").unwrap_or_default(),
+            adapter: r
+                .try_get::<Option<String>, _>("adapter")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty()),
+        }))
+    }
+
+    /// Hardening P2 item 20: list workflow runs with optional keyset cursor
+    /// (`after` = `(created_at, id)` — rows strictly after it) and a server
+    /// page cap. Stable `(created_at, id)` order.
+    pub async fn list_workflow_runs(
+        &self,
+        after: Option<(String, String)>,
+        limit: Option<u64>,
+    ) -> Result<Vec<WorkflowRun>> {
+        let limit = page_limit(limit);
+        let mut sql = String::from(
+        "SELECT id, template_id, status, context, repository, base_commit, auto_approve_plan, github_push, github_repo, github_issue, github_create, assembly, adapter, created_at, finished_at \
+         FROM workflow_runs WHERE 1=1",
+    );
+        if after.is_some() {
+            sql.push_str(KEYSET_PREDICATE);
+        }
+        sql.push_str(KEYSET_ORDER);
+        // audited: clauses are compile-time constants; values are bound
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
+        if let Some((created_at, id)) = &after {
+            q = q.bind(created_at).bind(created_at).bind(id);
+        }
+        let rows = q.bind(limit).fetch_all(&self.pool).await?;
+        Ok(rows
+            .iter()
+            .map(|r| WorkflowRun {
+                id: r.try_get("id").unwrap_or_default(),
+                template_id: r.try_get("template_id").unwrap_or_default(),
+                status: from_snake(&r.try_get::<String, _>("status").unwrap_or_default())
+                    .unwrap_or(WorkflowRunStatus::Pending),
+                created_at: r.try_get("created_at").unwrap_or_default(),
+                finished_at: r.try_get("finished_at").ok(),
+                context: r.try_get("context").ok(),
+                repository: r.try_get("repository").ok(),
+                base_commit: r
+                    .try_get::<Option<String>, _>("base_commit")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty()),
+                auto_approve_plan: r
+                    .try_get::<bool, _>("auto_approve_plan")
+                    .unwrap_or_default(),
+                github_push: r.try_get::<bool, _>("github_push").unwrap_or_default(),
+                github_repo: r.try_get::<Option<String>, _>("github_repo").ok().flatten(),
+                github_issue: r.try_get::<Option<i64>, _>("github_issue").ok().flatten(),
+                github_create: r.try_get::<bool, _>("github_create").unwrap_or_default(),
+                assembly: r.try_get::<bool, _>("assembly").unwrap_or_default(),
+                adapter: r
+                    .try_get::<Option<String>, _>("adapter")
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty()),
+            })
+            .collect())
+    }
+
+    /// Stage 8 / line 487: ids of workflow runs in the `Running` status — the
+    /// background workflow tick re-advances these each interval so a CP
+    /// restart (or a node completing a step task out-of-band) does not leave a
+    /// step hung in `Running` forever.
+    pub async fn running_workflow_run_ids(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query(
+            "SELECT id FROM workflow_runs WHERE status = 'running' ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| r.try_get::<String, _>("id").unwrap_or_default())
+            .collect())
+    }
+
+    pub(crate) async fn set_workflow_run_status(
+        &self,
+        id: &str,
+        status: WorkflowRunStatus,
+        finished_at: Option<&str>,
+    ) -> Result<()> {
+        self.write_one(
+            sqlx::query("UPDATE workflow_runs SET status = ?, finished_at = ? WHERE id = ?")
+                .bind(role_str_status(status))
+                .bind(finished_at)
+                .bind(id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Stage 13: stamp a pending plan onto the run row (read on approval).
+    pub(crate) async fn set_workflow_run_plan(&self, run_id: &str, plan: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query("UPDATE workflow_runs SET plan = ? WHERE id = ?")
+                .bind(plan)
+                .bind(run_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Stage 13: read the pending plan awaiting approval for a run.
+    pub async fn get_workflow_run_plan(&self, run_id: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT plan FROM workflow_runs WHERE id = ?")
+            .bind(run_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row
+            .and_then(|r| r.try_get::<Option<String>, _>("plan").ok().flatten())
+            .filter(|s| !s.is_empty()))
+    }
+
+    /// Stage 13: expand a `PlanReady` run's plan into new workflow steps and
+    /// resume the run. Parses the plan via `agentgrid_common::parse_plan_steps`,
+    /// inserts the steps as the run's remaining DAG (the architect step stays
+    /// `Succeeded`), and flips the run back to `Running`. Fails closed on any
+    /// parse/insert error: the run stays `PlanReady` for the operator.
+    pub async fn approve_workflow_plan(&self, run_id: &str) -> Result<()> {
+        let run = self
+            .get_workflow_run(run_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unknown workflow run {run_id}"))?;
+        if run.status != WorkflowRunStatus::PlanReady {
+            anyhow::bail!(
+                "run is not awaiting plan approval (status = {:?})",
+                run.status
+            );
+        }
+        let plan = self
+            .get_workflow_run_plan(run_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no plan to approve for run {run_id}"))?;
+        let steps = agentgrid_common::parse_plan_steps(&plan).map_err(anyhow::Error::msg)?;
+        let now = now_iso();
+        let mut tx = self.write_txn().await?;
+        for step in &steps {
+            let step_run_id = format!("wfs-{}", Uuid::new_v4());
+            let depends_json = serde_json::to_string(&step.depends_on)?;
+            sqlx::query(
+            "INSERT INTO workflow_steps \
+             (id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, NULL)",
+        )
+        .bind(&step_run_id)
+        .bind(run_id)
+        .bind(&step.id)
+        .bind(&step.prompt)
+        .bind(&depends_json)
+        .bind(role_str_status(step.role))
+        // One-button assembly: a plan step without an adapter inherits
+        // the run default (legacy runs carry none → NULL → activation
+        // falls back to "mock" exactly as before).
+        .bind(
+            step.adapter
+                .clone()
+                .filter(|a| !a.is_empty())
+                .or_else(|| run.adapter.clone()),
+        )
+        .bind(step.requested_node_id.as_deref())
+        .bind(step.base_commit.as_deref())
+        .bind(step.retryable.map(|b| if b { 1i64 } else { 0 }))
+        .bind(step.max_attempts.map(|m| m as i64))
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+            let role_run_id = format!("wrr-{}", Uuid::new_v4());
+            sqlx::query(
+                "INSERT INTO role_runs (id, step_run_id, role, task_id, status, created_at) \
+             VALUES (?, ?, ?, NULL, 'pending', ?)",
+            )
+            .bind(&role_run_id)
+            .bind(&step_run_id)
+            .bind(role_str_status(step.role))
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // One-button assembly: runs owning an ephemeral architect template
+        // get a system-appended collector depending on every expanded step —
+        // unless the plan already names one (the agent's own merge wins).
+        // Same txn as the expansion + CAS flip, so a crash cannot leave a
+        // half-expanded run.
+        if run.assembly
+            && !steps
+                .iter()
+                .any(|s| s.role == agentgrid_common::WorkflowRole::Collector)
+        {
+            let dep_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+            let collector_id = format!("wfs-{}", Uuid::new_v4());
+            sqlx::query(
+            "INSERT INTO workflow_steps \
+             (id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable) \
+             VALUES (?, ?, 'collect', ?, ?, 'collector', ?, NULL, NULL, NULL, NULL, 0, 'pending', ?, NULL)",
+        )
+        .bind(&collector_id)
+        .bind(run_id)
+        .bind(agentgrid_common::assembly_collector_prompt())
+        .bind(serde_json::to_string(&dep_ids)?)
+        .bind(run.adapter.as_deref())
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+            let role_run_id = format!("wrr-{}", Uuid::new_v4());
+            sqlx::query(
+                "INSERT INTO role_runs (id, step_run_id, role, task_id, status, created_at) \
+             VALUES (?, ?, 'collector', NULL, 'pending', ?)",
+            )
+            .bind(&role_run_id)
+            .bind(&collector_id)
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // Audit X-C2: the run-status flip used to run AFTER the expansion
+        // commit. A crash (or a failed UPDATE) in that window left the run
+        // PlanReady with steps already expanded — every retry then violated
+        // ux_workflow_steps_run_step and surfaced as an opaque 500, wedging
+        // the run permanently. Flip inside the same transaction, CAS-guarded,
+        // so a concurrent double-approve fails cleanly as 409 instead.
+        let flipped = sqlx::query(
+            "UPDATE workflow_runs SET status = 'running' \
+         WHERE id = ? AND status = 'plan_ready'",
+        )
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if flipped != 1 {
+            tx.rollback().await.ok();
+            anyhow::bail!("run is not awaiting plan approval (status changed concurrently)");
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Current status of a task, if it exists.
+    /// Plan 534: the workflow run that owns `task_id`, if any. Service layer
+    /// calls this after a task's attempt completes so the run's DAG can
+    /// advance without a manual `/tick` (previously the run stalled until an
+    /// operator ticked it). `None` for plain (non-workflow) tasks.
+    pub async fn workflow_run_id_for_task(&self, task_id: &str) -> Result<Option<String>> {
+        let row = sqlx::query(
+        "SELECT ws.run_id FROM role_runs rr JOIN workflow_steps ws ON ws.id = rr.step_run_id              WHERE rr.task_id = ? LIMIT 1",
+    )
+    .bind(task_id)
+    .fetch_optional(&self.pool)
+    .await?;
+        Ok(row.and_then(|r| r.try_get::<Option<String>, _>("run_id").ok().flatten()))
+    }
+
+    pub async fn get_task_status(&self, id: &str) -> Result<Option<TaskStatus>> {
+        Ok(self.show_task(id).await?.map(|t| t.status))
+    }
+
+    /// Durable, idempotent workflow scheduler. Reconciles a run from current
+    /// state:
+    /// - marks a `pending` run `running`;
+    /// - activates `pending` steps whose dependencies are all `succeeded`
+    ///   (creating one Agentgrid task per step, tagged with the step's role);
+    /// - advances `running` steps whose task has terminated;
+    /// - computes the run status (succeeded when all leaves done, failed on any
+    ///   step failure).
+    ///
+    /// Returns the ids of tasks created during this tick (so a caller can assign
+    /// and drive them). Safe to call repeatedly; it only ever moves state forward.
+    pub async fn tick_workflow_run(&self, run_id: &str) -> Result<Vec<String>> {
+        let mut run = match self.get_workflow_run(run_id).await? {
+            Some(r) => r,
+            None => return Ok(vec![]),
+        };
+        // Project assembly: an opted-in run skips the PlanReady human pause —
+        // a parseable architect plan auto-expands on this tick. Fail-closed:
+        // an unparseable plan (or a concurrent status flip) keeps the run
+        // PlanReady and only warns; the next tick retries.
+        if run.status == WorkflowRunStatus::PlanReady && run.auto_approve_plan {
+            match self.approve_workflow_plan(run_id).await {
+                Ok(()) => {
+                    let _ = self
+                        .audit(
+                            "system",
+                            None,
+                            "workflow.plan_auto_approved",
+                            Some(run_id),
+                            None,
+                        )
+                        .await;
+                    run = match self.get_workflow_run(run_id).await? {
+                        Some(r) => r,
+                        None => return Ok(vec![]),
+                    };
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        run = %run_id,
+                        "auto-approve failed ({e}); run stays PlanReady"
+                    );
+                    return Ok(vec![]);
+                }
+            }
+        }
+        if matches!(
+            run.status,
+            WorkflowRunStatus::Succeeded
+                | WorkflowRunStatus::Failed
+                | WorkflowRunStatus::Cancelled
+                | WorkflowRunStatus::Blocked
+                | WorkflowRunStatus::PlanReady
+        ) {
+            return Ok(vec![]);
+        }
+        if run.status == WorkflowRunStatus::Pending {
+            self.set_workflow_run_status(run_id, WorkflowRunStatus::Running, None)
+                .await?;
+        }
+        // Stage 13 Loop Engineering: budget enforcement. Fetch the template's
+        // budget (if any), compute a usage snapshot from observable state
+        // (wall = now - created_at, rounds = started steps, messages/bytes,
+        // and 1.4: adapter-reported tokens/cost from stored metric events),
+        // and park the run `Blocked` on the first ceiling breach — cancelling
+        // the in-flight step tasks so the breach actually stops work.
+        if let Ok(Some(tpl)) = self.get_workflow_template(&run.template_id).await {
+            if let Some(bud) = &tpl.budget {
+                let steps_pre = self.get_workflow_run_steps(run_id).await?;
+                // ponytail: rounds = count of step instances that have already
+                // started a task (anything past `Pending`). A coarse proxy for
+                // loop iterations until the adapter reports per-attempt counts.
+                let task_count = steps_pre
+                    .iter()
+                    .filter(|s| s.status != WorkflowStepStatus::Pending)
+                    .count() as u32;
+                let created_unix = iso_to_unix(&run.created_at).unwrap_or(0);
+                let now = chrono::Utc::now().timestamp();
+                let usage = {
+                    let mut u =
+                        agentgrid_common::compute_budget_usage(created_unix, task_count, now);
+                    u.messages = self.workflow_message_count(run_id).await.unwrap_or(0);
+                    // Stage 13: observe bytes + circuit-breaker streak in the
+                    // enforcement path too (see workflow_run_budget_snapshot).
+                    u.bytes = self.workflow_message_bytes(run_id).await.unwrap_or(0);
+                    u.repeated_handoffs =
+                        self.workflow_repeated_handoffs(run_id).await.unwrap_or(0);
+                    (u.tokens, u.cost_cents) =
+                        self.workflow_tokens_cost(run_id).await.unwrap_or((0, 0));
+                    u
+                };
+                if let Some(breach) = bud.check(&usage) {
+                    tracing::warn!(
+                    "workflow run {run_id} budget breach: {} (limit {}, observed {}); parking Blocked",
+                    breach.field, breach.limit, breach.observed
+                );
+                    // 1.4: abort the in-flight step tasks so an over-budget run
+                    // stops consuming agents, not just scheduling them.
+                    for s in &steps_pre {
+                        if s.status != WorkflowStepStatus::Running {
+                            continue;
+                        }
+                        let task_id: Option<String> =
+                            sqlx::query("SELECT task_id FROM role_runs WHERE step_run_id = ?")
+                                .bind(&s.id)
+                                .fetch_optional(&self.pool)
+                                .await
+                                .ok()
+                                .flatten()
+                                .and_then(|r| r.try_get("task_id").ok());
+                        if let Some(tid) = task_id {
+                            let _ = self.cancel_task(&tid).await;
+                        }
+                    }
+                    self.set_workflow_run_status(
+                        run_id,
+                        WorkflowRunStatus::Blocked,
+                        Some(&now_iso()),
+                    )
+                    .await?;
+                    return Ok(vec![]);
+                }
+            }
+        }
+        let steps = self.get_workflow_run_steps(run_id).await?;
+        // `mut`: a step's status changes *during* this loop (a dependency
+        // flips to Succeeded inside the iteration), so later Pending steps
+        // must see the fresh status, not the pre-loop snapshot — otherwise a
+        // chain a→b activates only on a *second* tick.
+        let mut status_by_id: std::collections::HashMap<&str, WorkflowStepStatus> = steps
+            .iter()
+            .map(|s| (s.step_id.as_str(), s.status))
+            .collect();
+        let repo = run.repository.clone().unwrap_or_default();
+        let mut created = Vec::new();
+        for step in &steps {
+            match step.status {
+                WorkflowStepStatus::Succeeded
+                | WorkflowStepStatus::Failed
+                | WorkflowStepStatus::Cancelled
+                | WorkflowStepStatus::Skipped
+                | WorkflowStepStatus::Blocked => continue,
+                WorkflowStepStatus::Running => {
+                    let task_link = self.step_task_id(&step.id).await?;
+                    if task_link.is_none() {
+                        // Audit CP-5 (wedge recovery): a Running step with no
+                        // task link usually means the pending→running claim
+                        // committed but create_task/set_role_run_task never
+                        // did (crash between them) — without recovery the run
+                        // wedges forever. Audit X-C2b: the claim→link window
+                        // is ALSO how a healthy in-flight tick looks while
+                        // create_task is slow (20 concurrent ticks produced 3
+                        // duplicate spawns before the grace period below).
+                        // Only recover a claim that has been running longer
+                        // than WEDGE_GRACE_SECS; a live claim re-links within
+                        // milliseconds, a true wedge stays stale forever.
+                        const WEDGE_GRACE_SECS: i64 = 60;
+                        let reset = self
+                            .write_one(
+                                sqlx::query(
+                                    "UPDATE workflow_steps SET status = 'pending', \
+                                 started_at = NULL \
+                                 WHERE id = ? AND status = 'running' \
+                                 AND COALESCE(started_at, '') <> '' \
+                                 AND julianday(started_at) * 86400.0 \
+                                     < julianday('now') * 86400.0 - ?",
+                                )
+                                .bind(&step.id)
+                                .bind(WEDGE_GRACE_SECS),
+                            )
+                            .await?
+                            .rows_affected()
+                            > 0;
+                        if reset {
+                            tracing::warn!(
+                                step = %step.id,
+                                "running step had no task link past the grace \
+                                 period; reset to pending (wedge recovery)"
+                            );
+                            status_by_id.insert(&step.step_id, WorkflowStepStatus::Pending);
+                        }
+                        continue;
+                    }
+                    if let Some(task_id) = task_link {
+                        if let Some(ts) = self.get_task_status(&task_id).await? {
+                            match ts {
+                                TaskStatus::Succeeded => {
+                                    // Claim the running→succeeded transition
+                                    // atomically: the background ticker and the
+                                    // task-completion path can tick the same run
+                                    // concurrently, and without the CAS both
+                                    // would emit the handoff / fire plan
+                                    // expansion twice.
+                                    let claimed = self
+                                        .write_one(
+                                            sqlx::query(
+                                                "UPDATE workflow_steps SET status = 'succeeded', \
+                                             finished_at = COALESCE(finished_at, ?) \
+                                             WHERE id = ? AND status = 'running'",
+                                            )
+                                            .bind(now_iso())
+                                            .bind(&step.id),
+                                        )
+                                        .await?
+                                        .rows_affected()
+                                        > 0;
+                                    if !claimed {
+                                        continue;
+                                    }
+                                    status_by_id
+                                        .insert(&step.step_id, WorkflowStepStatus::Succeeded);
+                                    self.set_role_run_status_by_step(
+                                        &step.id,
+                                        WorkflowStepStatus::Succeeded,
+                                    )
+                                    .await?;
+                                    // Stage 13 typed mailbox: emit a compact
+                                    // `output` message broadcast to downstream
+                                    // consuming steps (the orchestrator-mediated
+                                    // handoff, not free-form P2P). The payload
+                                    // is a `HandoffPackage` JSON (summary + the
+                                    // winning attempt's commit SHA), so a
+                                    // downstream step sees a *reference* to the
+                                    // upstream commit, never a transcript.
+                                    let commit_sha = self
+                                        .attempt_commit_for_task(&task_id)
+                                        .await
+                                        .unwrap_or(None);
+                                    let payload = agentgrid_common::build_handoff_payload(
+                                        &format!(
+                                            "step `{}` succeeded (task {task_id})",
+                                            step.step_id
+                                        ),
+                                        commit_sha.as_deref(),
+                                        &[],
+                                    );
+                                    let _ = self
+                                        .emit_workflow_message(
+                                            run_id,
+                                            &step.step_id,
+                                            "*",
+                                            agentgrid_common::AgentMessageKind::Output,
+                                            &payload,
+                                        )
+                                        .await;
+                                    // Stage 13 plan expansion: an
+                                    // `expandable` architect step that emitted
+                                    // a plan (its winning attempt carried one)
+                                    // pauses the run in `PlanReady` pending a
+                                    // human's approval to expand the plan into
+                                    // steps. The plan is stamped onto the run
+                                    // row so it outlives the attempt.
+                                    let expandable = step.expandable.unwrap_or(false)
+                                        && step.role == WorkflowRole::Architect;
+                                    if expandable {
+                                        if let Some(pid) =
+                                            self.attempt_plan_for_task(&task_id).await?
+                                        {
+                                            self.set_workflow_run_plan(run_id, &pid).await?;
+                                            self.set_workflow_run_status(
+                                                run_id,
+                                                WorkflowRunStatus::PlanReady,
+                                                None,
+                                            )
+                                            .await?;
+                                            // Pause the loop: the run is now
+                                            // awaiting approval — don't fall
+                                            // through to the all-term branch
+                                            // (which would mark it Succeeded).
+                                            return Ok(created);
+                                        }
+                                    }
+                                }
+                                TaskStatus::Failed => {
+                                    // Stage 8 lost-step recovery: a side-effectful
+                                    // step must not be auto-retried unless it opted in.
+                                    // `node_lost` is treated the same as any other
+                                    // failure (default = step fails).
+                                    let attempts = step.attempts + 1;
+                                    // CAS on the attempts counter: concurrent
+                                    // ticks must not both claim the same retry
+                                    // (that created duplicate retry tasks).
+                                    let claimed = self
+                                        .write_one(
+                                            sqlx::query(
+                                                "UPDATE workflow_steps SET attempts = ? \
+                                             WHERE id = ? AND attempts = ?",
+                                            )
+                                            .bind(attempts as i64)
+                                            .bind(&step.id)
+                                            .bind(step.attempts as i64),
+                                        )
+                                        .await?
+                                        .rows_affected()
+                                        > 0;
+                                    if !claimed {
+                                        continue;
+                                    }
+                                    let max = step.max_attempts.unwrap_or(1);
+                                    let retryable = step.retryable.unwrap_or(false);
+                                    if retryable && attempts < max {
+                                        let req = CreateTaskRequest {
+                                            requested_node_id: step.requested_node_id.clone(),
+                                            base_commit: step
+                                                .base_commit
+                                                .clone()
+                                                .or_else(|| run.base_commit.clone()),
+                                            ..CreateTaskRequest::new(
+                                                step.prompt.clone(),
+                                                repo.clone(),
+                                                step.adapter
+                                                    .clone()
+                                                    .filter(|a| !a.is_empty())
+                                                    .unwrap_or_else(|| "mock".to_string()),
+                                            )
+                                        };
+                                        let tv = match self.create_task(&req).await {
+                                            Ok(tv) => tv,
+                                            Err(e) => {
+                                                // Release the claimed retry slot.
+                                                let _ = self
+                                                    .set_step_attempts(&step.id, step.attempts)
+                                                    .await;
+                                                return Err(e);
+                                            }
+                                        };
+                                        self.set_role_run_task(&step.id, &tv.id).await?;
+                                        created.push(tv.id);
+                                        // step stays `Running` pending the retry
+                                    } else if step.role == WorkflowRole::Integrator
+                                        || step.role == WorkflowRole::Collector
+                                    {
+                                        // Conflict policy (Stage 8 + project
+                                        // assembly): a failed integrator or
+                                        // collector must not silently overwrite
+                                        // and must not fail the whole run. It
+                                        // blocks for human/repair resolution;
+                                        // the bounded retries above are the
+                                        // automated repair budget.
+                                        self.set_step_status(&step.id, WorkflowStepStatus::Blocked)
+                                            .await?;
+                                        self.set_role_run_status_by_step(
+                                            &step.id,
+                                            WorkflowStepStatus::Blocked,
+                                        )
+                                        .await?;
+                                    } else if retryable {
+                                        // Stage 13 repair escalation: a
+                                        // `retryable` step opted into repair
+                                        // rounds ("repairable"), so exhausting
+                                        // `max_attempts` is not a hard run
+                                        // failure — it escalates to a human for
+                                        // repair resolution (`Blocked` rather
+                                        // than `Failed`). A non-retryable step
+                                        // fails fast below.
+                                        self.set_step_status(&step.id, WorkflowStepStatus::Blocked)
+                                            .await?;
+                                        self.set_role_run_status_by_step(
+                                            &step.id,
+                                            WorkflowStepStatus::Blocked,
+                                        )
+                                        .await?;
+                                    } else if step.role == WorkflowRole::Verifier {
+                                        // Plan 1.5 (#16): executor-verifier
+                                        // trust loop. A rejected verdict (the
+                                        // verifier task failed) must not fail
+                                        // the run — it re-runs the upstream
+                                        // worker with the verifier's feedback
+                                        // appended to the prompt, then resets
+                                        // THIS verifier step to Pending so it
+                                        // re-activates once the worker
+                                        // succeeds again. Loop budget = the
+                                        // upstream worker's `max_attempts`;
+                                        // once exhausted the verifier failure
+                                        // becomes a hard step failure.
+                                        let upstream_id =
+                                            step.depends_on.first().cloned().unwrap_or_default();
+                                        let upstream =
+                                            steps.iter().find(|s| s.step_id == upstream_id);
+                                        let can_retry = upstream
+                                            .map(|u| {
+                                                u.retryable.unwrap_or(false)
+                                                    && u.attempts < u.max_attempts.unwrap_or(1)
+                                            })
+                                            .unwrap_or(false);
+                                        if can_retry {
+                                            let feedback = format!(
+                                                "Verifier rejected this change ({task_id}); "
+                                            );
+                                            // Re-run the upstream worker: bump
+                                            // its attempts, reset to running,
+                                            // create a new task with feedback.
+                                            let u = upstream.unwrap();
+                                            let new_attempts = u.attempts + 1;
+                                            let claimed = self
+                                                .write_one(
+                                                    sqlx::query(
+                                                        "UPDATE workflow_steps SET attempts = ? \
+                                                     WHERE id = ? AND attempts = ?",
+                                                    )
+                                                    .bind(new_attempts as i64)
+                                                    .bind(&u.id)
+                                                    .bind(u.attempts as i64),
+                                                )
+                                                .await?
+                                                .rows_affected()
+                                                > 0;
+                                            if claimed {
+                                                let prompt = format!(
+                                                "{}\n\n[verifier feedback] {}\n\nRe-run the task; the previous change was rejected by the verifier.\n",
+                                                u.prompt, feedback
+                                            );
+                                                let req = CreateTaskRequest {
+                                                    requested_node_id: u.requested_node_id.clone(),
+                                                    base_commit: u
+                                                        .base_commit
+                                                        .clone()
+                                                        .or_else(|| run.base_commit.clone()),
+                                                    ..CreateTaskRequest::new(
+                                                        prompt,
+                                                        repo.clone(),
+                                                        u.adapter
+                                                            .clone()
+                                                            .filter(|a| !a.is_empty())
+                                                            .unwrap_or_else(|| "mock".to_string()),
+                                                    )
+                                                };
+                                                match self.create_task(&req).await {
+                                                    Ok(tv) => {
+                                                        self.set_role_run_task(&u.id, &tv.id)
+                                                            .await?;
+                                                        created.push(tv.id);
+                                                        status_by_id.insert(
+                                                            &u.step_id,
+                                                            WorkflowStepStatus::Running,
+                                                        );
+                                                        self.set_step_status(
+                                                            &u.id,
+                                                            WorkflowStepStatus::Running,
+                                                        )
+                                                        .await?;
+                                                        self.set_role_run_status_by_step(
+                                                            &u.id,
+                                                            WorkflowStepStatus::Running,
+                                                        )
+                                                        .await?;
+                                                        // Reset the verifier step
+                                                        // to Pending so it
+                                                        // re-activates when the
+                                                        // re-run worker succeeds.
+                                                        self.set_step_status(
+                                                            &step.id,
+                                                            WorkflowStepStatus::Pending,
+                                                        )
+                                                        .await?;
+                                                        self.set_role_run_status_by_step(
+                                                            &step.id,
+                                                            WorkflowStepStatus::Pending,
+                                                        )
+                                                        .await?;
+                                                    }
+                                                    Err(e) => {
+                                                        // Release the claimed
+                                                        // retry slot.
+                                                        let _ = self
+                                                            .set_step_attempts(&u.id, u.attempts)
+                                                            .await;
+                                                        return Err(e);
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            // Loop budget exhausted: verifier
+                                            // rejection is a hard failure.
+                                            self.set_step_status(
+                                                &step.id,
+                                                WorkflowStepStatus::Failed,
+                                            )
+                                            .await?;
+                                            self.set_role_run_status_by_step(
+                                                &step.id,
+                                                WorkflowStepStatus::Failed,
+                                            )
+                                            .await?;
+                                        }
+                                    } else {
+                                        self.set_step_status(&step.id, WorkflowStepStatus::Failed)
+                                            .await?;
+                                        self.set_role_run_status_by_step(
+                                            &step.id,
+                                            WorkflowStepStatus::Failed,
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                TaskStatus::Cancelled => {
+                                    let claimed = self
+                                        .write_one(
+                                            sqlx::query(
+                                                "UPDATE workflow_steps SET status = 'cancelled', \
+                                             finished_at = COALESCE(finished_at, ?) \
+                                             WHERE id = ? AND status = 'running'",
+                                            )
+                                            .bind(now_iso())
+                                            .bind(&step.id),
+                                        )
+                                        .await?
+                                        .rows_affected()
+                                        > 0;
+                                    if claimed {
+                                        status_by_id
+                                            .insert(&step.step_id, WorkflowStepStatus::Cancelled);
+                                        self.set_role_run_status_by_step(
+                                            &step.id,
+                                            WorkflowStepStatus::Cancelled,
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                // Still in flight: leave the step as-is.
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                WorkflowStepStatus::Pending => {
+                    let ready = step.depends_on.iter().all(|d| {
+                        status_by_id.get(d.as_str()) == Some(&WorkflowStepStatus::Succeeded)
+                    });
+                    if ready {
+                        // Stage 13 typed mailbox: render the orchestrator-mediated
+                        // handoff block from upstream steps into this step's
+                        // prompt (only direct deps + broadcasts emitted so far).
+                        let msgs = self
+                            .messages_for_step(run_id, &step.step_id)
+                            .await
+                            .unwrap_or_default();
+                        let prompt = if msgs.is_empty() {
+                            step.prompt.clone()
+                        } else {
+                            agentgrid_common::render_handoff_block(&step.prompt, &msgs)
+                        };
+                        let req = CreateTaskRequest {
+                            requested_node_id: step.requested_node_id.clone(),
+                            base_commit: step
+                                .base_commit
+                                .clone()
+                                .or_else(|| run.base_commit.clone()),
+                            // Project assembly: collector steps inherit the
+                            // run's GitHub target (push the assembled
+                            // project, creating the remote first when asked);
+                            // every other role assembles nothing to publish.
+                            github_push: step.role == WorkflowRole::Collector && run.github_push,
+                            github_repo: if step.role == WorkflowRole::Collector {
+                                run.github_repo.clone()
+                            } else {
+                                None
+                            },
+                            github_issue: if step.role == WorkflowRole::Collector {
+                                run.github_issue
+                            } else {
+                                None
+                            },
+                            github_create: step.role == WorkflowRole::Collector
+                                && run.github_create,
+                            ..CreateTaskRequest::new(
+                                prompt,
+                                repo.clone(),
+                                step.adapter
+                                    .clone()
+                                    .filter(|a| !a.is_empty())
+                                    .unwrap_or_else(|| "mock".to_string()),
+                            )
+                        };
+                        // Claim the pending→running transition before creating
+                        // the task: the background ticker and the
+                        // task-completion path can tick the same run
+                        // concurrently, and without the claim both created a
+                        // task for the same step.
+                        let claimed = {
+                            let mut tx = self.write_txn().await?;
+                            let res = sqlx::query(
+                                "UPDATE workflow_steps SET status = 'running', \
+                             started_at = COALESCE(started_at, ?) \
+                             WHERE id = ? AND status = 'pending'",
+                            )
+                            .bind(now_iso())
+                            .bind(&step.id)
+                            .execute(&mut *tx)
+                            .await?;
+                            tx.commit().await?;
+                            res.rows_affected() > 0
+                        };
+                        if !claimed {
+                            continue;
+                        }
+                        let tv = match self.create_task(&req).await {
+                            Ok(tv) => tv,
+                            Err(e) => {
+                                // Release the claim so a later tick retries.
+                                self.set_step_status(&step.id, WorkflowStepStatus::Pending)
+                                    .await?;
+                                return Err(e);
+                            }
+                        };
+                        self.set_role_run_task(&step.id, &tv.id).await?;
+                        status_by_id.insert(&step.step_id, WorkflowStepStatus::Running);
+                        self.set_role_run_status_by_step(&step.id, WorkflowStepStatus::Running)
+                            .await?;
+                        created.push(tv.id);
+                    }
+                }
+            }
+        }
+        let steps2 = self.get_workflow_run_steps(run_id).await?;
+        let all_term = steps2.iter().all(|s| {
+            matches!(
+                s.status,
+                WorkflowStepStatus::Succeeded
+                    | WorkflowStepStatus::Failed
+                    | WorkflowStepStatus::Cancelled
+                    | WorkflowStepStatus::Skipped
+            )
+        });
+        let any_failed = steps2.iter().any(|s| {
+            matches!(
+                s.status,
+                WorkflowStepStatus::Failed | WorkflowStepStatus::Cancelled
+            )
+        });
+        let any_blocked = steps2
+            .iter()
+            .any(|s| s.status == WorkflowStepStatus::Blocked);
+        if any_blocked {
+            // Terminal-but-not-failed: await human/repair. No finished_at.
+            self.set_workflow_run_status(run_id, WorkflowRunStatus::Blocked, None)
+                .await?;
+        } else if any_failed {
+            self.set_workflow_run_status(run_id, WorkflowRunStatus::Failed, Some(&now_iso()))
+                .await?;
+        } else if all_term {
+            self.set_workflow_run_status(run_id, WorkflowRunStatus::Succeeded, Some(&now_iso()))
+                .await?;
+        }
+        Ok(created)
+    }
+}

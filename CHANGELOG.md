@@ -296,6 +296,11 @@
 
 ### Changed
 
+- **Remaining large modules split up.** `store/tests.rs` (5.5k lines) is now a
+  facade over 13 topic modules; `tests/api/misc.rs` over six; and
+  `store/workflows.rs` over `templates/runs/schedules/steps/messages/misc`
+  `impl Store` blocks. No test or method was removed.
+
 - **Relay listener supports TLS and optional mTLS.** `AGENTGRID_RELAY_TLS_CERT`
   + `_KEY` (or `--tls-cert`/`--tls-key` on `agentgrid-cp-edge`) terminate TLS;
   `AGENTGRID_RELAY_TLS_CLIENT_CA` requires a client certificate. Half-configured
