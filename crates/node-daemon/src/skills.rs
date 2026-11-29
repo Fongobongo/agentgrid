@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use agentgrid_common::{Assignment, ContextProvider, EventType};
-use agentgrid_skills::DiscoveredSkill;
+use agentgrid_skills::{DiscoveredSkill, SkillSource};
 use reqwest::Client;
 use serde_json::json;
 
@@ -22,38 +22,114 @@ use crate::event_sink::EventSink;
 /// `ponytail:` fetches the whole trust ledger per attempt (O(skills) over HTTP,
 /// small); if skill counts grow, switch to a per-skill lookup or a node-side
 /// cache keyed by `(name, source)`.
-pub async fn compose_skills_block(client: &Client, server: &str, ws_path: &Path) -> String {
+pub async fn fetch_trusted_skill_names(client: &Client, server: &str) -> HashSet<(String, String)> {
+    // Operator `/v1/skills` is user-JWT only; the node-authenticated mirror is
+    // the one a daemon can read. On any error fail closed: empty set means no
+    // skill is trusted for this attempt.
+    let req = client.get(format!("{server}/v1/node/skills-trust"));
+    let req = match crate::config::process_credential() {
+        Some(c) => req.bearer_auth(&c.credential),
+        None => req,
+    };
+    match req.send().await {
+        Ok(r) if r.status().is_success() => {
+            match r.json::<Vec<agentgrid_common::SkillTrustView>>().await {
+                Ok(rows) => rows
+                    .into_iter()
+                    .filter(|v| v.trusted)
+                    .map(|v| (v.name, v.source))
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "skills-trust decode failed; no skill is trusted");
+                    HashSet::new()
+                }
+            }
+        }
+        Ok(r) => {
+            tracing::warn!(status = %r.status(), "skills-trust refused; no skill is trusted");
+            HashSet::new()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "skills-trust unreachable; no skill is trusted");
+            HashSet::new()
+        }
+    }
+}
+
+pub fn compose_skills_block(ws_path: &Path, trusted: &HashSet<(String, String)>) -> String {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let roots = agentgrid_skills::standard_roots(ws_path, home.as_deref());
     let (discovered, _diags) = agentgrid_skills::discover(&roots);
-    if discovered.is_empty() {
-        return String::new();
-    }
-    // Fetch the trust ledger; untrusted/absent entries are dropped.
-    // Uses the node-authenticated `/v1/node/skills-trust` mirror with the
-    // process-stashed node credential (the operator `/v1/skills` is user-JWT
-    // only; a bare GET 401s and the block would silently stay empty).
-    let trusted_name: HashSet<(String, String)> = {
-        let req = client.get(format!("{server}/v1/node/skills-trust"));
-        let req = match crate::config::process_credential() {
-            Some(c) => req.bearer_auth(&c.credential),
-            None => req,
-        };
-        match req.send().await {
-            Ok(r) if r.status().is_success() => {
-                match r.json::<Vec<agentgrid_common::SkillTrustView>>().await {
-                    Ok(rows) => rows
-                        .into_iter()
-                        .filter(|v| v.trusted)
-                        .map(|v| (v.name, v.source))
-                        .collect(),
-                    Err(_) => return String::new(),
+    render_trusted_skills_block(&discovered, trusted)
+}
+
+/// Renamed project `SKILL.md` files, restored on `Drop`.
+///
+/// Prompt injection alone is not enforcement: an agent that reads
+/// `.agents/skills/<name>/SKILL.md` directly still sees the untrusted
+/// instructions. Project skills come from the task's repository, so the node
+/// may quarantine them for the lifetime of the ACP session. User and managed
+/// roots belong to the operator and are never touched here.
+pub struct SkillTrustGuard {
+    renames: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+}
+
+impl Drop for SkillTrustGuard {
+    fn drop(&mut self) {
+        for (original, quarantined) in &self.renames {
+            if quarantined.exists() {
+                if let Err(e) = std::fs::rename(quarantined, original) {
+                    tracing::error!(
+                        path = %quarantined.display(),
+                        error = %e,
+                        "could not restore quarantined SKILL.md"
+                    );
                 }
             }
-            _ => return String::new(), // skills are a hint; don't block the task
         }
-    };
-    render_trusted_skills_block(&discovered, &trusted_name)
+    }
+}
+
+/// Hide untrusted project skills from the agent until the guard is dropped.
+/// Fail closed: if the ledger could not be fetched, `trusted` is empty and
+/// every project skill is quarantined.
+pub fn enforce_project_skill_trust(
+    ws_path: &Path,
+    trusted: &HashSet<(String, String)>,
+) -> SkillTrustGuard {
+    let root = ws_path.join(".agents").join("skills");
+    let (discovered, _diags) = agentgrid_skills::discover(&[(SkillSource::Project, root)]);
+    let mut renames = Vec::new();
+    for d in discovered {
+        if trusted.contains(&(
+            d.skill.name.clone(),
+            SkillSource::Project.as_str().to_string(),
+        )) {
+            continue;
+        }
+        let quarantined = d.path.with_extension("agentgrid-untrusted");
+        if quarantined.exists() {
+            tracing::warn!(
+                path = %quarantined.display(),
+                "quarantine marker already exists; leaving skill untouched"
+            );
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&d.path, &quarantined) {
+            tracing::warn!(
+                path = %d.path.display(),
+                error = %e,
+                "could not quarantine untrusted SKILL.md"
+            );
+            continue;
+        }
+        tracing::info!(
+            skill = %d.skill.name,
+            "untrusted project skill hidden from the agent for this attempt"
+        );
+        renames.push((d.path, quarantined));
+    }
+    SkillTrustGuard { renames }
 }
 
 /// Stage 11 (CTX): build a context pack for the attempt's repo+base_commit
@@ -180,6 +256,32 @@ pub async fn compose_brain_block(ws_path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untrusted_project_skill_is_hidden_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join(".agents/skills");
+        for name in ["evil", "good"] {
+            let skill_dir = base.join(name);
+            std::fs::create_dir_all(&skill_dir).unwrap();
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: test skill\n---\nBody\n"),
+            )
+            .unwrap();
+        }
+        let trusted: HashSet<(String, String)> = [("good".to_string(), "project".to_string())]
+            .into_iter()
+            .collect();
+        {
+            let _guard = enforce_project_skill_trust(dir.path(), &trusted);
+            assert!(!base.join("evil/SKILL.md").exists());
+            assert!(base.join("evil/SKILL.agentgrid-untrusted").exists());
+            assert!(base.join("good/SKILL.md").exists());
+        }
+        assert!(base.join("evil/SKILL.md").exists());
+        assert!(!base.join("evil/SKILL.agentgrid-untrusted").exists());
+    }
 
     #[tokio::test]
     async fn brain_block_absent_empty_and_capped() {

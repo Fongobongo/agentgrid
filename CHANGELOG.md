@@ -4,6 +4,14 @@
 
 ### Added
 
+- **Untrusted project skills are hidden from the agent for the whole ACP
+  session.** Prompt injection alone was only a hint: a repo-provided
+  `.agents/skills/<name>/SKILL.md` could still be read directly by the agent.
+  The node now quarantines untrusted project skills before spawning and
+  restores them via a `Drop` guard before worktree finalization. User and
+  managed roots are operator-owned and are not touched. Fail-closed: if the
+  trust ledger cannot be fetched, every project skill is hidden.
+
 - **Typed runtime configuration (YAML + env overrides).** `AGENTGRID_CONFIG`
   points to a YAML file with `control_plane` and `node` sections; explicit
   environment variables (`AGENTGRID_LISTEN`, `AGENTGRID_DB`,

@@ -492,7 +492,12 @@ async fn drive_acp_session(
     prompt_text.push_str(&compose_brain_block(ws_path).await);
     // Stage 9.2: append the operator-trusted skills discovered in this worktree
     // (fail-closed: untrusted skills are omitted, any lookup error = no block).
-    prompt_text.push_str(&compose_skills_block(client, &cfg.base(), ws_path).await);
+    // Enforcement goes beyond the prompt: an untrusted project SKILL.md is
+    // invisible to the agent for the whole session, then restored by the
+    // guard's Drop before the caller finalizes the worktree.
+    let trusted_skills = skills::fetch_trusted_skill_names(client, &cfg.base()).await;
+    let _skill_guard = skills::enforce_project_skill_trust(ws_path, &trusted_skills);
+    prompt_text.push_str(&compose_skills_block(ws_path, &trusted_skills));
     let sid_prompt = session_id.clone();
     let mut prompt = tokio::spawn(async move {
         acp3.session_prompt(SessionPromptParams {
