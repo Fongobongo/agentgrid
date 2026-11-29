@@ -1894,6 +1894,13 @@ components:
           anyOf:
             - $ref: "#/components/schemas/OpencodeOverride"
             - type: "null"
+        adapter_env_overrides:
+          type: object
+          additionalProperties: { type: string }
+          description: |
+            Per-task model/provider env overrides for any adapter. Only
+            `*_MODEL`/`*_BASE_URL`/`MODEL` keys are accepted; credential keys
+            are rejected (400).
         github_push:
           type: boolean
           default: false
@@ -1980,6 +1987,10 @@ components:
           anyOf:
             - $ref: "#/components/schemas/OpencodeOverride"
             - type: "null"
+        adapter_env_overrides:
+          type: object
+          additionalProperties: { type: string }
+          description: Echo of the per-task model/provider env overrides.
         github_repo: { type: [string, "null"] }
         github_issue: { type: [integer, "null"] }
         github_base_ref: { type: [string, "null"] }

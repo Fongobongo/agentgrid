@@ -337,6 +337,12 @@ async fn assembly_run_carries_flag_adapter_and_architect() {
                 goal: "build a blog".into(),
                 repository: Some("demo".into()),
                 adapter: Some("claude".into()),
+                front_adapter: Some("opencode".into()),
+                front_model: Some("anthropic/claude-haiku".into()),
+                brain_adapter: Some("claude".into()),
+                brain_model: Some("claude-sonnet-4-5".into()),
+                watchdog_after: 3,
+                post_merge_review: true,
                 auto_approve_plan: true,
                 github_push: true,
                 github_repo: Some("acme/blog".into()),
@@ -356,11 +362,23 @@ async fn assembly_run_carries_flag_adapter_and_architect() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(tpl.steps.len(), 1, "one architect step");
+    assert_eq!(tpl.steps.len(), 2, "front intake + expanding architect");
+    assert_eq!(tpl.steps[0].id, "front");
     assert_eq!(tpl.steps[0].role, WorkflowRole::Architect);
-    assert_eq!(tpl.steps[0].expandable, Some(true));
-    assert_eq!(tpl.steps[0].adapter.as_deref(), Some("claude"));
+    assert_eq!(tpl.steps[0].expandable, Some(false));
+    assert_eq!(tpl.steps[0].adapter.as_deref(), Some("opencode"));
     assert!(tpl.steps[0].prompt.contains("build a blog"));
+    assert_eq!(tpl.steps[1].id, "arch");
+    assert_eq!(tpl.steps[1].depends_on, vec!["front".to_string()]);
+    assert_eq!(tpl.steps[1].expandable, Some(true));
+    assert_eq!(tpl.steps[1].adapter.as_deref(), Some("claude"));
+    assert_eq!(run.front_model.as_deref(), Some("anthropic/claude-haiku"));
+    assert_eq!(run.brain_model.as_deref(), Some("claude-sonnet-4-5"));
+    assert_eq!(run.watchdog_after, 3);
+    assert!(run.post_merge_review);
+    let stored = s.get_workflow_run(&run.id).await.unwrap().unwrap();
+    assert_eq!(stored.watchdog_after, 3, "role config must round-trip");
+    assert_eq!(stored.brain_adapter.as_deref(), Some("claude"));
     // Empty goal and oversized goal fail closed.
     assert!(s
         .create_assembly_run(
@@ -438,27 +456,29 @@ async fn approve_appends_collector_for_assembly_runs() {
             .unwrap();
         assert!(run.assembly);
         let _ = s.tick_workflow_run(&run.id).await.unwrap();
-        let a = s.try_assign(&node_id).await.unwrap().expect("arch assign");
-        s.ack_attempt(&a.attempt_id).await.unwrap();
-        s.complete_attempt(
-            &a.attempt_id,
-            &CompleteAttemptRequest {
-                exit_code: 0,
-                commit_sha: None,
-                error_code: None,
-                resolved_base_sha: None,
-                remote_head_at_start: None,
-                remote_head_at_finish: None,
-                acp_session_id: None,
-                plan: Some(plan.into()),
-                provenance: None,
-                pending_artifacts: vec![],
-                validation_rounds: 0,
-            },
-        )
-        .await
-        .unwrap();
-        let _ = s.tick_workflow_run(&run.id).await.unwrap();
+        for plan_payload in [None, Some(plan)] {
+            let a = s.try_assign(&node_id).await.unwrap().expect("step assign");
+            s.ack_attempt(&a.attempt_id).await.unwrap();
+            s.complete_attempt(
+                &a.attempt_id,
+                &CompleteAttemptRequest {
+                    exit_code: 0,
+                    commit_sha: None,
+                    error_code: None,
+                    resolved_base_sha: None,
+                    remote_head_at_start: None,
+                    remote_head_at_finish: None,
+                    acp_session_id: None,
+                    plan: plan_payload.map(str::to_string),
+                    provenance: None,
+                    pending_artifacts: vec![],
+                    validation_rounds: 0,
+                },
+            )
+            .await
+            .unwrap();
+            let _ = s.tick_workflow_run(&run.id).await.unwrap();
+        }
         (s, run.id)
     }
     // Plan without collector → system appends one depending on all.

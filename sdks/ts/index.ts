@@ -66,6 +66,7 @@ export interface Task {
   consensus_mode?: string | null;
   review_of?: string | null;
   opencode_override?: OpencodeOverride | null;
+  adapter_env_overrides?: Record<string, string>;
   github_repo?: string | null;
   github_issue?: number | null;
   github_base_ref?: string | null;
@@ -100,6 +101,7 @@ export interface CreateTaskInput {
   group_id?: string;
   agent_id?: string;
   opencode_override?: OpencodeOverride;
+  adapter_env_overrides?: Record<string, string>;
   github_push?: boolean;
   github_repo?: string;
   github_issue?: number;

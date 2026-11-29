@@ -24,6 +24,7 @@ async fn task_group_id_persists_through_create_and_assignment() {
             consensus_group_id: None,
             consensus_member: None,
             opencode_override: None,
+            adapter_env_overrides: Default::default(),
             github_push: false,
             github_repo: None,
             github_issue: None,

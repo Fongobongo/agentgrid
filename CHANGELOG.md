@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Front/brain assembly with hybrid watchdog and same-actor verifier.**
+  `POST /v1/assembly` now builds a two-step intake (`front` → expanding
+  `arch`). Model choice is operator-owned: `front_adapter`/`front_model` and
+  `brain_adapter`/`brain_model` work with any adapter (opencode per-task
+  override; others via per-task env overrides with credential keys rejected).
+  After `watchdog_after` deterministic retries (default 2), the cheap front
+  model decides `RETRY:`/`ABORT:` on a failed worker. `post_merge_review`
+  appends a verifier pinned to the planner's node and ACP session; its
+  rejection emits a bounded repair plan dispatched back to workers.
+  See `docs/decisions/0032-front-brain-watchdog.md`.
+
 ### Changed
 
 - **Structural cleanup: deep modules, narrow interfaces.** All 30

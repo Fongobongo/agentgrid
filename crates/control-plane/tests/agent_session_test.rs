@@ -126,6 +126,7 @@ async fn create_and_assign(app: &Router, node_id: &str, cred: &str, prompt: &str
         consensus_group_id: None,
         consensus_member: None,
         opencode_override: None,
+        adapter_env_overrides: Default::default(),
         github_push: false,
         github_repo: None,
         github_issue: None,

@@ -55,6 +55,10 @@ pub async fn create_task(
     if req.prompt.len() > state.limits.prompt {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    if let Err(e) = agentgrid_common::validate_adapter_env_overrides(&req.adapter_env_overrides) {
+        tracing::warn!("create_task rejected adapter env overrides: {e}");
+        return Err(StatusCode::BAD_REQUEST);
+    }
     // Project assembly: malformed write-back targets 400 here — a bad
     // owner/name or non-positive issue must not survive into a queued task
     // that later "succeeds" with only a github_push_failed log.

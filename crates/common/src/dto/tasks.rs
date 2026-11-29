@@ -1,6 +1,50 @@
 //! tasks DTOs. Re-exported from `crate`.
 
 use super::*;
+use std::collections::BTreeMap;
+
+/// Per-task model selection for adapters other than opencode. Keys are
+/// environment variable names injected into the adapter process; only
+/// model/provider-selection keys are allowed. Credentials stay CP-managed
+/// (ADR 0029) and can never be supplied by a task creator.
+pub fn validate_adapter_env_overrides(env: &BTreeMap<String, String>) -> Result<(), String> {
+    for (key, value) in env {
+        let upper = key.to_ascii_uppercase();
+        if upper.is_empty()
+            || !upper.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || upper.starts_with(|c: char| c.is_ascii_digit())
+        {
+            return Err(format!("invalid env key: {key}"));
+        }
+        if ["KEY", "TOKEN", "SECRET", "AUTH", "PASSWORD", "CREDENTIAL"]
+            .iter()
+            .any(|p| upper.contains(p))
+        {
+            return Err(format!("credential env keys are not allowed: {key}"));
+        }
+        // Inline opencode config can embed provider credentials, so it is
+        // deliberately NOT allowed here — use `opencode_override` instead.
+        if !(upper.ends_with("_MODEL") || upper.ends_with("_BASE_URL") || upper == "MODEL") {
+            return Err(format!("env key is not a model/provider setting: {key}"));
+        }
+        if value.len() > 4096 {
+            return Err(format!("env value too long for {key}"));
+        }
+    }
+    Ok(())
+}
+
+/// Map a model name to the conventional env key of an adapter. opencode is
+/// special-cased by `OpencodeOverride`; unknown adapters get `MODEL` plus the
+/// operator's explicit env overrides.
+pub fn model_env_key(adapter: &str) -> &'static str {
+    match adapter {
+        "claude" => "ANTHROPIC_MODEL",
+        "codex" => "OPENAI_MODEL",
+        "aider" => "AIDER_MODEL",
+        _ => "MODEL",
+    }
+}
 
 /// Task lifecycle status (control-plane view of a user request).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,6 +296,12 @@ pub struct CreateTaskRequest {
     /// config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_override: Option<OpencodeOverride>,
+    /// Per-task model/provider env overrides for ANY adapter (not just
+    /// opencode). Credential keys are rejected by
+    /// [`validate_adapter_env_overrides`]; the values die with the child
+    /// adapter process.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_env_overrides: BTreeMap<String, String>,
     /// Competitor-gap feature (GitHub write-back): when true, a successful
     /// attempt pushes its agent branch to the origin remote, opens a PR, and
     /// (if `github_issue` is set) comments on the issue. Best-effort: a
@@ -386,6 +436,9 @@ pub struct TaskView {
     /// semantics — informational for dashboards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_override: Option<OpencodeOverride>,
+    /// Echo of the per-task model/provider env overrides (informational).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_env_overrides: BTreeMap<String, String>,
     /// Competitor-gap feature (GitHub write-back): echoed from
     /// CreateTaskRequest so operators can see which tasks push + PR.
     #[serde(default, skip_serializing_if = "Option::is_none")]

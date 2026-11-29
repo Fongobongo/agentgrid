@@ -14,7 +14,8 @@ use sqlx::Row;
 impl Store {
     pub async fn get_workflow_run(&self, id: &str) -> Result<Option<WorkflowRun>> {
         let row = sqlx::query(
-        "SELECT id, template_id, status, context, repository, base_commit, auto_approve_plan, github_push, github_repo, github_issue, github_create, assembly, adapter, created_at, finished_at \
+        "SELECT id, template_id, status, context, repository, base_commit, auto_approve_plan, github_push, github_repo, github_issue, github_create, assembly, adapter, \
+         front_adapter, front_model, brain_adapter, brain_model, watchdog_after, post_merge_review, brain_node_id, brain_acp_session_id, created_at, finished_at \
          FROM workflow_runs WHERE id = ?",
     )
     .bind(id)
@@ -47,6 +48,17 @@ impl Store {
                 .ok()
                 .flatten()
                 .filter(|s| !s.is_empty()),
+            front_adapter: r.try_get("front_adapter").ok().flatten(),
+            front_model: r.try_get("front_model").ok().flatten(),
+            brain_adapter: r.try_get("brain_adapter").ok().flatten(),
+            brain_model: r.try_get("brain_model").ok().flatten(),
+            watchdog_after: r
+                .try_get::<i64, _>("watchdog_after")
+                .unwrap_or_default()
+                .max(0) as u32,
+            post_merge_review: r.try_get::<i64, _>("post_merge_review").unwrap_or_default() != 0,
+            brain_node_id: r.try_get("brain_node_id").ok().flatten(),
+            brain_acp_session_id: r.try_get("brain_acp_session_id").ok().flatten(),
         }))
     }
 

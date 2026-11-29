@@ -88,6 +88,7 @@ async fn search_finds_task_by_prompt_word() {
         consensus_group_id: None,
         consensus_member: None,
         opencode_override: None,
+        adapter_env_overrides: Default::default(),
         github_push: false,
         github_repo: None,
         github_issue: None,

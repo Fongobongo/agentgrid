@@ -49,8 +49,8 @@ impl Store {
         let now = now_iso();
         let timeout_secs = req.timeout_secs.unwrap_or(3600) as i64;
         sqlx::query(
-            "INSERT INTO tasks (id, repository, prompt, adapter, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, github_push, github_repo, github_issue, github_base_ref, github_create, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, repository, prompt, adapter, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&req.repository)
@@ -69,6 +69,7 @@ impl Store {
         .bind(&req.consensus_group_id)
         .bind(&req.consensus_member)
         .bind(req.opencode_override.as_ref().map(|o| serde_json::to_string(o).unwrap_or_default()))
+        .bind(serde_json::to_string(&req.adapter_env_overrides).unwrap_or_else(|_| "{}".into()))
         .bind(req.github_push)
         .bind(&req.github_repo)
         .bind(req.github_issue)
@@ -107,6 +108,7 @@ impl Store {
             consensus_group_id: req.consensus_group_id.clone(),
             consensus_member: req.consensus_member.clone(),
             opencode_override: req.opencode_override.clone(),
+            adapter_env_overrides: req.adapter_env_overrides.clone(),
             github_repo: req.github_repo.clone(),
             github_issue: req.github_issue,
             github_base_ref: req.github_base_ref.clone(),
@@ -424,7 +426,7 @@ impl Store {
         let row = sqlx::query(
             "SELECT id, repository, prompt, adapter, status, created_at, finished_at, assigned_attempt_id, validation_command, error_code, requested_node_id, base_commit, parent_acp_session_id, network_mode, security_profile, group_id, agent_id, \
                     (SELECT provenance FROM attempts WHERE task_id = tasks.id ORDER BY number DESC LIMIT 1) AS attempt_provenance, \
-                    consensus_group_id, consensus_member, opencode_override, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents, rework_of, max_attempts, consensus_mode, review_of \
+                    consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents, rework_of, max_attempts, consensus_mode, review_of \
              FROM tasks WHERE id = ?",
         )
         .bind(id)
@@ -568,8 +570,8 @@ pub(crate) async fn insert_task_tx(
     let now = now_iso();
     let timeout_secs = req.timeout_secs.unwrap_or(3600) as i64;
     sqlx::query(
-            "INSERT INTO tasks (id, repository, prompt, adapter, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, github_push, github_repo, github_issue, github_base_ref, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, repository, prompt, adapter, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
     .bind(&id)
     .bind(&req.repository)
@@ -588,6 +590,7 @@ pub(crate) async fn insert_task_tx(
     .bind(&req.consensus_group_id)
     .bind(&req.consensus_member)
     .bind(req.opencode_override.as_ref().map(|o| serde_json::to_string(o).unwrap_or_default()))
+    .bind(serde_json::to_string(&req.adapter_env_overrides).unwrap_or_else(|_| "{}".into()))
     .bind(req.github_push)
     .bind(&req.github_repo)
     .bind(req.github_issue)
@@ -621,6 +624,7 @@ pub(crate) async fn insert_task_tx(
         consensus_group_id: None,
         consensus_member: None,
         opencode_override: req.opencode_override.clone(),
+        adapter_env_overrides: req.adapter_env_overrides.clone(),
         github_repo: req.github_repo.clone(),
         github_issue: req.github_issue,
         github_base_ref: req.github_base_ref.clone(),

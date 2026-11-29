@@ -76,6 +76,7 @@ class Task(TypedDict, total=False):
     consensus_mode: str | None
     review_of: str | None
     opencode_override: OpencodeOverride
+    adapter_env_overrides: dict[str, str]
     github_repo: str | None
     github_issue: int | None
     github_base_ref: str | None
@@ -179,6 +180,7 @@ class Agentgrid:
         group_id: str | None = None,
         agent_id: str | None = None,
         opencode_override: OpencodeOverride | None = None,
+        adapter_env_overrides: dict[str, str] | None = None,
         github_push: bool | None = None,
         github_repo: str | None = None,
         github_issue: int | None = None,
@@ -221,6 +223,7 @@ class Agentgrid:
             "group_id": group_id,
             "agent_id": agent_id,
             "opencode_override": opencode_override,
+            "adapter_env_overrides": adapter_env_overrides,
             "github_push": github_push,
             "github_repo": github_repo,
             "github_issue": github_issue,

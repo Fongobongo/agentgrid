@@ -21,7 +21,7 @@ use uuid::Uuid;
 impl Store {
     pub async fn get_workflow_run_steps(&self, run_id: &str) -> Result<Vec<WorkflowStepRun>> {
         let rows = sqlx::query(
-        "SELECT id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable, started_at, finished_at \
+        "SELECT id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable, started_at, finished_at, triage_task_id, repair_round \
          FROM workflow_steps WHERE run_id = ? ORDER BY created_at ASC",
     )
     .bind(run_id)
@@ -83,6 +83,11 @@ impl Store {
                     .ok()
                     .flatten()
                     .filter(|s| !s.is_empty()),
+                triage_task_id: r.try_get("triage_task_id").ok().flatten(),
+                repair_round: r
+                    .try_get::<i64, _>("repair_round")
+                    .unwrap_or_default()
+                    .max(0) as u32,
             })
             .collect())
     }
@@ -320,6 +325,26 @@ impl Store {
         Ok(())
     }
 
+    /// Hybrid watchdog: park a step on a cheap front-model verdict task.
+    pub(crate) async fn set_step_triage(&self, step_run_id: &str, task_id: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query("UPDATE workflow_steps SET triage_task_id = ? WHERE id = ?")
+                .bind(task_id)
+                .bind(step_run_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_step_triage(&self, step_run_id: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query("UPDATE workflow_steps SET triage_task_id = NULL WHERE id = ?")
+                .bind(step_run_id),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(crate) async fn set_role_run_status_by_step(
         &self,
         step_run_id: &str,
@@ -431,6 +456,13 @@ impl Store {
         // tree on top of the base — letting it review/read the worker's change
         // without ever seeing the worker's private transcripts (ADR: handoffs
         // reference commits, not logs). Non-workflow / no-deps steps yield [].
+        let role: String = step_row.try_get("role").unwrap_or_default();
+        if !matches!(role.as_str(), "integrator" | "verifier" | "collector") {
+            // An architect with dependencies consumes the front model's
+            // *prompt* handoff, not its worktree. Cherry-picking that upstream
+            // commit would try to merge a no-op base commit and fail.
+            return Ok(Vec::new());
+        }
         let deps_json: String = step_row
             .try_get::<String, _>("depends_on")
             .unwrap_or_default();

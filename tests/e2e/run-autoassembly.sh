@@ -58,7 +58,7 @@ curl -fsS -X POST "$BASE/v1/repositories" \
 echo ">> POST /v1/assembly with a goal (one call, no template)"
 RID=$(curl -fsS -X POST "$BASE/v1/assembly" \
   -H "authorization: Bearer $jwt" -H 'content-type: application/json' \
-  -d '{"goal":"assemble a two-part demo","repository":"asm","adapter":"plan-stub","auto_approve_plan":true}' \
+  -d '{"goal":"assemble a two-part demo","repository":"asm","adapter":"plan-stub","auto_approve_plan":true,"watchdog_after":1,"post_merge_review":true}' \
   | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["id"])')
 echo "  run $RID"
 curl -fsS "$BASE/v1/workflow-runs/$RID" -H "authorization: Bearer $jwt" \
@@ -75,7 +75,16 @@ for _ in $(seq 1 150); do
   esac
   sleep 2
 done
-[ "$status" = "succeeded" ] || { echo "  FAILED: run $RID -> $status"; exit 1; }
+if [ "$status" != "succeeded" ]; then
+  echo "  FAILED: run $RID -> $status"
+  curl -fsS "$BASE/v1/workflow-runs/$RID/projection" -H "authorization: Bearer $jwt" \
+    | python3 -c 'import sys,json;d=json.load(sys.stdin);[print(" ",s["step_id"],s["role"],s["status"],s.get("verdict"),s.get("error_code")) for s in d["steps"]]' || true
+  echo "  --- cp log tail ---"
+  tail -30 "$TMP/cp.log" || true
+  echo "  --- n1 log tail ---"
+  tail -40 "$TMP/n1.log" || true
+  exit 1
+fi
 echo "  run succeeded without human approval"
 
 echo ">> collector merged both parts (system-appended step)"
@@ -88,4 +97,8 @@ grep -q "part-a.txt" "$TMP/collector.patch" || { echo "  FAILED: part-a missing"
 grep -q "part-b.txt" "$TMP/collector.patch" || { echo "  FAILED: part-b missing"; exit 1; }
 echo "  collector patch carries both parts"
 
-echo ">> one-button assembly E2E OK (goal in, merged project out)"
+echo ">> front intake + same-adapter post-merge verifier ran"
+curl -fsS "$BASE/v1/workflow-runs/$RID/projection" -H "authorization: Bearer $jwt" \
+  | python3 -c 'import sys,json;ss=json.load(sys.stdin)["steps"];assert any(s["step_id"]=="front" for s in ss),"no front step";v=[s for s in ss if s["step_id"]=="verify"];assert v,"no post-merge verifier";assert v[0]["role"]=="verifier";print("  front + verifier present")'
+
+echo ">> one-button assembly E2E OK (goal in, front -> brain -> workers -> collect -> verify)"

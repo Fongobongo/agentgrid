@@ -156,6 +156,24 @@ pub(crate) struct AssembleArgs {
     /// Create the remote repository via the API when missing (private).
     #[arg(long = "github-create")]
     github_create: bool,
+    /// Cheap front-door adapter (default: --adapter).
+    #[arg(long = "front-adapter")]
+    front_adapter: Option<String>,
+    /// Model for the front door (opencode override or adapter env).
+    #[arg(long = "front-model")]
+    front_model: Option<String>,
+    /// Smart planning/review adapter (default: --adapter).
+    #[arg(long = "brain-adapter")]
+    brain_adapter: Option<String>,
+    /// Model for the brain (opencode override or adapter env).
+    #[arg(long = "brain-model")]
+    brain_model: Option<String>,
+    /// Deterministic retries before the front model decides (0 = off).
+    #[arg(long = "watchdog-after", default_value_t = 2)]
+    watchdog_after: u32,
+    /// Add a smart post-merge verifier with a repair loop.
+    #[arg(long = "post-merge-review")]
+    post_merge_review: bool,
     /// Print the architect prompt + ephemeral template and exit without
     /// contacting the server (validates the DAG locally).
     #[arg(long = "dry-run")]
@@ -182,18 +200,32 @@ pub(crate) async fn cmd_assemble(
         let tpl = WorkflowTemplate {
             id: "dry-run".into(),
             name: "assembly-dry-run".into(),
-            steps: vec![WorkflowStep {
-                id: "arch".into(),
-                prompt: prompt.clone(),
-                depends_on: vec![],
-                role: agentgrid_common::WorkflowRole::Architect,
-                adapter: Some(a.adapter.clone()),
-                requested_node_id: None,
-                base_commit: a.base_commit.clone(),
-                retryable: None,
-                max_attempts: None,
-                expandable: Some(true),
-            }],
+            steps: vec![
+                WorkflowStep {
+                    id: "front".into(),
+                    prompt: agentgrid_common::assembly_front_prompt(&a.goal),
+                    depends_on: vec![],
+                    role: agentgrid_common::WorkflowRole::Architect,
+                    adapter: Some(a.front_adapter.clone().unwrap_or_else(|| a.adapter.clone())),
+                    requested_node_id: None,
+                    base_commit: a.base_commit.clone(),
+                    retryable: None,
+                    max_attempts: None,
+                    expandable: Some(false),
+                },
+                WorkflowStep {
+                    id: "arch".into(),
+                    prompt: prompt.clone(),
+                    depends_on: vec!["front".into()],
+                    role: agentgrid_common::WorkflowRole::Architect,
+                    adapter: Some(a.brain_adapter.clone().unwrap_or_else(|| a.adapter.clone())),
+                    requested_node_id: None,
+                    base_commit: a.base_commit.clone(),
+                    retryable: None,
+                    max_attempts: None,
+                    expandable: Some(true),
+                },
+            ],
             budget,
             created_at: String::new(),
         };
@@ -215,6 +247,12 @@ pub(crate) async fn cmd_assemble(
         github_repo: a.github_repo,
         github_issue: a.github_issue,
         github_create: a.github_create,
+        front_adapter: a.front_adapter,
+        front_model: a.front_model,
+        brain_adapter: a.brain_adapter,
+        brain_model: a.brain_model,
+        watchdog_after: a.watchdog_after,
+        post_merge_review: a.post_merge_review,
     };
     let resp = client
         .post(format!("{base}/v1/assembly"))
@@ -671,6 +709,12 @@ mod workflow_file_tests {
             github_repo: None,
             github_issue: None,
             github_create: false,
+            front_adapter: None,
+            front_model: None,
+            brain_adapter: None,
+            brain_model: None,
+            watchdog_after: 2,
+            post_merge_review: false,
             dry_run,
         }
     }

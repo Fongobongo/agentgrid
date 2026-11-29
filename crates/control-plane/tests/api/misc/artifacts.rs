@@ -260,6 +260,7 @@ async fn shared_context_api_two_tasks_same_group_share_notes() {
                 consensus_group_id: None,
                 consensus_member: None,
                 opencode_override: None,
+                adapter_env_overrides: Default::default(),
                 github_push: false,
                 github_repo: None,
                 github_issue: None,

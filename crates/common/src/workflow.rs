@@ -1059,6 +1059,53 @@ steps:
     }
 
     #[test]
+    fn front_and_verifier_prompts_carry_the_goal() {
+        assert!(assembly_front_prompt("build a blog").contains("build a blog"));
+        let v = assembly_verifier_prompt("build a blog");
+        assert!(v.contains("build a blog"));
+        assert!(v.contains("APPROVE"));
+        assert!(v.contains("depends_on"));
+    }
+
+    #[test]
+    fn retry_verdict_is_strict_and_fail_closed() {
+        assert_eq!(
+            parse_retry_verdict("RETRY: rewrite the parser first"),
+            RetryVerdict::Retry("rewrite the parser first".into())
+        );
+        assert_eq!(
+            parse_retry_verdict("abort: credentials missing"),
+            RetryVerdict::Abort("credentials missing".into())
+        );
+        assert_eq!(parse_retry_verdict("looks fine"), RetryVerdict::Unclear);
+        assert_eq!(parse_retry_verdict("RETRY:"), RetryVerdict::Unclear);
+    }
+
+    #[test]
+    fn assembly_request_watchdog_default_is_two() {
+        let req: AssemblyRequest = serde_json::from_str(r#"{"goal":"x"}"#).unwrap();
+        assert_eq!(req.watchdog_after, 2);
+        assert!(!req.post_merge_review);
+    }
+
+    #[test]
+    fn adapter_env_validation_allows_models_and_denies_credentials() {
+        let mut ok = std::collections::BTreeMap::new();
+        ok.insert("AIDER_MODEL".into(), "openai/gpt-4o".into());
+        ok.insert("MODEL".into(), "x/y".into());
+        assert!(super::super::validate_adapter_env_overrides(&ok).is_ok());
+
+        let mut bad = std::collections::BTreeMap::new();
+        bad.insert("OPENAI_API_KEY".into(), "sk-secret".into());
+        assert!(super::super::validate_adapter_env_overrides(&bad).is_err());
+
+        let mut bad2 = std::collections::BTreeMap::new();
+        bad2.insert("HTTP_PROXY".into(), "http://x".into());
+        assert!(super::super::validate_adapter_env_overrides(&bad2).is_err());
+        assert_eq!(super::super::model_env_key("codex"), "OPENAI_MODEL");
+    }
+
+    #[test]
     fn default_assembly_budget_bounds_rounds_and_wall() {
         let b = default_assembly_budget();
         assert_eq!(b.max_rounds, Some(50));
@@ -1119,6 +1166,33 @@ pub struct WorkflowRun {
     /// `"mock"` as before).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
+    /// Cheap "front door" model: normalises the incoming goal before the
+    /// architect plans, and decides hard retries after the deterministic
+    /// budget is spent. `None` = inherit the run adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_model: Option<String>,
+    /// Smart "brain" model: writes the plan and checks the assembled result.
+    /// `None` = inherit the run adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_model: Option<String>,
+    /// Deterministic retries before asking the front model to decide.
+    /// `0` disables the model-driven escalation.
+    #[serde(default)]
+    pub watchdog_after: u32,
+    /// Append a smart verifier after the collector. Its verdict can emit a
+    /// repair plan that is dispatched back to the workers.
+    #[serde(default)]
+    pub post_merge_review: bool,
+    /// Node + ACP session of the brain's architect attempt. The verifier is
+    /// the same actor on the same node/session, not a fresh model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_acp_session_id: Option<String>,
 }
 
 /// A step instance inside a run.
@@ -1157,6 +1231,13 @@ pub struct WorkflowStepRun {
     pub started_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
+    /// Set while a cheap front-model task decides whether a failed step
+    /// should be retried (hybrid watchdog).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_task_id: Option<String>,
+    /// Number of repair rounds already produced by the post-merge verifier.
+    #[serde(default)]
+    pub repair_round: u32,
 }
 
 /// Request body for `POST /v1/workflows` — define a template.
@@ -1242,6 +1323,31 @@ pub struct AssemblyRequest {
     pub github_issue: Option<i64>,
     #[serde(default)]
     pub github_create: bool,
+    /// Cheap model that normalises the goal and decides hard retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_model: Option<String>,
+    /// Smart model that plans and verifies. Any adapter is allowed; the
+    /// provider/model is chosen by the operator (per-task env or opencode
+    /// override).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_model: Option<String>,
+    /// Deterministic retries before escalating to the front model. 0 = off.
+    #[serde(default = "default_watchdog_after")]
+    pub watchdog_after: u32,
+    /// Run the smart verifier after the collector; a rejection emits a repair
+    /// plan that is dispatched back to workers.
+    #[serde(default)]
+    pub post_merge_review: bool,
+}
+
+/// Default number of deterministic retries before the front model is asked
+/// to decide. Set explicitly by the caller; 0 disables escalation.
+pub fn default_watchdog_after() -> u32 {
+    2
 }
 
 /// Conservative default budget stamped onto auto-approved assembly runs that
@@ -1290,6 +1396,77 @@ pub fn assembly_collector_prompt() -> String {
      Verify the tree is coherent and complete (every part present, no conflicts \
      left over), fix anything incoherent, and finish cleanly. Do not drop any part."
         .to_string()
+}
+
+/// Prompt for the cheap front step. It normalises the operator goal into a
+/// self-contained brief; its output reaches the architect through the typed
+/// handoff mailbox.
+pub fn assembly_front_prompt(goal: &str) -> String {
+    format!(
+        "Normalise this build request for a planning agent. Restate the goal \
+         precisely, list acceptance criteria and constraints, and name the \
+         parts that can be built in parallel. Do not implement anything and \
+         do not emit a plan. Request: {goal}"
+    )
+}
+
+/// Prompt for the smart post-merge verifier. The same actor that wrote the
+/// plan checks the merged result.
+pub fn assembly_verifier_prompt(goal: &str) -> String {
+    format!(
+        "You planned this assembly. Verify the merged worktree against the \
+         original goal: {goal}\n\
+         If it is complete and coherent, reply APPROVE.\n\
+         If not, emit ONLY a machine-readable YAML repair plan (same shape as \
+         your original plan: id/prompt/depends_on/role/adapter) describing the \
+         worker steps needed to fix it. Do not add a merge step."
+    )
+}
+
+/// Verdict of the cheap front model when a worker exhausted its deterministic
+/// retry budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryVerdict {
+    /// Retry with a (possibly corrected) prompt.
+    Retry(String),
+    /// Stop: the failure is terminal.
+    Abort(String),
+    /// Unparseable answer — fail closed, block for a human.
+    Unclear,
+}
+
+/// Parse a front-model verdict. Deliberately strict: only a leading
+/// `RETRY:` / `ABORT:` line is honoured; anything else fails closed.
+pub fn parse_retry_verdict(text: &str) -> RetryVerdict {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
+    let upper = line.to_ascii_uppercase();
+    if upper.starts_with("RETRY:") {
+        let body = line
+            .split_once(':')
+            .map(|(_, b)| b.trim().to_string())
+            .unwrap_or_default();
+        return if body.is_empty() {
+            RetryVerdict::Unclear
+        } else {
+            RetryVerdict::Retry(body)
+        };
+    }
+    if upper.starts_with("ABORT:") {
+        let reason = line
+            .split_once(':')
+            .map(|(_, b)| b.trim().to_string())
+            .unwrap_or_default();
+        return if reason.is_empty() {
+            RetryVerdict::Unclear
+        } else {
+            RetryVerdict::Abort(reason)
+        };
+    }
+    RetryVerdict::Unclear
 }
 
 /// `GET /v1/workflow-runs/{id}` response: the run plus its step instances.

@@ -11,10 +11,16 @@ describe('buildAssemblyBody', () => {
     githubRepo: '',
     githubIssue: '',
     githubCreate: false,
+    frontAdapter: '',
+    frontModel: '',
+    brainAdapter: '',
+    brainModel: '',
+    watchdogAfter: 2,
+    postMergeReview: false,
   };
 
-  it('sends the goal alone by default (server defaults apply)', () => {
-    expect(buildAssemblyBody(base)).toEqual({ goal: 'build a blog' });
+  it('sends the goal + watchdog default by default', () => {
+    expect(buildAssemblyBody(base)).toEqual({ goal: 'build a blog', watchdog_after: 2 });
   });
 
   it('passes autopilot + publish flags through', () => {
@@ -27,6 +33,12 @@ describe('buildAssemblyBody', () => {
       githubRepo: 'acme/blog',
       githubIssue: '7',
       githubCreate: true,
+      frontAdapter: 'opencode',
+      frontModel: 'anthropic/claude-haiku',
+      brainAdapter: 'opencode',
+      brainModel: 'openai/gpt-5',
+      watchdogAfter: 3,
+      postMergeReview: true,
     });
     expect(b).toEqual({
       goal: 'build a blog',
@@ -37,11 +49,17 @@ describe('buildAssemblyBody', () => {
       github_repo: 'acme/blog',
       github_issue: 7,
       github_create: true,
+      front_adapter: 'opencode',
+      front_model: 'anthropic/claude-haiku',
+      brain_adapter: 'opencode',
+      brain_model: 'openai/gpt-5',
+      watchdog_after: 3,
+      post_merge_review: true,
     });
   });
 
   it('drops blank optionals', () => {
     const b = buildAssemblyBody({ ...base, adapter: '  ', githubRepo: ' ' });
-    expect(b).toEqual({ goal: 'build a blog' });
+    expect(b).toEqual({ goal: 'build a blog', watchdog_after: 2 });
   });
 });

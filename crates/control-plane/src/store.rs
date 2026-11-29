@@ -1282,6 +1282,14 @@ fn row_to_task_view(r: &sqlx::sqlite::SqliteRow) -> TaskView {
             .ok()
             .flatten()
             .and_then(|s| serde_json::from_str::<agentgrid_common::OpencodeOverride>(&s).ok()),
+        adapter_env_overrides: r
+            .try_get::<Option<String>, _>("adapter_env_overrides")
+            .ok()
+            .flatten()
+            .and_then(|s| {
+                serde_json::from_str::<std::collections::BTreeMap<String, String>>(&s).ok()
+            })
+            .unwrap_or_default(),
         // Competitor-gap feature (GitHub write-back): informational echo.
         github_repo: r.try_get::<Option<String>, _>("github_repo").ok().flatten(),
         github_issue: r.try_get::<Option<i64>, _>("github_issue").ok().flatten(),

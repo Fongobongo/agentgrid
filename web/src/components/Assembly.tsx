@@ -11,6 +11,12 @@ export interface AssemblyForm {
   githubRepo: string;
   githubIssue: string;
   githubCreate: boolean;
+  frontAdapter: string;
+  frontModel: string;
+  brainAdapter: string;
+  brainModel: string;
+  watchdogAfter: number;
+  postMergeReview: boolean;
 }
 
 /// Pure body builder for `POST /v1/assembly` (unit-tested; the component
@@ -25,6 +31,12 @@ export function buildAssemblyBody(f: AssemblyForm): Record<string, unknown> {
   if (f.githubRepo.trim()) body.github_repo = f.githubRepo.trim();
   if (f.githubIssue.trim()) body.github_issue = Number(f.githubIssue);
   if (f.githubCreate) body.github_create = true;
+  if (f.frontAdapter.trim()) body.front_adapter = f.frontAdapter.trim();
+  if (f.frontModel.trim()) body.front_model = f.frontModel.trim();
+  if (f.brainAdapter.trim()) body.brain_adapter = f.brainAdapter.trim();
+  if (f.brainModel.trim()) body.brain_model = f.brainModel.trim();
+  body.watchdog_after = f.watchdogAfter;
+  if (f.postMergeReview) body.post_merge_review = true;
   return body;
 }
 
@@ -43,6 +55,12 @@ export default function Assembly({
   const [githubRepo, setGithubRepo] = useState("");
   const [githubIssue, setGithubIssue] = useState("");
   const [githubCreate, setGithubCreate] = useState(false);
+  const [frontAdapter, setFrontAdapter] = useState("");
+  const [frontModel, setFrontModel] = useState("");
+  const [brainAdapter, setBrainAdapter] = useState("");
+  const [brainModel, setBrainModel] = useState("");
+  const [watchdogAfter, setWatchdogAfter] = useState(2);
+  const [postMergeReview, setPostMergeReview] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -69,6 +87,12 @@ export default function Assembly({
           githubRepo,
           githubIssue,
           githubCreate,
+          frontAdapter,
+          frontModel,
+          brainAdapter,
+          brainModel,
+          watchdogAfter,
+          postMergeReview,
         }),
       );
       onCreated(run.id);
@@ -125,6 +149,59 @@ export default function Assembly({
           Auto-approve plan (skip the PlanReady pause; audited)
         </label>
         <details>
+          <summary>Front door (cheap) / brain (smart) models</summary>
+          <label>
+            Front adapter (empty = adapter above)
+            <input
+              value={frontAdapter}
+              onChange={(e) => setFrontAdapter(e.target.value)}
+              placeholder="opencode"
+            />
+          </label>
+          <label>
+            Front model (empty = node default)
+            <input
+              value={frontModel}
+              onChange={(e) => setFrontModel(e.target.value)}
+              placeholder="anthropic/claude-haiku"
+            />
+          </label>
+          <label>
+            Brain adapter (empty = adapter above)
+            <input
+              value={brainAdapter}
+              onChange={(e) => setBrainAdapter(e.target.value)}
+              placeholder="opencode"
+            />
+          </label>
+          <label>
+            Brain model (empty = node default)
+            <input
+              value={brainModel}
+              onChange={(e) => setBrainModel(e.target.value)}
+              placeholder="openai/gpt-5"
+            />
+          </label>
+          <label>
+            Deterministic retries before front-model decision
+            <input
+              type="number"
+              min={0}
+              max={100}
+              value={watchdogAfter}
+              onChange={(e) => setWatchdogAfter(Number(e.target.value) || 0)}
+            />
+          </label>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={postMergeReview}
+              onChange={(e) => setPostMergeReview(e.target.checked)}
+            />
+            Smart verifier after merge (with repair loop)
+          </label>
+        </details>
+        <details>
           <summary>GitHub publish (collector step)</summary>
           <label className="check">
             <input
@@ -163,7 +240,7 @@ export default function Assembly({
           {busy ? "Starting…" : "Assemble"}
         </button>
       </form>
-      <pre>{JSON.stringify(buildAssemblyBody({ goal, adapter, repository, autoApprove, githubPush, githubRepo, githubIssue, githubCreate }), null, 2)}</pre>
+      <pre>{JSON.stringify(buildAssemblyBody({ goal, adapter, repository, autoApprove, githubPush, githubRepo, githubIssue, githubCreate, frontAdapter, frontModel, brainAdapter, brainModel, watchdogAfter, postMergeReview }), null, 2)}</pre>
     </section>
   );
 }

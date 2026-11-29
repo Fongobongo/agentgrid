@@ -103,7 +103,7 @@ async fn assembly_create_run_and_reject_bad_input() {
     assert_eq!(run.get("adapter").unwrap(), "mock");
     let rid = run.get("id").unwrap().as_str().unwrap().to_string();
 
-    // The ephemeral template holds one expandable architect step.
+    // The ephemeral template holds a cheap front step + the expanding architect.
     let tpl_id = run.get("template_id").unwrap().as_str().unwrap();
     let resp = app
         .clone()
@@ -114,7 +114,8 @@ async fn assembly_create_run_and_reject_bad_input() {
     let tpl: serde_json::Value =
         serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
     let steps = tpl.get("steps").unwrap().as_array().unwrap();
-    assert_eq!(steps.len(), 1);
+    assert_eq!(steps.len(), 2);
+    assert_eq!(steps[0].get("id").unwrap(), "front");
     assert_eq!(steps[0].get("role").unwrap(), "architect");
     assert!(steps[0]
         .get("prompt")
@@ -122,8 +123,13 @@ async fn assembly_create_run_and_reject_bad_input() {
         .as_str()
         .unwrap()
         .contains("build a blog"));
+    assert_eq!(steps[1].get("id").unwrap(), "arch");
+    assert_eq!(
+        steps[1].get("depends_on").unwrap().clone(),
+        json!(["front"])
+    );
 
-    // show run + steps: only the architect so far.
+    // show run + steps: front + architect so far.
     let resp = app
         .clone()
         .oneshot(get_auth(&format!("/v1/workflow-runs/{rid}"), &token))

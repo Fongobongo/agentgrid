@@ -271,6 +271,7 @@ export interface CreateTaskInput {
   group_id?: string;
   agent_id?: string;
   opencode_override?: { model?: string; small_model?: string };
+  adapter_env_overrides?: Record<string, string>;
   github_push?: boolean;
   github_repo?: string;
   github_issue?: number;

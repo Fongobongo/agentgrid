@@ -256,6 +256,8 @@ impl ControlPlane {
                 "goal": goal,
                 "adapter": adapter,
                 "auto_approve_plan": true,
+                "watchdog_after": 2,
+                "post_merge_review": true,
             }))
             .send()
             .await?;

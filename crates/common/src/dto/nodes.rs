@@ -1,6 +1,7 @@
 //! nodes DTOs. Re-exported from `crate`.
 
 use super::*;
+use std::collections::BTreeMap;
 
 /// Node registration/health status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +268,11 @@ pub struct Assignment {
     /// override can never leak into later attempts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_override: Option<OpencodeOverride>,
+    /// Per-task model/provider env overrides for any adapter. The node injects
+    /// them into the attempt child process; credential keys are rejected by
+    /// the control plane before assignment.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapter_env_overrides: BTreeMap<String, String>,
     /// Competitor-gap feature (GitHub write-back): when true the node pushes
     /// the attempt branch, opens a PR and comments on the linked issue after
     /// a successful finish (best-effort; see attempt_runner).

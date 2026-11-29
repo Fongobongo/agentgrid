@@ -28,6 +28,7 @@ async fn list_tasks_filters_by_status_repository_node() {
             consensus_group_id: None,
             consensus_member: None,
             opencode_override: None,
+            adapter_env_overrides: Default::default(),
             github_push: false,
             github_repo: None,
             github_issue: None,
@@ -125,6 +126,7 @@ async fn list_tasks_keyset_pagination() {
             consensus_group_id: None,
             consensus_member: None,
             opencode_override: None,
+            adapter_env_overrides: Default::default(),
             github_push: false,
             github_repo: None,
             github_issue: None,
@@ -253,6 +255,7 @@ async fn create_task_response_matches_the_stored_row() {
             small_model: Some("x/z".into()),
             config: Some(json!({ "theme": "dark" })),
         }),
+        adapter_env_overrides: Default::default(),
         github_push: false,
         github_repo: Some("owner/name".into()),
         github_issue: Some(7),
@@ -318,6 +321,7 @@ async fn approvals_keyset_pagination() {
         consensus_group_id: None,
         consensus_member: None,
         opencode_override: None,
+        adapter_env_overrides: Default::default(),
         github_push: false,
         github_repo: None,
         github_issue: None,
@@ -452,6 +456,7 @@ async fn attempt_detail_and_tag_crud() {
         consensus_group_id: None,
         consensus_member: None,
         opencode_override: None,
+        adapter_env_overrides: Default::default(),
         github_push: false,
         github_repo: None,
         github_issue: None,
@@ -573,4 +578,49 @@ async fn spa_fallback_serves_embedded_ui() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn create_task_rejects_credential_env_override() {
+    let state = AppState::open_temp().await.unwrap();
+    let app = build_router(state);
+    let token = test_token(&app).await;
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert("OPENAI_API_KEY".into(), "sk-should-never-land".into());
+    let body = serde_json::to_string(&CreateTaskRequest {
+        prompt: "p".into(),
+        repository: "demo".into(),
+        adapter: "mock".into(),
+        requested_node_id: None,
+        timeout_secs: None,
+        validation_command: None,
+        base_commit: None,
+        parent_acp_session_id: None,
+        security_profile: None,
+        network_mode: None,
+        group_id: None,
+        agent_id: None,
+        consensus_group_id: None,
+        consensus_member: None,
+        opencode_override: None,
+        adapter_env_overrides: overrides,
+        github_push: false,
+        github_repo: None,
+        github_issue: None,
+        github_base_ref: None,
+        github_create: false,
+        max_attempts: 1,
+        retry_on_node_loss: None,
+        consensus_mode: None,
+        review_of: None,
+        max_tokens: None,
+        max_cost_cents: None,
+    })
+    .unwrap();
+    let resp = app
+        .clone()
+        .oneshot(post_auth("/v1/tasks", body, &token))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }

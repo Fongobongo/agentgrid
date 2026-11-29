@@ -835,6 +835,21 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
                 }
             }
         }
+        // Per-task model/provider overrides work for ANY adapter. The CP
+        // validates keys at create time; the node repeats the credential
+        // guard so a malformed assignment can never smuggle a secret through.
+        for (k, v) in &assignment.adapter_env_overrides {
+            let upper = k.to_ascii_uppercase();
+            if ["KEY", "TOKEN", "SECRET", "AUTH", "PASSWORD", "CREDENTIAL"]
+                .iter()
+                .any(|p| upper.contains(p))
+            {
+                tracing::warn!(key = %k, "refusing credential env override on attempt");
+                continue;
+            }
+            spawn_env.retain(|(ek, _)| ek != k);
+            spawn_env.push((k.clone(), v.clone()));
+        }
         // Feature "opencode profiles": per-attempt override merged over the
         // node's on-disk profile and injected via OPENCODE_CONFIG_CONTENT
         // (env-only; the variable dies with the child process so it cannot

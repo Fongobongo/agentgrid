@@ -7,6 +7,7 @@ use super::{
 use agentgrid_common::{Assignment, NodeEligibility, NodeStatus, NodeView, TaskEligibility};
 use anyhow::Result;
 use sqlx::Row;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// Task-level fields an `Assignment` is built from. Both construction sites
@@ -31,6 +32,7 @@ struct AssignmentFields {
     consensus_group_id: Option<String>,
     consensus_member: Option<String>,
     opencode_override: Option<String>,
+    adapter_env_overrides: String,
     github_push: bool,
     github_repo: Option<String>,
     github_issue: Option<i64>,
@@ -74,6 +76,10 @@ fn finish_assignment(
         opencode_override: f
             .opencode_override
             .and_then(|s| serde_json::from_str::<agentgrid_common::OpencodeOverride>(&s).ok()),
+        adapter_env_overrides: serde_json::from_str::<BTreeMap<String, String>>(
+            &f.adapter_env_overrides,
+        )
+        .unwrap_or_default(),
         github_push: f.github_push,
         github_repo: f.github_repo,
         github_issue: f.github_issue,
@@ -101,6 +107,7 @@ impl Store {
                     t.validation_command AS task_validation, t.base_commit, \
                     t.parent_acp_session_id, t.network_mode, t.group_id, \
                     t.consensus_group_id, t.consensus_member, t.opencode_override, \
+                    t.adapter_env_overrides, \
                     t.github_push, t.github_repo, t.github_issue, t.github_base_ref, t.github_create, t.max_tokens, t.max_cost_cents, \
                     r.git_url, r.default_branch, r.validation_command AS repo_validation \
              FROM attempts a \
@@ -172,6 +179,9 @@ impl Store {
                         .try_get::<Option<String>, _>("opencode_override")
                         .ok()
                         .flatten(),
+                    adapter_env_overrides: c
+                        .try_get::<String, _>("adapter_env_overrides")
+                        .unwrap_or_else(|_| "{}".into()),
                     github_push: c.try_get::<bool, _>("github_push").unwrap_or_default(),
                     github_repo: c.try_get("github_repo").ok().flatten(),
                     github_issue: c.try_get("github_issue").ok().flatten(),
@@ -239,7 +249,7 @@ impl Store {
         .await?;
         let avoid_exempt: i64 = i64::from(other_online == 0);
         let cands = sqlx::query(
-            "SELECT id, prompt, adapter, repository, timeout_secs, validation_command, base_commit, parent_acp_session_id, created_at, security_profile, network_mode, group_id, consensus_group_id, consensus_member, opencode_override, github_push, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents FROM tasks \
+            "SELECT id, prompt, adapter, repository, timeout_secs, validation_command, base_commit, parent_acp_session_id, created_at, security_profile, network_mode, group_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents FROM tasks \
              WHERE status = 'queued' AND (requested_node_id IS NULL OR requested_node_id = ?) \
                AND (avoid_node_id IS NULL OR avoid_node_id != ? OR ? = 1) \
              ORDER BY created_at ASC",
@@ -699,6 +709,9 @@ impl Store {
                             .try_get::<Option<String>, _>("opencode_override")
                             .ok()
                             .flatten(),
+                        adapter_env_overrides: c
+                            .try_get::<String, _>("adapter_env_overrides")
+                            .unwrap_or_else(|_| "{}".into()),
                         github_push: c.try_get::<bool, _>("github_push").unwrap_or_default(),
                         github_repo: c.try_get("github_repo").ok().flatten(),
                         github_issue: c.try_get("github_issue").ok().flatten(),

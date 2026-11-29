@@ -345,6 +345,7 @@ async fn artifact_list_returns_names_and_meta_in_order() {
             consensus_group_id: None,
             consensus_member: None,
             opencode_override: None,
+            adapter_env_overrides: Default::default(),
             github_push: false,
             github_repo: None,
             github_issue: None,

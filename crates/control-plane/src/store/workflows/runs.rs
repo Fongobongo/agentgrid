@@ -7,6 +7,7 @@ use super::{
     from_snake, iso_to_unix, now_iso, page_limit, parse_autonomy_level, role_str_status,
     schedule_from_row, unix_to_iso, workflow_budget_from_col, KEYSET_ORDER, KEYSET_PREDICATE,
 };
+use crate::store::events;
 use crate::Store;
 use agentgrid_common::{
     CreateTaskRequest, TaskStatus, WorkflowBudget, WorkflowRole, WorkflowRun, WorkflowRunStatus,
@@ -15,7 +16,53 @@ use agentgrid_common::{
 };
 use anyhow::Result;
 use sqlx::Row;
+use std::collections::BTreeMap;
 use uuid::Uuid;
+
+/// Select the model config of the actor that owns a step. The expanding
+/// architect and every verifier are the smart "brain"; the intake architect
+/// is the cheap "front". Workers inherit the node's normal configuration.
+fn role_model(
+    run: &WorkflowRun,
+    role: WorkflowRole,
+    expandable: Option<bool>,
+) -> (
+    Option<agentgrid_common::OpencodeOverride>,
+    BTreeMap<String, String>,
+) {
+    let (adapter, model) = match role {
+        WorkflowRole::Architect if expandable.unwrap_or(false) => {
+            (run.brain_adapter.as_deref(), run.brain_model.as_deref())
+        }
+        WorkflowRole::Architect => (run.front_adapter.as_deref(), run.front_model.as_deref()),
+        WorkflowRole::Verifier => (run.brain_adapter.as_deref(), run.brain_model.as_deref()),
+        _ => return (None, BTreeMap::new()),
+    };
+    let Some(model) = model.filter(|m| !m.is_empty()) else {
+        return (None, BTreeMap::new());
+    };
+    let adapter = adapter
+        .or(run.adapter.as_deref())
+        .unwrap_or("mock")
+        .to_string();
+    if adapter.starts_with("opencode") {
+        (
+            Some(agentgrid_common::OpencodeOverride {
+                model: Some(model.to_string()),
+                small_model: None,
+                config: None,
+            }),
+            BTreeMap::new(),
+        )
+    } else {
+        let mut env = BTreeMap::new();
+        env.insert(
+            agentgrid_common::model_env_key(&adapter).to_string(),
+            model.to_string(),
+        );
+        (None, env)
+    }
+}
 
 impl Store {
     /// Instantiate a template into a run. Creates one step instance per
@@ -131,6 +178,14 @@ impl Store {
             github_create: req.github_create,
             assembly: false,
             adapter: None,
+            front_adapter: None,
+            front_model: None,
+            brain_adapter: None,
+            brain_model: None,
+            watchdog_after: 0,
+            post_merge_review: false,
+            brain_node_id: None,
+            brain_acp_session_id: None,
         })
     }
 
@@ -158,13 +213,51 @@ impl Store {
             req.github_create,
         )
         .map_err(|e| anyhow::anyhow!("invalid assembly github target: {e}"))?;
+        for (name, model) in [
+            ("front_model", req.front_model.as_deref()),
+            ("brain_model", req.brain_model.as_deref()),
+            ("front_adapter", req.front_adapter.as_deref()),
+            ("brain_adapter", req.brain_adapter.as_deref()),
+        ] {
+            if model
+                .map(|s| s.is_empty() || s.len() > 512)
+                .unwrap_or(false)
+            {
+                anyhow::bail!("{name} must be 1..512 characters when set");
+            }
+        }
+        if req.watchdog_after > 100 {
+            anyhow::bail!("watchdog_after must be <= 100");
+        }
         let adapter = req.adapter.clone().unwrap_or_else(|| "mock".to_string());
-        let arch = agentgrid_common::WorkflowStep {
-            id: "arch".into(),
-            prompt: agentgrid_common::assembly_architect_prompt(&req.goal, &adapter),
+        let front_adapter = req
+            .front_adapter
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| adapter.clone());
+        let brain_adapter = req
+            .brain_adapter
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| adapter.clone());
+        let front = agentgrid_common::WorkflowStep {
+            id: "front".into(),
+            prompt: agentgrid_common::assembly_front_prompt(&req.goal),
             depends_on: vec![],
             role: agentgrid_common::WorkflowRole::Architect,
-            adapter: Some(adapter.clone()),
+            adapter: Some(front_adapter.clone()),
+            requested_node_id: None,
+            base_commit: req.base_commit.clone(),
+            retryable: None,
+            max_attempts: None,
+            expandable: Some(false),
+        };
+        let arch = agentgrid_common::WorkflowStep {
+            id: "arch".into(),
+            prompt: agentgrid_common::assembly_architect_prompt(&req.goal, &brain_adapter),
+            depends_on: vec!["front".into()],
+            role: agentgrid_common::WorkflowRole::Architect,
+            adapter: Some(brain_adapter.clone()),
             requested_node_id: None,
             base_commit: req.base_commit.clone(),
             retryable: None,
@@ -174,7 +267,7 @@ impl Store {
         let tpl = self
             .create_workflow_template(
                 &format!("assembly-{}", &Uuid::new_v4().to_string()[..8]),
-                &[arch],
+                &[front, arch],
                 &if req.auto_approve_plan && req.budget.is_none() {
                     Some(agentgrid_common::default_assembly_budget())
                 } else {
@@ -186,7 +279,7 @@ impl Store {
             .create_workflow_run_full(
                 &tpl.id,
                 &agentgrid_common::CreateWorkflowRunRequest {
-                    context: req.context.clone(),
+                    context: req.context.clone().or_else(|| Some(req.goal.clone())),
                     repository: req.repository.clone(),
                     base_commit: req.base_commit.clone(),
                     auto_approve_plan: req.auto_approve_plan,
@@ -198,14 +291,30 @@ impl Store {
             )
             .await?;
         self.write_one(
-            sqlx::query("UPDATE workflow_runs SET assembly = 1, adapter = ? WHERE id = ?")
-                .bind(&adapter)
-                .bind(&run.id),
+            sqlx::query(
+                "UPDATE workflow_runs SET assembly = 1, adapter = ?, \
+                 front_adapter = ?, front_model = ?, brain_adapter = ?, brain_model = ?, \
+                 watchdog_after = ?, post_merge_review = ? WHERE id = ?",
+            )
+            .bind(&adapter)
+            .bind(&front_adapter)
+            .bind(req.front_model.as_deref())
+            .bind(&brain_adapter)
+            .bind(req.brain_model.as_deref())
+            .bind(req.watchdog_after as i64)
+            .bind(if req.post_merge_review { 1i64 } else { 0 })
+            .bind(&run.id),
         )
         .await?;
         Ok(WorkflowRun {
             assembly: true,
             adapter: Some(adapter),
+            front_adapter: Some(front_adapter),
+            front_model: req.front_model.clone(),
+            brain_adapter: Some(brain_adapter),
+            brain_model: req.brain_model.clone(),
+            watchdog_after: req.watchdog_after,
+            post_merge_review: req.post_merge_review,
             ..run
         })
     }
@@ -262,6 +371,14 @@ impl Store {
                     .ok()
                     .flatten()
                     .filter(|s| !s.is_empty()),
+                front_adapter: None,
+                front_model: None,
+                brain_adapter: None,
+                brain_model: None,
+                watchdog_after: 0,
+                post_merge_review: false,
+                brain_node_id: None,
+                brain_acp_session_id: None,
             })
             .collect())
     }
@@ -379,11 +496,11 @@ impl Store {
         // unless the plan already names one (the agent's own merge wins).
         // Same txn as the expansion + CAS flip, so a crash cannot leave a
         // half-expanded run.
-        if run.assembly
-            && !steps
-                .iter()
-                .any(|s| s.role == agentgrid_common::WorkflowRole::Collector)
-        {
+        let mut merge_step_id: Option<String> = steps
+            .iter()
+            .find(|s| s.role == agentgrid_common::WorkflowRole::Collector)
+            .map(|s| s.id.clone());
+        if merge_step_id.is_none() && run.assembly {
             let dep_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
             let collector_id = format!("wfs-{}", Uuid::new_v4());
             sqlx::query(
@@ -409,6 +526,42 @@ impl Store {
             .bind(&now)
             .execute(&mut *tx)
             .await?;
+            merge_step_id = Some("collect".into());
+        }
+        // Post-merge review: the verifier IS the brain actor (same node, same
+        // ACP session, same model). It runs after the collector, and its
+        // rejection carries a repair plan that is dispatched to workers.
+        if run.post_merge_review {
+            if let Some(merge_id) = merge_step_id {
+                let verifier_id = format!("wfs-{}", Uuid::new_v4());
+                let goal = run
+                    .context
+                    .as_deref()
+                    .unwrap_or("the original assembly goal");
+                sqlx::query(
+                "INSERT INTO workflow_steps \
+                 (id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable) \
+                 VALUES (?, ?, 'verify', ?, ?, 'verifier', ?, NULL, NULL, 0, 1, 0, 'pending', ?, NULL)",
+            )
+            .bind(&verifier_id)
+            .bind(run_id)
+            .bind(agentgrid_common::assembly_verifier_prompt(goal))
+            .bind(serde_json::to_string(&[merge_id])?)
+            .bind(run.brain_adapter.as_deref().or(run.adapter.as_deref()))
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+                let role_run_id = format!("wrr-{}", Uuid::new_v4());
+                sqlx::query(
+                    "INSERT INTO role_runs (id, step_run_id, role, task_id, status, created_at) \
+                 VALUES (?, ?, 'verifier', NULL, 'pending', ?)",
+                )
+                .bind(&role_run_id)
+                .bind(&verifier_id)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         // Audit X-C2: the run-status flip used to run AFTER the expansion
         // commit. A crash (or a failed UPDATE) in that window left the run
@@ -430,6 +583,113 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Post-merge repair loop. The smart verifier emits a machine plan when it
+    /// rejects the assembled result; those steps are appended to the DAG and
+    /// a fresh verifier (the same brain actor) waits on them. The rejected
+    /// verifier is `Skipped`, not `Failed`, so the run stays alive.
+    pub(crate) async fn expand_repair_plan(
+        &self,
+        run: &WorkflowRun,
+        verifier: &WorkflowStepRun,
+        plan: &str,
+    ) -> Result<bool> {
+        const MAX_REPAIR_ROUNDS: u32 = 3;
+        let round = verifier.repair_round + 1;
+        if round > MAX_REPAIR_ROUNDS {
+            return Ok(false);
+        }
+        let steps = match agentgrid_common::parse_plan_steps(plan) {
+            Ok(s) if !s.is_empty() => s,
+            _ => return Ok(false),
+        };
+        let merge_id = verifier
+            .depends_on
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "collect".into());
+        let now = now_iso();
+        let mut tx = self.write_txn().await?;
+        let mut repair_ids = Vec::new();
+        for step in &steps {
+            let id = format!("wfs-{}", Uuid::new_v4());
+            let depends = if step.depends_on.is_empty() {
+                vec![merge_id.clone()]
+            } else {
+                step.depends_on.clone()
+            };
+            sqlx::query(
+                "INSERT INTO workflow_steps \
+                 (id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable, repair_round) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'pending', ?, NULL, ?)",
+            )
+            .bind(&id)
+            .bind(run.id.as_str())
+            .bind(step.id.as_str())
+            .bind(step.prompt.as_str())
+            .bind(serde_json::to_string(&depends)?)
+            .bind(role_str_status(step.role))
+            .bind(step.adapter.clone().or_else(|| run.adapter.clone()))
+            .bind(step.requested_node_id.as_deref())
+            .bind(step.base_commit.as_deref())
+            .bind(step.retryable.map(|b| if b { 1i64 } else { 0 }))
+            .bind(step.max_attempts.map(|m| m as i64))
+            .bind(&now)
+            .bind(round as i64)
+            .execute(&mut *tx)
+            .await?;
+            let role_run_id = format!("wrr-{}", Uuid::new_v4());
+            sqlx::query(
+                "INSERT INTO role_runs (id, step_run_id, role, task_id, status, created_at) \
+                 VALUES (?, ?, ?, NULL, 'pending', ?)",
+            )
+            .bind(&role_run_id)
+            .bind(&id)
+            .bind(role_str_status(step.role))
+            .bind(&now)
+            .execute(&mut *tx)
+            .await?;
+            repair_ids.push(step.id.clone());
+        }
+        let verifier_id = format!("wfs-{}", Uuid::new_v4());
+        let goal = run
+            .context
+            .as_deref()
+            .unwrap_or("the original assembly goal");
+        sqlx::query(
+            "INSERT INTO workflow_steps \
+             (id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable, repair_round) \
+             VALUES (?, ?, ?, ?, ?, 'verifier', ?, NULL, NULL, 0, 1, 0, 'pending', ?, NULL, ?)",
+        )
+        .bind(&verifier_id)
+        .bind(run.id.as_str())
+        .bind(format!("verify-r{round}"))
+        .bind(agentgrid_common::assembly_verifier_prompt(goal))
+        .bind(serde_json::to_string(&repair_ids)?)
+        .bind(run.brain_adapter.as_deref().or(run.adapter.as_deref()))
+        .bind(&now)
+        .bind(round as i64)
+        .execute(&mut *tx)
+        .await?;
+        let role_run_id = format!("wrr-{}", Uuid::new_v4());
+        sqlx::query(
+            "INSERT INTO role_runs (id, step_run_id, role, task_id, status, created_at) \
+             VALUES (?, ?, 'verifier', NULL, 'pending', ?)",
+        )
+        .bind(&role_run_id)
+        .bind(&verifier_id)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE workflow_steps SET status = 'skipped' WHERE id = ? AND status = 'running'",
+        )
+        .bind(verifier.id.as_str())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Current status of a task, if it exists.
@@ -590,6 +850,79 @@ impl Store {
                 | WorkflowStepStatus::Skipped
                 | WorkflowStepStatus::Blocked => continue,
                 WorkflowStepStatus::Running => {
+                    // Hybrid watchdog: a failed worker whose deterministic
+                    // budget is spent is parked with a cheap front-model task.
+                    // Its verdict decides retry (with a corrected prompt) or
+                    // abort before the step is allowed to continue.
+                    if let Some(triage_id) = step.triage_task_id.clone() {
+                        match self.get_task_status(&triage_id).await? {
+                            Some(TaskStatus::Succeeded) => {
+                                let text = events::latest_result_text(&self.pool, &triage_id)
+                                    .await?
+                                    .unwrap_or_default();
+                                match agentgrid_common::parse_retry_verdict(&text) {
+                                    agentgrid_common::RetryVerdict::Retry(corrected) => {
+                                        let req = CreateTaskRequest {
+                                            requested_node_id: step.requested_node_id.clone(),
+                                            base_commit: step
+                                                .base_commit
+                                                .clone()
+                                                .or_else(|| run.base_commit.clone()),
+                                            ..CreateTaskRequest::new(
+                                                corrected,
+                                                repo.clone(),
+                                                step.adapter
+                                                    .clone()
+                                                    .filter(|a| !a.is_empty())
+                                                    .unwrap_or_else(|| "mock".to_string()),
+                                            )
+                                        };
+                                        let tv = self.create_task(&req).await?;
+                                        self.set_role_run_task(&step.id, &tv.id).await?;
+                                        self.clear_step_triage(&step.id).await?;
+                                        created.push(tv.id);
+                                    }
+                                    agentgrid_common::RetryVerdict::Abort(reason) => {
+                                        tracing::warn!(
+                                            step = %step.step_id,
+                                            reason = %reason,
+                                            "front model aborted failed step"
+                                        );
+                                        self.clear_step_triage(&step.id).await?;
+                                        self.set_step_status(&step.id, WorkflowStepStatus::Blocked)
+                                            .await?;
+                                        self.set_role_run_status_by_step(
+                                            &step.id,
+                                            WorkflowStepStatus::Blocked,
+                                        )
+                                        .await?;
+                                    }
+                                    agentgrid_common::RetryVerdict::Unclear => {
+                                        self.clear_step_triage(&step.id).await?;
+                                        self.set_step_status(&step.id, WorkflowStepStatus::Blocked)
+                                            .await?;
+                                        self.set_role_run_status_by_step(
+                                            &step.id,
+                                            WorkflowStepStatus::Blocked,
+                                        )
+                                        .await?;
+                                    }
+                                }
+                            }
+                            Some(TaskStatus::Failed | TaskStatus::Cancelled) => {
+                                self.clear_step_triage(&step.id).await?;
+                                self.set_step_status(&step.id, WorkflowStepStatus::Blocked)
+                                    .await?;
+                                self.set_role_run_status_by_step(
+                                    &step.id,
+                                    WorkflowStepStatus::Blocked,
+                                )
+                                .await?;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     let task_link = self.step_task_id(&step.id).await?;
                     if task_link.is_none() {
                         // Audit CP-5 (wedge recovery): a Running step with no
@@ -705,6 +1038,29 @@ impl Store {
                                         if let Some(pid) =
                                             self.attempt_plan_for_task(&task_id).await?
                                         {
+                                            // Remember the planner actor. The
+                                            // post-merge verifier is the same
+                                            // node + ACP session, not a new
+                                            // model with a fresh context.
+                                            if let Some(aid) =
+                                                self.latest_attempt_id(&task_id).await?
+                                            {
+                                                if let Some(view) = self.show_attempt(&aid).await? {
+                                                    self.write_one(
+                                                        sqlx::query(
+                                                            "UPDATE workflow_runs SET brain_node_id = ?, brain_acp_session_id = ? WHERE id = ?",
+                                                        )
+                                                        .bind(if view.node_id.is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(&view.node_id)
+                                                        })
+                                                        .bind(view.parent_acp_session_id.as_deref())
+                                                        .bind(run_id),
+                                                    )
+                                                    .await?;
+                                                }
+                                            }
                                             self.set_workflow_run_plan(run_id, &pid).await?;
                                             self.set_workflow_run_status(
                                                 run_id,
@@ -776,6 +1132,54 @@ impl Store {
                                         self.set_role_run_task(&step.id, &tv.id).await?;
                                         created.push(tv.id);
                                         // step stays `Running` pending the retry
+                                    } else if step.role == WorkflowRole::Worker
+                                        && run.watchdog_after > 0
+                                        && attempts >= run.watchdog_after
+                                        && step.triage_task_id.is_none()
+                                    {
+                                        // Deterministic budget spent: hand the
+                                        // failure to the cheap front model. Its
+                                        // verdict decides retry/abort; no model
+                                        // call is made for the first N failures.
+                                        let error_code = self
+                                            .show_task(&task_id)
+                                            .await?
+                                            .and_then(|t| t.error_code)
+                                            .unwrap_or_else(|| "unknown".into());
+                                        let triage_prompt = format!(
+                                            "A worker attempt failed (error: {error_code}) on \
+                                             this task:\n{}\n\nReply with exactly one line: \
+                                             RETRY: <corrected prompt> or ABORT: <reason>. \
+                                             Do not add any other text.",
+                                            step.prompt
+                                        );
+                                        let (opencode_override, adapter_env_overrides) =
+                                            role_model(&run, WorkflowRole::Architect, Some(false));
+                                        let front_adapter = run
+                                            .front_adapter
+                                            .as_deref()
+                                            .or(run.adapter.as_deref())
+                                            .unwrap_or("mock");
+                                        let req = CreateTaskRequest {
+                                            adapter_env_overrides,
+                                            opencode_override,
+                                            ..CreateTaskRequest::new(
+                                                triage_prompt,
+                                                repo.clone(),
+                                                front_adapter.to_string(),
+                                            )
+                                        };
+                                        let tv = match self.create_task(&req).await {
+                                            Ok(tv) => tv,
+                                            Err(e) => {
+                                                let _ = self
+                                                    .set_step_attempts(&step.id, step.attempts)
+                                                    .await;
+                                                return Err(e);
+                                            }
+                                        };
+                                        self.set_step_triage(&step.id, &tv.id).await?;
+                                        created.push(tv.id);
                                     } else if step.role == WorkflowRole::Integrator
                                         || step.role == WorkflowRole::Collector
                                     {
@@ -810,6 +1214,22 @@ impl Store {
                                         )
                                         .await?;
                                     } else if step.role == WorkflowRole::Verifier {
+                                        // Post-merge review: the brain's
+                                        // rejection may carry a repair plan.
+                                        // Dispatch it to workers, then let the
+                                        // same brain actor verify again.
+                                        if run.post_merge_review {
+                                            if let Some(plan) =
+                                                self.attempt_plan_for_task(&task_id).await?
+                                            {
+                                                if self
+                                                    .expand_repair_plan(&run, step, &plan)
+                                                    .await?
+                                                {
+                                                    continue;
+                                                }
+                                            }
+                                        }
                                         // Plan 1.5 (#16): executor-verifier
                                         // trust loop. A rejected verdict (the
                                         // verifier task failed) must not fail
@@ -989,8 +1409,27 @@ impl Store {
                         } else {
                             agentgrid_common::render_handoff_block(&step.prompt, &msgs)
                         };
+                        let (opencode_override, adapter_env_overrides) =
+                            role_model(&run, step.role, step.expandable);
+                        // The verifier is the same brain actor that planned the
+                        // work: same node, same ACP session, same model config.
+                        let requested_node_id = if step.role == WorkflowRole::Verifier {
+                            run.brain_node_id
+                                .clone()
+                                .or_else(|| step.requested_node_id.clone())
+                        } else {
+                            step.requested_node_id.clone()
+                        };
+                        let parent_acp_session_id = if step.role == WorkflowRole::Verifier {
+                            run.brain_acp_session_id.clone()
+                        } else {
+                            None
+                        };
                         let req = CreateTaskRequest {
-                            requested_node_id: step.requested_node_id.clone(),
+                            requested_node_id,
+                            parent_acp_session_id,
+                            opencode_override,
+                            adapter_env_overrides,
                             base_commit: step
                                 .base_commit
                                 .clone()
@@ -1092,5 +1531,67 @@ impl Store {
                 .await?;
         }
         Ok(created)
+    }
+}
+
+#[cfg(test)]
+mod role_model_tests {
+    use super::*;
+
+    fn run() -> WorkflowRun {
+        WorkflowRun {
+            id: "wfr-t".into(),
+            template_id: "tpl".into(),
+            status: WorkflowRunStatus::Running,
+            created_at: String::new(),
+            finished_at: None,
+            context: None,
+            repository: None,
+            base_commit: None,
+            auto_approve_plan: false,
+            github_push: false,
+            github_repo: None,
+            github_issue: None,
+            github_create: false,
+            assembly: true,
+            adapter: Some("opencode".into()),
+            front_adapter: Some("opencode".into()),
+            front_model: Some("cheap/model".into()),
+            brain_adapter: Some("opencode".into()),
+            brain_model: Some("smart/model".into()),
+            watchdog_after: 2,
+            post_merge_review: true,
+            brain_node_id: Some("node-brain".into()),
+            brain_acp_session_id: Some("sess-brain".into()),
+        }
+    }
+
+    #[test]
+    fn opencode_brain_uses_per_task_override_not_front_model() {
+        let (oo, env) = role_model(&run(), WorkflowRole::Architect, Some(true));
+        assert_eq!(oo.and_then(|o| o.model).as_deref(), Some("smart/model"));
+        assert!(env.is_empty());
+        let (front_oo, _) = role_model(&run(), WorkflowRole::Architect, Some(false));
+        assert_eq!(
+            front_oo.and_then(|o| o.model).as_deref(),
+            Some("cheap/model")
+        );
+    }
+
+    #[test]
+    fn non_opencode_verifier_gets_adapter_specific_env() {
+        let mut r = run();
+        r.brain_adapter = Some("codex".into());
+        r.brain_model = Some("gpt-5".into());
+        let (oo, env) = role_model(&r, WorkflowRole::Verifier, None);
+        assert!(oo.is_none());
+        assert_eq!(env.get("OPENAI_MODEL").map(String::as_str), Some("gpt-5"));
+    }
+
+    #[test]
+    fn workers_inherit_node_default_model() {
+        let (oo, env) = role_model(&run(), WorkflowRole::Worker, None);
+        assert!(oo.is_none());
+        assert!(env.is_empty());
     }
 }
