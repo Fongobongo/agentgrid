@@ -1,7 +1,11 @@
+#[path = "internal/compress.rs"]
 pub mod compress;
+#[path = "internal/contracts.rs"]
+pub mod contracts;
 pub mod deploy_env;
 pub mod policy;
 pub mod runtime_config;
+#[path = "internal/seal.rs"]
 pub mod seal;
 pub mod workflow;
 pub mod ws;
@@ -23,13 +27,17 @@ pub use workflow::{
     WorkflowStep, WorkflowStepRun, WorkflowStepStatus, WorkflowTemplate,
 };
 
+pub use contracts::*;
+
 use serde::{Deserialize, Serialize};
 pub mod approval;
 pub mod cluster;
 pub mod context;
 pub mod mcp;
 pub mod profile;
+#[path = "internal/skills_trust.rs"]
 pub mod skills_trust;
+#[path = "internal/state_machine.rs"]
 mod state_machine;
 pub mod version;
 

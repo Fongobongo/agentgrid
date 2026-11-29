@@ -14,7 +14,7 @@ use crate::AppState;
 /// the on-read pull repairs any replica that was down during the push.
 pub async fn push_eager(state: &AppState, attempt_id: &str, name: &str) {
     let rt = &state.ha;
-    if !rt.is_ha() || !rt.is_leader() || rt.config.artifact_sync != ArtifactSync::Eager {
+    if !rt.is_ha() || !rt.is_leader() || rt.artifact_sync() != ArtifactSync::Eager {
         return;
     }
     let blob = match state.store.artifact_blob_meta(attempt_id, name).await {
@@ -40,13 +40,13 @@ pub async fn push_eager(state: &AppState, attempt_id: &str, name: &str) {
             return;
         }
     };
-    if let Some(s3) = &rt.s3 {
-        if let Err(e) = s3.put_artifact(&sha, &bytes).await {
+    if rt.has_s3() {
+        if let Err(e) = rt.s3_put_artifact(&sha, &bytes).await {
             tracing::warn!("HA artifact push to object storage failed: {e}");
         }
         return;
     }
-    for peer in &rt.config.peers {
+    for peer in rt.peers() {
         if let Err(e) =
             transport::put_artifact(rt, &peer.url, attempt_id, &blob.stored_name, &sha, &bytes)
                 .await
@@ -96,8 +96,8 @@ pub async fn ensure_attempt_local(state: &AppState, attempt_id: &str, name: &str
             return;
         }
     }
-    if let Some(s3) = &rt.s3 {
-        match s3.get_artifact(&sha).await {
+    if rt.has_s3() {
+        match rt.s3_get_artifact(&sha).await {
             Ok(Some(bytes)) if agentgrid_common::sha256_hex(&bytes) == sha => {
                 match state
                     .store
@@ -123,12 +123,12 @@ pub async fn ensure_attempt_local(state: &AppState, attempt_id: &str, name: &str
         return;
     }
     let mut bases: Vec<String> = Vec::new();
-    if let Some(leader) = rt.shared.leader() {
-        if leader.id != rt.config.node_id && rt.config.peers.iter().any(|p| p.id == leader.id) {
+    if let Some(leader) = rt.leader() {
+        if leader.id != rt.node_id() && rt.peers().iter().any(|p| p.id == leader.id) {
             bases.push(leader.url);
         }
     }
-    for peer in &rt.config.peers {
+    for peer in rt.peers() {
         if !bases.contains(&peer.url) {
             bases.push(peer.url.clone());
         }

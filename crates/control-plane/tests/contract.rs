@@ -33,10 +33,16 @@ fn openapi_doc() -> Value {
     serde_saphyr::from_str(&raw).expect("docs/openapi.yaml must parse as YAML")
 }
 
-/// Routes registered in `build_router` (extracted from the router builder in
-/// lib.rs). Kept in sync by the test below.
+/// Routes registered by the router builder. The builder moved out of `lib.rs`
+/// into `routes::router` so callers get one `Router` instead of knowing every
+/// handler; read both files so the contract stays with the route table.
 fn code_routes() -> BTreeSet<String> {
-    repo_file("crates/control-plane/src/lib.rs")
+    let sources = format!(
+        "{}\n{}",
+        repo_file("crates/control-plane/src/lib.rs"),
+        repo_file("crates/control-plane/src/routes/mod.rs")
+    );
+    sources
         .lines()
         .filter_map(|l| {
             // Both `.route("/v1/...", ...)` and the multiline form
@@ -44,7 +50,7 @@ fn code_routes() -> BTreeSet<String> {
             let trimmed = l.trim();
             if let Some(rest) = trimmed.strip_prefix(".route(\"") {
                 rest.split('"').next().map(|p| p.to_string())
-            } else if trimmed.starts_with('"') && trimmed.contains("/v1") {
+            } else if trimmed.starts_with('"') && trimmed.contains('/') {
                 trimmed.split('"').nth(1).map(|p| p.to_string())
             } else {
                 None

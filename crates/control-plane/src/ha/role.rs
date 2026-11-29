@@ -8,14 +8,14 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use anyhow::Result;
 
 use super::backend::S3Client;
-use super::config::{HaConfig, HaMode, NodeRole, ReplBackend};
-use super::shared::HaShared;
+use super::config::{ArtifactSync, HaConfig, HaMode, HaPeer, NodeRole, ReplBackend, RpoMode};
+use super::shared::{mono_ms, HaShared, LeaderInfo, PeerSeen};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -65,16 +65,6 @@ impl fmt::Display for FencedError {
 
 impl std::error::Error for FencedError {}
 
-static MONO_START: OnceLock<Instant> = OnceLock::new();
-
-pub(crate) fn mono_ms() -> u64 {
-    MONO_START
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
-}
-
 /// Lease deadline `ttl` from now (monotonic milliseconds).
 pub(crate) fn lease_deadline(ttl: Duration) -> u64 {
     mono_ms().saturating_add(ttl.as_millis().min(u128::from(u64::MAX)) as u64)
@@ -84,6 +74,10 @@ pub(crate) fn lease_deadline(ttl: Duration) -> u64 {
 pub struct HaGate {
     role: AtomicU8,
     epoch: AtomicU64,
+    /// How many times the epoch was adopted from durable state. Epoch moves
+    /// are rare and security-relevant (a wrong epoch fences every writer), so
+    /// they are counted rather than being a silent field write.
+    epoch_adoptions: AtomicU64,
     /// Monotonic milliseconds; `u64::MAX` means "no lease required" (single).
     lease_until_ms: AtomicU64,
     fenced_writes: AtomicU64,
@@ -105,6 +99,7 @@ impl HaGate {
         Arc::new(Self {
             role: AtomicU8::new(HaRole::Single as u8),
             epoch: AtomicU64::new(0),
+            epoch_adoptions: AtomicU64::new(0),
             lease_until_ms: AtomicU64::new(u64::MAX),
             fenced_writes: AtomicU64::new(0),
             admitted_writes: AtomicU64::new(0),
@@ -117,6 +112,7 @@ impl HaGate {
         Arc::new(Self {
             role: AtomicU8::new(role as u8),
             epoch: AtomicU64::new(epoch),
+            epoch_adoptions: AtomicU64::new(0),
             lease_until_ms: AtomicU64::new(lease),
             fenced_writes: AtomicU64::new(0),
             admitted_writes: AtomicU64::new(0),
@@ -238,8 +234,32 @@ impl HaGate {
         self.role.store(HaRole::Standby as u8, Ordering::Release);
     }
 
-    pub fn set_epoch(&self, epoch: u64) {
-        self.epoch.store(epoch, Ordering::Release);
+    /// Adopt an epoch from durable cluster state. A restore can move the
+    /// epoch backwards; that is recorded so an unexpected rewind is visible.
+    pub fn adopt_epoch(&self, epoch: u64) {
+        let previous = self.epoch.swap(epoch, Ordering::AcqRel);
+        if previous != epoch {
+            self.epoch_adoptions.fetch_add(1, Ordering::Relaxed);
+            if epoch < previous {
+                tracing::warn!(previous, epoch, "HA epoch moved backwards on restore");
+            }
+        }
+    }
+
+    /// Observe an epoch learned from a peer or an S3 object. Only a strictly
+    /// newer epoch wins: an old message must never roll the gate back.
+    pub fn observe_epoch(&self, epoch: u64) -> bool {
+        if epoch > self.epoch.load(Ordering::Acquire) {
+            self.adopt_epoch(epoch);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// How many epochs were adopted since this gate was created (ops).
+    pub fn epoch_adoptions(&self) -> u64 {
+        self.epoch_adoptions.load(Ordering::Relaxed)
     }
 
     pub fn note_fenced_write(&self) {
@@ -345,6 +365,96 @@ impl HaRuntime {
         Ok(())
     }
 
+    /// Read-only view of the cluster configuration. Config is public data;
+    /// callers read values from it, they do not help manage it.
+    pub fn config(&self) -> &HaConfig {
+        &self.config
+    }
+
+    pub fn node_id(&self) -> String {
+        self.config.node_id.clone()
+    }
+
+    pub fn cluster_id(&self) -> String {
+        self.config.cluster_id.clone()
+    }
+
+    pub fn cluster_token(&self) -> String {
+        self.config.cluster_token.clone()
+    }
+
+    pub fn advertise_url(&self) -> String {
+        self.config.advertise_url.clone()
+    }
+
+    pub fn peers(&self) -> Vec<HaPeer> {
+        self.config.peers.clone()
+    }
+
+    pub fn witnesses(&self) -> Vec<HaPeer> {
+        self.config.witnesses.clone()
+    }
+
+    pub fn witness_dir(&self) -> std::path::PathBuf {
+        self.config.witness_dir.clone()
+    }
+
+    pub fn data_replicas(&self) -> usize {
+        self.config.data_replicas
+    }
+
+    pub fn witnesses_count(&self) -> usize {
+        self.config.witnesses_count
+    }
+
+    pub fn changeset_retention(&self) -> usize {
+        self.config.changeset_retention
+    }
+
+    pub fn max_changeset_bytes(&self) -> u64 {
+        self.config.max_changeset_bytes
+    }
+
+    pub fn election_timeout(&self) -> Duration {
+        self.config.election_timeout
+    }
+
+    pub fn lease_ttl(&self) -> Duration {
+        self.config.lease_ttl
+    }
+
+    pub fn snapshot_interval(&self) -> Duration {
+        self.config.snapshot_interval
+    }
+
+    pub fn apply_timeout(&self) -> Duration {
+        self.config.apply_timeout
+    }
+
+    pub fn async_max_lag(&self) -> Duration {
+        self.config.async_max_lag
+    }
+
+    pub fn secret_fetch(&self) -> bool {
+        self.config.secret_fetch
+    }
+
+    pub fn allow_plaintext(&self) -> bool {
+        self.config.allow_plaintext
+    }
+
+    pub fn rpo_mode(&self) -> RpoMode {
+        self.config.rpo_mode
+    }
+
+    pub fn artifact_sync(&self) -> ArtifactSync {
+        self.config.artifact_sync
+    }
+
+    pub fn topology_role(&self) -> NodeRole {
+        self.config.role
+    }
+
     pub fn is_ha(&self) -> bool {
         self.config.mode == HaMode::Ha
     }
@@ -355,6 +465,271 @@ impl HaRuntime {
 
     pub fn role(&self) -> HaRole {
         self.gate.role()
+    }
+
+    // ----- fencing gate -----
+    //
+    // Callers need the gate's decisions and state changes, not the gate
+    // itself. These operations keep the gate behind the runtime's interface.
+
+    pub fn epoch(&self) -> u64 {
+        self.gate.epoch()
+    }
+
+    pub fn adopt_epoch(&self, epoch: u64) {
+        self.gate.adopt_epoch(epoch);
+    }
+
+    pub fn observe_epoch(&self, epoch: u64) -> bool {
+        self.gate.observe_epoch(epoch)
+    }
+
+    pub fn admitted_writes(&self) -> u64 {
+        self.gate.admitted_writes()
+    }
+
+    pub fn fenced_writes(&self) -> u64 {
+        self.gate.fenced_writes()
+    }
+
+    pub fn lease_remaining(&self) -> Duration {
+        self.gate.lease_remaining()
+    }
+
+    pub fn lease_live(&self) -> bool {
+        self.gate.lease_live()
+    }
+
+    pub fn suspend_writes(&self) {
+        self.gate.suspend_writes();
+    }
+
+    pub fn promote_for(&self, epoch: u64, ttl: Duration) {
+        self.gate.promote_for(epoch, ttl);
+    }
+
+    pub fn renew_for(&self, ttl: Duration) {
+        self.gate.renew_for(ttl);
+    }
+
+    /// Step this node down from leader at the gate (the full demotion flow,
+    /// including snapshot reconciliation, lives in `election`).
+    pub fn step_down(&self) {
+        self.gate.demote();
+    }
+
+    /// The gate itself, only for callers that must hand it to the store.
+    pub fn gate(&self) -> std::sync::Arc<HaGate> {
+        self.gate.clone()
+    }
+
+    // ----- object-storage data plane -----
+    //
+    // The S3 client stays behind the runtime: callers ask for an operation,
+    // never for the client, so the transport cannot leak into election or
+    // artifact code.
+
+    /// True when this runtime has an object-storage data plane.
+    pub fn has_s3(&self) -> bool {
+        self.s3.is_some()
+    }
+
+    pub async fn s3_put_snapshot(
+        &self,
+        id: &str,
+        path: &std::path::Path,
+        manifest: &[u8],
+    ) -> Result<()> {
+        let Some(s3) = self.s3.as_ref() else {
+            return Ok(());
+        };
+        s3.put_snapshot(id, path, manifest).await
+    }
+
+    pub async fn s3_download_snapshot(&self, id: &str, dest: &std::path::Path) -> Result<u64> {
+        let Some(s3) = self.s3.as_ref() else {
+            anyhow::bail!("object-storage data plane is not configured");
+        };
+        s3.download_snapshot(id, dest).await
+    }
+
+    pub async fn s3_latest_snapshot_manifest(&self) -> Result<Option<Vec<u8>>> {
+        let Some(s3) = self.s3.as_ref() else {
+            return Ok(None);
+        };
+        s3.latest_snapshot_manifest().await
+    }
+
+    pub async fn s3_prune_changesets(&self, below_seq: u64, keep: usize) -> Result<usize> {
+        let Some(s3) = self.s3.as_ref() else {
+            return Ok(0);
+        };
+        s3.prune_changesets(below_seq, keep).await
+    }
+
+    pub async fn s3_put_changeset(
+        &self,
+        epoch: u64,
+        schema_version: i64,
+        first_seq: u64,
+        last_seq: u64,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let Some(s3) = self.s3.as_ref() else {
+            return Ok(());
+        };
+        s3.put_changeset(epoch, schema_version, first_seq, last_seq, bytes)
+            .await
+    }
+
+    pub async fn s3_list_changesets_after(&self, after_seq: u64) -> Result<Vec<String>> {
+        let Some(s3) = self.s3.as_ref() else {
+            return Ok(Vec::new());
+        };
+        s3.list_changesets_after(after_seq).await
+    }
+
+    pub async fn s3_get_changeset(
+        &self,
+        key: &str,
+    ) -> Result<Option<super::backend::s3::ChangesetObject>> {
+        let Some(s3) = self.s3.as_ref() else {
+            return Ok(None);
+        };
+        s3.get_changeset(key).await
+    }
+
+    pub async fn s3_put_artifact(&self, sha256: &str, bytes: &[u8]) -> Result<()> {
+        let Some(s3) = self.s3.as_ref() else {
+            return Ok(());
+        };
+        s3.put_artifact(sha256, bytes).await
+    }
+
+    pub async fn s3_get_artifact(&self, sha256: &str) -> Result<Option<Vec<u8>>> {
+        let Some(s3) = self.s3.as_ref() else {
+            return Ok(None);
+        };
+        s3.get_artifact(sha256).await
+    }
+
+    // ----- shared consensus state -----
+    //
+    // Submodules call these operations instead of reaching into `shared`.
+    // Locks are exposed only as guards, never as fields.
+
+    pub async fn apply_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.shared.apply_lock.lock().await
+    }
+
+    pub fn try_snapshot_guard(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        self.shared.snapshot_lock.try_lock().ok()
+    }
+
+    pub async fn snapshot_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.shared.snapshot_lock.lock().await
+    }
+
+    pub async fn promote_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.shared.promote_lock.lock().await
+    }
+
+    pub fn manual_promote_notified(&self) -> impl std::future::Future<Output = ()> + '_ {
+        self.shared.manual_promote.notified()
+    }
+
+    pub fn term(&self) -> u64 {
+        self.shared.term()
+    }
+    pub fn set_term(&self, term: u64) {
+        self.shared.set_term(term);
+    }
+    pub fn voted_for(&self) -> Option<String> {
+        self.shared.voted_for()
+    }
+    pub fn set_vote_path(&self, path: std::path::PathBuf) {
+        self.shared.set_vote_path(path);
+    }
+    pub fn set_term_and_vote(&self, term: u64, vote: Option<&str>) -> Result<()> {
+        self.shared.set_term_and_vote(term, vote)
+    }
+    pub fn persist_vote(&self) -> Result<()> {
+        self.shared.persist_vote()
+    }
+    pub fn leader(&self) -> Option<LeaderInfo> {
+        self.shared.leader()
+    }
+    pub fn leader_url(&self) -> Option<String> {
+        self.shared.leader_url()
+    }
+    pub fn set_leader(&self, id: &str, url: &str) {
+        self.shared.set_leader(id, url);
+    }
+    pub fn clear_leader(&self) {
+        self.shared.clear_leader();
+    }
+    pub fn touch_leader(&self) {
+        self.shared.touch_leader();
+    }
+    pub fn last_contact_ms(&self) -> u64 {
+        self.shared.last_contact_ms()
+    }
+    pub fn applied_seq(&self) -> u64 {
+        self.shared.applied_seq()
+    }
+    pub fn set_applied_seq(&self, seq: u64) {
+        self.shared.set_applied_seq(seq);
+    }
+    pub fn advance_last_replicated_seq(&self, seq: u64) {
+        self.shared.advance_last_replicated_seq(seq);
+    }
+    pub fn last_replicated_seq(&self) -> u64 {
+        self.shared.last_replicated_seq()
+    }
+    pub fn snapshot_id(&self) -> Option<String> {
+        self.shared.snapshot_id()
+    }
+    pub fn set_snapshot(&self, id: Option<String>, seq: u64, created_unix: i64) {
+        self.shared.set_snapshot(id, seq, created_unix);
+    }
+    pub fn snapshot_seq(&self) -> u64 {
+        self.shared.snapshot_seq()
+    }
+    pub fn snapshot_created_unix(&self) -> i64 {
+        self.shared.snapshot_created_unix()
+    }
+    pub fn set_need_full_snapshot(&self) {
+        self.shared.set_need_full_snapshot();
+    }
+    pub fn need_full_snapshot(&self) -> bool {
+        self.shared.need_full_snapshot()
+    }
+    pub fn clear_need_full_snapshot(&self) {
+        self.shared.clear_need_full_snapshot();
+    }
+    pub fn request_snapshot(&self) {
+        self.shared.request_snapshot();
+    }
+    pub fn take_snapshot_request(&self) -> bool {
+        self.shared.take_snapshot_request()
+    }
+    pub fn set_replication_lost(&self) {
+        self.shared.set_replication_lost();
+    }
+    pub fn take_replication_lost(&self) -> bool {
+        self.shared.take_replication_lost()
+    }
+    pub fn set_error(&self, err: Option<String>) {
+        self.shared.set_error(err);
+    }
+    pub fn last_error(&self) -> Option<String> {
+        self.shared.last_error()
+    }
+    pub fn observe_peer(&self, peer_id: &str, ok: bool, applied_seq: Option<u64>) {
+        self.shared.observe_peer(peer_id, ok, applied_seq);
+    }
+    pub fn peers_seen(&self) -> std::collections::HashMap<String, PeerSeen> {
+        self.shared.peers_seen()
     }
 
     pub fn client(&self) -> Result<&reqwest::Client> {
@@ -387,11 +762,6 @@ impl HaRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    /// `None` in single mode: the store then skips lease/epoch fencing.
-    pub fn store_gate(&self) -> Option<Arc<HaGate>> {
-        self.is_ha().then(|| self.gate.clone())
     }
 }
 

@@ -5,7 +5,7 @@
 use agentgrid_common::{AgentProfile, ApprovalView, SkillTrustView};
 use anyhow::{Context, Result};
 
-use crate::{err_if_fail, list_items};
+use crate::support::{err_if_fail, list_items};
 use clap::{Args, Subcommand};
 
 /// Plan 2.8 (#19): per-repo learning management.

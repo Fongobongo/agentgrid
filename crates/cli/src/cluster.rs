@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use serde_json::Value;
 
-use crate::err_if_fail;
+use crate::support::err_if_fail;
 const TOKEN_HEADER: &str = "x-agentgrid-ha-token";
 
 #[derive(Args)]

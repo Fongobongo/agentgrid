@@ -13,14 +13,18 @@ pub mod config;
 pub mod election;
 pub mod incremental;
 pub mod protocol;
+#[path = "internal/quorum.rs"]
 pub mod quorum;
 pub mod role;
 pub mod routes;
 pub mod shared;
 pub mod snapshot;
+#[path = "internal/state_file.rs"]
 pub mod state_file;
 pub mod transport;
 pub mod witness;
+#[path = "internal/write_policy.rs"]
+pub mod write_policy;
 
 pub use config::{
     ArtifactSync, HaConfig, HaMode, HaPeer, NodeRole, ReplBackend, RpoMode, S3Config,

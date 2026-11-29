@@ -117,7 +117,7 @@ fn sealing_key(keep: Option<String>) -> Result<(String, String)> {
 /// adapter-env secret, which is precisely what a re-key exists to avoid. A
 /// fresh enrollment passes `None` and mints a keypair.
 async fn enroll_node(cfg: &Config, keep_key: Option<String>) -> Result<SavedCredential> {
-    let client = crate::polling::daemon_http_client()?;
+    let client = crate::io::daemon_http_client()?;
     // The public half is part of enrollment (ADR 0028), so a node is
     // addressable by the CP from the first moment it exists.
     let (public_key, key_secret) = sealing_key(keep_key)?;

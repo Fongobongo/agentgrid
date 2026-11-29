@@ -11,12 +11,16 @@ mod auth;
 pub use auth::node_route_is_public;
 use auth::Claims;
 mod config;
+#[path = "internal/diff_scan.rs"]
 mod diff_scan;
 pub mod ha;
 mod middleware;
+#[path = "internal/net.rs"]
 mod net;
+#[path = "internal/notify.rs"]
 mod notify;
 mod routes;
+#[path = "internal/scope_scan.rs"]
 mod scope_scan;
 pub mod services;
 pub mod store;
@@ -31,11 +35,7 @@ use crate::config::{env_usize, EventRate, Limits, LoginRate, SetupToken, SETUP_T
 use crate::store::is_safe_opaque_id;
 use std::sync::Arc;
 
-use axum::{
-    extract::DefaultBodyLimit,
-    routing::{delete, get, post},
-    Router,
-};
+use axum::Router;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use store::Store;
 use tokio::sync::Notify;
@@ -159,8 +159,12 @@ impl AppState {
         // and silently disabled the production guards below. Validate before
         // touching the database so a bad value cannot half-boot the process.
         let deploy_env = agentgrid_common::deploy_env_from_process().map_err(anyhow::Error::msg)?;
-        let mut store =
-            Store::open_with_gate_and_root(db_path, ha.store_gate(), artifact_root).await?;
+        let mut store = Store::open_with_gate_and_root(
+            db_path,
+            ha::write_policy::store_gate(&ha),
+            artifact_root,
+        )
+        .await?;
         // ADR 0028: values written before the sealing schema are still in the
         // clear under `value_legacy`. This is the last moment the CP has both
         // the plaintext and a node key, so it seals them and blanks the column
@@ -184,8 +188,9 @@ impl AppState {
         // Config rejects async/sync unless built with `ha-incremental`, so this
         // is only reachable in a build that has the SQLite session extension.
         if ha.is_ha() && ha.config.rpo_mode != ha::RpoMode::Snapshot {
-            let repl = ha::incremental::Replicator::new(ha.clone(), &store.pool).await?;
-            store.attach_replicator(repl);
+            store
+                .attach_policy(&ha::write_policy::HaPolicyFactory::new(ha.clone()))
+                .await?;
         }
         let production = deploy_env.is_production();
         let metrics_token = std::env::var("AGENTGRID_METRICS_TOKEN")
@@ -358,9 +363,27 @@ impl AppState {
             provisioning: std::sync::Arc::new(provisioning),
         });
         // Plan 0.3 2.2: push assignments to connected WS nodes on every
-        // scheduler wake. Harmless when no node is connected (tests).
-        ws::start_pump(state.clone());
+        // scheduler wake. Harmless when no node is connected (tests). The
+        // pump is given only the pieces it needs; it does not know AppState.
+        let ha = state.ha.clone();
+        ws::start_pump(
+            state.ws_registry.clone(),
+            state.store.clone(),
+            state.assignment_notify.clone(),
+            Arc::new(move || ha.is_leader()),
+        );
         Ok(state)
+    }
+
+    /// Drop every node WebSocket on demotion. HA decides *when* this happens;
+    /// AppState owns the socket registry, so HA never has to know it exists.
+    pub(crate) async fn close_ws_sessions(&self) {
+        self.ws_registry
+            .close_all(
+                agentgrid_common::ws::WS_CLOSE_DEMOTED,
+                "control plane demoted; reconnect to the new leader",
+            )
+            .await;
     }
 
     /// Open a fresh temporary database with no users (used by tests that
@@ -575,462 +598,7 @@ impl Drop for AppState {
 }
 
 pub fn build_router(state: Arc<AppState>) -> Router {
-    Router::new()
-        .route("/health/live", get(auth::health_live))
-        .route("/health/ready", get(auth::health_ready))
-        // Plan 6.12 / 2.6: version info for doctor/smoke — public like the
-        // health probes (it carries contract versions, no instance data).
-        .route("/v1/version", get(routes::maintenance::version_info))
-        .route("/metrics", get(routes::maintenance::metrics))
-        .route(
-            "/v1/tasks",
-            post(routes::tasks::create_task).get(routes::tasks::list_tasks),
-        )
-        .route("/v1/tasks/{id}", get(routes::tasks::show_task))
-        .route("/v1/attempts/{id}", get(routes::tasks::show_attempt))
-        .route(
-            "/v1/attempts/{id}/annotations",
-            get(routes::tasks::list_annotations).post(routes::tasks::add_annotation),
-        )
-        .route(
-            "/v1/attempts/{id}/rework",
-            post(routes::tasks::rework_attempt),
-        )
-        .route("/v1/tasks/{id}/tags", get(routes::tasks::list_task_tags))
-        .route(
-            "/v1/tasks/{id}/tags/{tag}",
-            post(routes::tasks::add_task_tag).delete(routes::tasks::remove_task_tag),
-        )
-        .route(
-            "/v1/task-groups/{id}/context",
-            get(routes::shared_context::list_context),
-        )
-        .route(
-            "/v1/task-groups/{id}/context/{key}",
-            get(routes::shared_context::get_context)
-                .put(routes::shared_context::set_context)
-                .delete(routes::shared_context::delete_context),
-        )
-        .route(
-            "/v1/repos/{repo}/learnings",
-            get(routes::learnings::list_learnings).post(routes::learnings::add_learning),
-        )
-        .route(
-            "/v1/learnings/{id}/approve",
-            post(routes::learnings::approve_learning),
-        )
-        .route(
-            "/v1/learnings/{id}",
-            axum::routing::delete(routes::learnings::delete_learning),
-        )
-        .route(
-            "/v1/adapter-env",
-            get(routes::adapter_env::list_adapter_env).put(routes::adapter_env::set_adapter_env),
-        )
-        .route(
-            "/v1/adapter-env/{id}",
-            axum::routing::delete(routes::adapter_env::remove_adapter_env),
-        )
-        .route(
-            "/v1/proxies",
-            get(routes::proxies::list_proxies).post(routes::proxies::add_proxy),
-        )
-        .route(
-            "/v1/proxies/{id}",
-            axum::routing::delete(routes::proxies::remove_proxy),
-        )
-        .route(
-            "/v1/agents",
-            post(routes::agents::create_agent).get(routes::agents::list_agents),
-        )
-        .route(
-            "/v1/agents/{id}/actions",
-            get(routes::agents::agent_actions),
-        )
-        .route(
-            "/v1/agents/{id}/tasks",
-            post(routes::agents::create_agent_task),
-        )
-        .route(
-            "/v1/webhooks/github/issues",
-            post(routes::webhooks::github_issue_webhook),
-        )
-        .route(
-            "/v1/webhooks/github/check_run",
-            post(routes::webhooks::github_check_run_webhook),
-        )
-        .route(
-            "/v1/webhooks/github/pull_request",
-            post(routes::webhooks::github_pull_request_webhook),
-        )
-        .route("/v1/search", get(routes::tasks::search_tasks))
-        .route("/v1/search/events", get(routes::tasks::search_events))
-        .route("/v1/tasks/{id}/events", get(routes::events::get_events))
-        .route(
-            "/v1/tasks/{id}/events/stream",
-            get(routes::events::events_stream),
-        )
-        .route("/v1/stream", get(routes::events::changes_stream))
-        .route(
-            "/v1/tasks/{id}/cancel",
-            post(routes::tasks::cancel_task_handler),
-        )
-        .route(
-            "/v1/tasks/{id}/retry",
-            post(routes::tasks::retry_task_handler),
-        )
-        .route(
-            "/v1/tasks/{id}/eligibility",
-            get(routes::tasks::task_eligibility_handler),
-        )
-        .route(
-            "/v1/approvals",
-            get(routes::approvals::list_approvals_handler),
-        )
-        .route("/v1/audit", get(routes::nodes::list_audit_handler))
-        .route(
-            "/v1/approvals/{id}",
-            get(routes::approvals::get_approval_handler),
-        )
-        .route(
-            "/v1/approvals/{id}/allow",
-            post(routes::approvals::allow_approval_handler),
-        )
-        .route(
-            "/v1/approvals/{id}/deny",
-            post(routes::approvals::deny_approval_handler),
-        )
-        .route(
-            "/v1/tasks/{id}/approvals",
-            post(routes::approvals::create_approval_for_task_handler),
-        )
-        // Competitor plan 1.1: pending patch-review approval lookup for the
-        // diff review UI.
-        .route(
-            "/v1/tasks/{id}/review-approval",
-            get(routes::tasks::get_task_review_approval_handler),
-        )
-        .route("/v1/auth/setup", post(auth::auth_setup))
-        .route("/v1/auth/login", post(auth::auth_login))
-        .route("/v1/auth/logout", post(auth::auth_logout))
-        .route(
-            "/v1/users",
-            get(routes::users::list_users_handler).post(routes::users::create_user_handler),
-        )
-        // Finding 7: the lifecycle an admin needs without touching SQLite.
-        .route(
-            "/v1/users/{name}",
-            delete(routes::users::delete_user_handler).patch(routes::users::update_user_handler),
-        )
-        .route(
-            "/v1/policy/evaluate",
-            post(routes::profiles::evaluate_policy),
-        )
-        .route(
-            "/v1/skills",
-            get(routes::profiles::list_skills_trust_handler),
-        )
-        .route(
-            "/v1/skills/{name}",
-            get(routes::profiles::get_skill_trust_handler),
-        )
-        .route(
-            "/v1/skills/{name}/trust",
-            post(routes::profiles::trust_skill_handler),
-        )
-        .route(
-            "/v1/skills/{name}/untrust",
-            post(routes::profiles::untrust_skill_handler),
-        )
-        .route(
-            "/v1/mcp-servers",
-            get(routes::profiles::list_mcp_servers_handler)
-                .post(routes::profiles::create_mcp_server_handler),
-        )
-        .route(
-            "/v1/mcp-servers/{id}",
-            delete(routes::profiles::delete_mcp_server_handler),
-        )
-        .route("/v1/profiles", get(routes::profiles::list_profiles_handler))
-        .route(
-            "/v1/profiles/{id}",
-            get(routes::profiles::get_profile_handler),
-        )
-        .route(
-            "/v1/profiles/{id}",
-            post(routes::profiles::create_profile_handler),
-        )
-        .route(
-            "/v1/profiles/{id}/activate",
-            post(routes::profiles::activate_profile_handler),
-        )
-        .route("/v1/admin/backup", post(routes::maintenance::admin_backup))
-        .route(
-            "/v1/admin/storage-gc",
-            post(routes::maintenance::storage_gc_handler),
-        )
-        .route("/v1/nodes", get(routes::nodes::list_nodes))
-        // The peer RPC surface (`/v1/ha/…`) needs the cluster token, which a
-        // panel does not have. This is the same status for an operator: read
-        // only, JWT-authenticated, and the only way to see peer liveness
-        // without an ssh session.
-        .route("/v1/cluster/status", get(ha::routes::cluster_status))
-        .route(
-            "/v1/nodes/enrollment-token",
-            post(routes::nodes::create_enrollment_token),
-        )
-        // Provisioning from the panel. Its own namespace on purpose: under
-        // `/v1/nodes/…` these would collide with `/v1/nodes/{id}` and
-        // `/v1/nodes/{id}/opencode-profile` — one URL, two patterns — which the
-        // OpenAPI linter calls ambiguous and matchit only settles by priority.
-        .route(
-            "/v1/provisioning",
-            get(routes::provision::provisioning_info),
-        )
-        .route(
-            "/v1/node-installs",
-            get(routes::provision::list_installs).post(routes::provision::start_install),
-        )
-        .route(
-            "/v1/node-installs/{id}",
-            get(routes::provision::get_install).delete(routes::provision::forget_install),
-        )
-        .route(
-            "/v1/nodes/{id}",
-            get(routes::nodes::get_node).delete(routes::nodes::revoke_node),
-        )
-        .route(
-            "/v1/nodes/{id}/drain",
-            post(routes::nodes::drain_node_handler),
-        )
-        .route(
-            "/v1/nodes/{id}/rekey-token",
-            post(routes::nodes::create_rekey_token),
-        )
-        .route(
-            "/v1/opencode-profiles",
-            get(routes::opencode::list_profiles),
-        )
-        .route(
-            "/v1/opencode-profiles/{name}",
-            get(routes::opencode::get_profile)
-                .put(routes::opencode::upsert_profile)
-                .delete(routes::opencode::delete_profile),
-        )
-        .route(
-            "/v1/opencode-profiles/{name}/rollback",
-            post(routes::opencode::rollback_profile),
-        )
-        .route(
-            "/v1/opencode-profiles/{name}/assign-percent",
-            post(routes::opencode::assign_percent),
-        )
-        .route(
-            "/v1/nodes/{id}/opencode-profile",
-            post(routes::opencode::assign_node_profile),
-        )
-        .route(
-            "/v1/nodes/{id}/opencode-audit",
-            get(routes::opencode::list_audit),
-        )
-        .route(
-            "/v1/node/opencode-config/active",
-            get(routes::opencode::get_active_config),
-        )
-        .route(
-            "/v1/node/opencode-config/audit",
-            post(routes::opencode::record_audit),
-        )
-        .route(
-            "/v1/node/skills-trust",
-            get(routes::opencode::node_skills_trust),
-        )
-        .route(
-            "/v1/nodes/{id}/accounts/usage",
-            get(routes::nodes::node_account_usage),
-        )
-        .route(
-            "/v1/repositories",
-            post(routes::repositories::create_repository)
-                .get(routes::repositories::list_repositories),
-        )
-        .route("/v1/node/enroll", post(routes::nodes::enroll))
-        // Pull-based join: the new host fetches the script, the installer and
-        // the daemon from the control plane it is joining (ADR 0027 covers the
-        // push direction, which needs ssh *to* the host). Unauthenticated on
-        // purpose — see `auth::node_route_is_public`.
-        .route("/v1/node/join.sh", get(routes::join::join_script))
-        .route("/v1/node/install.sh", get(routes::join::install_script))
-        // The one line to paste on a host that cannot reach this control plane
-        // directly: names a sibling's relay as the server, and records the
-        // intent so the host stays visible if it never arrives.
-        .route("/v1/nodes/join-command", post(routes::join::join_command))
-        .route("/v1/node/bundle", get(routes::join::bundle_manifest))
-        .route("/v1/node/bundle/{name}", get(routes::join::bundle_file))
-        .route("/v1/node/poll", post(routes::events::poll))
-        .route("/v1/node/ws", get(ws::node_ws))
-        .route("/v1/node/heartbeat", post(routes::nodes::heartbeat))
-        .route(
-            "/v1/node/attempts/{id}/cancel",
-            get(routes::attempts::attempt_cancel_handler),
-        )
-        .route(
-            "/v1/node/attempts/{id}/events",
-            post(routes::attempts::ingest_events),
-        )
-        .route(
-            "/v1/node/attempts/{id}/complete",
-            post(routes::attempts::complete_attempt),
-        )
-        .route(
-            "/v1/node/attempts/{id}/ack",
-            post(routes::attempts::ack_attempt_handler),
-        )
-        .route(
-            "/v1/node/attempts/{id}/begin_validate",
-            post(routes::attempts::begin_validate_handler),
-        )
-        .route(
-            "/v1/node/attempts/{id}/session",
-            post(routes::attempts::create_agent_session_handler),
-        )
-        .route(
-            "/v1/node/attempts/{id}/artifacts",
-            post(routes::artifacts::upload_artifact)
-                .layer(DefaultBodyLimit::max(state.limits.artifact)),
-        )
-        .route(
-            "/v1/node/attempts/{id}/artifacts/raw",
-            post(routes::artifacts::upload_artifact_raw)
-                .layer(DefaultBodyLimit::max(state.limits.artifact)),
-        )
-        .route(
-            "/v1/tasks/{id}/artifacts",
-            get(routes::artifacts::list_artifacts),
-        )
-        .route(
-            "/v1/tasks/{id}/artifacts/{name}",
-            get(routes::artifacts::get_artifact),
-        )
-        .route(
-            "/v1/node/tasks/{id}/artifacts/{name}",
-            get(routes::artifacts::get_artifact_node),
-        )
-        .route(
-            "/v1/conversations",
-            post(routes::conversations::create_conversation)
-                .get(routes::conversations::list_conversations),
-        )
-        .route(
-            "/v1/conversations/{id}",
-            get(routes::conversations::show_conversation),
-        )
-        .route(
-            "/v1/conversations/{id}/messages",
-            post(routes::conversations::append_conversation_message)
-                .get(routes::conversations::list_conversation_messages),
-        )
-        .route(
-            "/v1/workflows",
-            post(routes::workflows::create_workflow).get(routes::workflows::list_workflows),
-        )
-        .route("/v1/workflows/{id}", get(routes::workflows::show_workflow))
-        .route(
-            "/v1/workflows/{id}/runs",
-            post(routes::workflows::create_workflow_run),
-        )
-        // One-button assembly: goal + options in, ephemeral architect
-        // template + marked run out (admin-only by middleware).
-        .route("/v1/assembly", post(routes::workflows::create_assembly_run))
-        .route(
-            "/v1/workflows/{id}/schedules",
-            post(routes::workflows::create_workflow_schedule)
-                .get(routes::workflows::list_workflow_schedules),
-        )
-        .route(
-            "/v1/workflows/{id}/schedules/{sid}",
-            delete(routes::workflows::delete_workflow_schedule),
-        )
-        .route(
-            "/v1/workflow-runs",
-            get(routes::workflows::list_workflow_runs),
-        )
-        .route(
-            "/v1/workflow-runs/{id}",
-            get(routes::workflows::show_workflow_run),
-        )
-        .route(
-            "/v1/workflow-runs/{id}/projection",
-            get(routes::workflows::workflow_run_projection),
-        )
-        .route(
-            "/v1/workflow-runs/{id}/tick",
-            post(routes::workflows::tick_workflow_run),
-        )
-        .route(
-            "/v1/workflow-runs/{id}/plan",
-            get(routes::workflows::workflow_run_plan),
-        )
-        .route(
-            "/v1/workflow-runs/{id}/approve-plan",
-            post(routes::workflows::approve_workflow_plan_handler),
-        )
-        .route(
-            "/v1/workflow-runs/{id}/cancel",
-            post(routes::workflows::cancel_workflow_run_handler),
-        )
-        .merge(ha::routes::data_router(state.clone()))
-        // Finding 14: the ceiling used to be the artifact size (50 MiB) on
-        // *every* route, including `/v1/auth/login` — an unauthenticated
-        // caller could make the control plane buffer 50 MiB per request. The
-        // default is now the largest non-artifact body we accept (an event
-        // batch); the two artifact upload routes raise it to `artifact`.
-        .layer(DefaultBodyLimit::max(
-            state.limits.event_batch_bytes.max(state.limits.event),
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_user_auth,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_node_auth,
-        ))
-        // Hardening P2 item 36: default security headers on every response
-        // (Referrer-Policy + a restrictive Permissions-Policy). HSTS is opt-in
-        // via AGENTGRID_HSTS=1 so a plain-HTTP-control-plane-terminated TLS at
-        // a reverse proxy does not pin a self-signed cert. The per-route CSP
-        // (set on the SPA shell + artifact responses) stays untouched.
-        .layer(axum::middleware::from_fn(
-            middleware::security_headers_middleware,
-        ))
-        // Reachability is a diagnostic both ends have to be able to read: the
-        // relay stamps the request, this echoes the count back so a host can
-        // prove which path its request actually took.
-        .layer(axum::middleware::from_fn(middleware::echo_relay_hops))
-        // Hardening P2 item 19/35: outermost layer so every log line inside a
-        // request (auth, handler, store) carries a stable `request_id`. The
-        // JSON formatter attaches the current span to each event, so the id is
-        // correlatable across the whole request without per-handler plumbing.
-        .layer(axum::middleware::from_fn(middleware::request_id_middleware))
-        // HA: a standby answers every non-health/HA route with 503 + leader
-        // hint. Must run before auth so clients see "not leader", not 401.
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            ha::routes::leader_gate,
-        ))
-        .fallback(middleware::spa_fallback)
-        // Plan 6.6: response compression for payloads above 8 KiB (event
-        // batches, task details, artifacts listings). Smaller responses
-        // skip the CPU cost — most API calls are tiny JSON. Brotli only
-        // (feature "compression-br"); Content-Encoding negotiated per
-        // client Accept-Encoding. Node->CP event ingest is a request body,
-        // not a response, so this targets the UI/CLI read paths.
-        .layer(
-            tower_http::compression::CompressionLayer::new()
-                .compress_when(tower_http::compression::predicate::SizeAbove::new(8 * 1024)),
-        )
-        .with_state(state)
+    routes::router(state)
 }
 
 // ----- workflows (Stage 7.2) -----
@@ -1178,6 +746,6 @@ async fn serve_listener(state: Arc<AppState>, addr: std::net::SocketAddr) -> any
     if let Err(e) = state.store.wal_checkpoint().await {
         tracing::warn!("shutdown WAL checkpoint failed: {e}");
     }
-    state.store.pool.close().await;
+    state.store.close().await;
     Ok(())
 }

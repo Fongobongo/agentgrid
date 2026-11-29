@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::completion::{terminate_group, wait_bounded, BoundedExit};
 use crate::event_sink::{read_stream, EventSink};
-use crate::polling::send_with_retry;
+use crate::io::send_with_retry;
 
 /// Outcome of a validation run: the command's exit code plus whether it was
 /// cut short by the per-attempt timeout or a user cancellation (both kill the

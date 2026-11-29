@@ -15,6 +15,8 @@ use axum::{
 use http_body_util::BodyExt;
 use tower_http::services::{ServeDir, ServeFile};
 
+use agentgrid_common::contracts::RELAY_HOPS_HEADER;
+
 use crate::{is_safe_opaque_id, AppState};
 
 /// How many relays the request crossed, echoed back on the response.
@@ -33,16 +35,14 @@ use crate::{is_safe_opaque_id, AppState};
 pub async fn echo_relay_hops(req: Request<Body>, next: Next) -> Response {
     let hops = req
         .headers()
-        .get(crate::routes::nodes::RELAY_HOPS_HEADER)
+        .get(RELAY_HOPS_HEADER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(0);
     let mut res = next.run(req).await;
     if let Ok(value) = header::HeaderValue::from_str(&hops.to_string()) {
-        res.headers_mut().insert(
-            header::HeaderName::from_static(crate::routes::nodes::RELAY_HOPS_HEADER),
-            value,
-        );
+        res.headers_mut()
+            .insert(header::HeaderName::from_static(RELAY_HOPS_HEADER), value);
     }
     res
 }

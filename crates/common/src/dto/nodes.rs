@@ -393,6 +393,21 @@ pub struct JoinVia {
     pub last_heartbeat_at: String,
 }
 
+/// Per-adapter capability advertised in the heartbeat (Stage 3.2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AdapterCapability {
+    pub id: String,
+    pub version: Option<String>,
+    pub ready: bool,
+    /// How the adapter intercepts permission requests
+    /// (`"structured"` | `"wrapper"` | `"none"`). Wrapper adapters parse
+    /// stdout heuristically and cannot strictly enforce a policy; `"none"`
+    /// means the adapter never asks — it must be confined by sandbox or run
+    /// with the explicit unsafe bypass. Hardening P0 item 5.
+    #[serde(default = "default_permission_interception")]
+    pub permission_interception: String,
+}
+
 /// Periodic node health/capability report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeartbeatRequest {

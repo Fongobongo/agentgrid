@@ -26,8 +26,8 @@ use crate::config::Config;
 use crate::evals;
 use crate::event_sink::EventSink;
 use crate::git;
+use crate::io::upload_if_exists;
 use crate::outbox;
-use crate::polling::upload_if_exists;
 use crate::process_supervisor;
 use crate::profiles::{
     agent_profile, check_adapter_compatibility, fetch_agent_profile, native_projection_files,

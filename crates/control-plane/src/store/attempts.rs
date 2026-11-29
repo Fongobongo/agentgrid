@@ -589,7 +589,7 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
             let text = match attempt_id {
-                Some(a) => super::workflows::latest_result_text(&self.pool, &a)
+                Some(a) => super::events::latest_result_text(&self.pool, &a)
                     .await?
                     .unwrap_or_default(),
                 None => String::new(),

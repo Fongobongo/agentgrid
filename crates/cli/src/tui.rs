@@ -740,7 +740,7 @@ async fn refresh_list(state: &mut AppState, client: &Client, base: &str) {
 async fn fetch_tasks(state: &mut AppState, client: &Client, base: &str) -> anyhow::Result<()> {
     let resp = client.get(format!("{base}/v1/tasks")).send().await?;
     let v: serde_json::Value = resp.json().await.context("parse tasks")?;
-    let tasks = crate::list_items(&v);
+    let tasks = crate::support::list_items(&v);
     state.tasks = tasks
         .iter()
         .map(|t| TaskRow {
@@ -768,7 +768,7 @@ async fn fetch_tasks(state: &mut AppState, client: &Client, base: &str) -> anyho
 async fn fetch_nodes(state: &mut AppState, client: &Client, base: &str) -> anyhow::Result<()> {
     let resp = client.get(format!("{base}/v1/nodes")).send().await?;
     let v: serde_json::Value = resp.json().await.context("parse nodes")?;
-    let nodes = crate::list_items(&v);
+    let nodes = crate::support::list_items(&v);
     state.nodes = nodes
         .iter()
         .map(|n| NodeRow {
@@ -859,7 +859,7 @@ async fn pending_approval_for_task(
         .send()
         .await?;
     let v: serde_json::Value = resp.json().await?;
-    let views = crate::list_items(&v);
+    let views = crate::support::list_items(&v);
     Ok(views
         .iter()
         .any(|v| v.get("task_id").and_then(|t| t.as_str()) == Some(task_id)))
@@ -882,7 +882,7 @@ async fn decide_pending_approvals(
         .send()
         .await?;
     let v: serde_json::Value = resp.json().await?;
-    let views = crate::list_items(&v);
+    let views = crate::support::list_items(&v);
     let targets: Vec<String> = views
         .iter()
         .filter(|v| v.get("task_id").and_then(|t| t.as_str()) == Some(task_id))

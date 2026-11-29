@@ -79,9 +79,27 @@ impl Lang {
         }
     }
 
+    /// Grammar compiled in for this language, if any.
+    ///
+    /// The mapping from language to grammar is part of `Lang` itself: it is a
+    /// property of the language, not of the parser that happens to use it.
+    pub(crate) fn grammar(self) -> Option<tree_sitter::Language> {
+        Some(match self {
+            Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
+            Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
+            Lang::JavaScript | Lang::Jsx => tree_sitter_javascript::LANGUAGE.into(),
+            Lang::Python => tree_sitter_python::LANGUAGE.into(),
+            Lang::Go => tree_sitter_go::LANGUAGE.into(),
+            Lang::Java => tree_sitter_java::LANGUAGE.into(),
+            Lang::C => tree_sitter_c::LANGUAGE.into(),
+            Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+        })
+    }
+
     /// True when a real grammar is compiled in for this language.
     pub fn has_grammar(self) -> bool {
-        extract::grammar(self).is_some()
+        self.grammar().is_some()
     }
 }
 

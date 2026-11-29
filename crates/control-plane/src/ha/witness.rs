@@ -17,16 +17,15 @@ use super::{election, routes, state_file};
 
 /// Load the durable vote/term before the listener starts. Called once at boot.
 pub fn start(rt: &HaRuntime) -> Result<()> {
-    std::fs::create_dir_all(&rt.config.witness_dir)?;
-    let path = rt.config.witness_dir.join("ha-witness-state.json");
+    std::fs::create_dir_all(rt.witness_dir())?;
+    let path = rt.witness_dir().join("ha-witness-state.json");
     let persisted = state_file::load(&path);
-    rt.shared.set_vote_path(path);
-    rt.shared
-        .set_term_and_vote(persisted.term, persisted.voted_for.as_deref())?;
+    rt.set_vote_path(path);
+    rt.set_term_and_vote(persisted.term, persisted.voted_for.as_deref())?;
     tracing::info!(
-        node = %rt.config.node_id,
-        term = rt.shared.term(),
-        dir = %rt.config.witness_dir.display(),
+        node = %rt.node_id(),
+        term = rt.term(),
+        dir = %rt.witness_dir().display(),
         "HA witness starting"
     );
     Ok(())

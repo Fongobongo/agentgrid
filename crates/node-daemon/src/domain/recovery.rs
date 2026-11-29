@@ -7,8 +7,8 @@ use reqwest::Client;
 
 use crate::artifact_spool;
 use crate::config::Config;
+use crate::io::{send_with_retry, upload_if_exists};
 use crate::outbox;
-use crate::polling::{send_with_retry, upload_if_exists};
 
 /// Deliver one durable completion record: POST it with the recorded fencing
 /// token, ack on success or definitive 4xx rejection.

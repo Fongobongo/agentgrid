@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use agentgrid_common::{
-    ws::NodeWsMsg, EnrollRequest, EnrollResponse, EnrollTokenResponse, HeartbeatRequest,
-    ListResponse, NodeView,
+    contracts::RELAY_HOPS_HEADER, ws::NodeWsMsg, EnrollRequest, EnrollResponse,
+    EnrollTokenResponse, HeartbeatRequest, ListResponse, NodeView,
 };
 use axum::{
     extract::{Extension, Path, Query, State},
@@ -15,13 +15,6 @@ use axum::{
 use crate::auth::AuthedNode;
 use crate::routes::WorkflowRunsQuery;
 use crate::AppState;
-
-/// ADR 0026: the header a relay stamps with the number of relays the request
-/// has crossed (`crates/edge/src/lib.rs`, `HOPS_HEADER`). Duplicated as a
-/// literal rather than shared, because the control plane does not depend on
-/// the forwarder — and a `const` in a crate it never links would be a
-/// dependency added to share one string.
-pub(crate) const RELAY_HOPS_HEADER: &str = "x-agentgrid-relay-hops";
 
 /// Relay hops this request crossed, per the header a relay stamped.
 ///

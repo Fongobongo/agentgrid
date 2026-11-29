@@ -17,7 +17,8 @@ use super::config::{NodeRole, RpoMode};
 use super::incremental;
 use super::protocol::{HeartbeatRequest, HeartbeatResponse, VoteRequest, VoteResponse};
 use super::quorum::VoterSet;
-use super::role::{mono_ms, HaRole, HaRuntime};
+use super::role::{HaRole, HaRuntime};
+use super::shared::mono_ms;
 use super::shared::LeaderInfo;
 use super::snapshot;
 use super::transport;
@@ -34,7 +35,7 @@ const APPLY_TICK: Duration = Duration::from_secs(2);
 const BASE_FALLBACK_DELAY: Duration = Duration::from_secs(30);
 
 fn voters_of(rt: &HaRuntime) -> VoterSet {
-    VoterSet::new(rt.config.data_replicas, rt.config.witnesses_count)
+    VoterSet::new(rt.data_replicas(), rt.witnesses_count())
 }
 
 fn leader_contact_fresh(rt: &HaRuntime) -> bool {
@@ -43,13 +44,12 @@ fn leader_contact_fresh(rt: &HaRuntime) -> bool {
     // fire its already-nearly-expired timer before the winner's first
     // heartbeat, and two data nodes campaign in lockstep forever.
     mono_ms()
-        < rt.shared
-            .last_contact_ms()
-            .saturating_add(rt.config.election_timeout.as_millis() as u64)
+        < rt.last_contact_ms()
+            .saturating_add(rt.election_timeout().as_millis() as u64)
 }
 
 fn randomized_timeout(rt: &HaRuntime) -> Duration {
-    let base = rt.config.election_timeout.as_millis().max(1) as u64;
+    let base = rt.election_timeout().as_millis().max(1) as u64;
     let jitter = rand::random::<u64>() % base;
     Duration::from_millis(base + jitter)
 }
@@ -57,18 +57,18 @@ fn randomized_timeout(rt: &HaRuntime) -> Duration {
 /// Start HA loops on a data node and adopt the durable position from disk.
 pub async fn start(state: Arc<AppState>) -> Result<()> {
     let rt = &state.ha;
-    if !rt.is_ha() || rt.config.role != NodeRole::Data {
+    if !rt.is_ha() || rt.topology_role() != NodeRole::Data {
         return Ok(());
     }
     let vote_path = state.store.data_dir().join("ha-state.json");
     rt.init_data_state(vote_path)?;
-    rt.gate.set_epoch(state.store.ha_epoch().await?);
-    rt.shared.set_applied_seq(state.store.ha_repl_seq().await?);
+    rt.adopt_epoch(state.store.ha_epoch().await?);
+    rt.set_applied_seq(state.store.ha_repl_seq().await?);
     tracing::info!(
-        node = %rt.config.node_id,
-        term = rt.shared.term(),
-        epoch = rt.gate.epoch(),
-        applied_seq = rt.shared.applied_seq(),
+        node = %rt.node_id(),
+        term = rt.term(),
+        epoch = rt.epoch(),
+        applied_seq = rt.applied_seq(),
         "HA data node starting as standby"
     );
     tokio::spawn(election_loop(state.clone()));
@@ -91,10 +91,10 @@ pub async fn handle_vote(
         granted: false,
         applied_seq,
     };
-    if req.cluster_id != rt.config.cluster_id {
-        return deny(rt.shared.term());
+    if req.cluster_id != rt.cluster_id() {
+        return deny(rt.term());
     }
-    let term = rt.shared.term();
+    let term = rt.term();
     if req.term < term {
         return deny(term);
     }
@@ -102,7 +102,7 @@ pub async fn handle_vote(
         return handle_pre_vote(rt, applied_seq, &req, deny);
     }
     if req.term > term {
-        if let Err(e) = rt.shared.set_term_and_vote(req.term, None) {
+        if let Err(e) = rt.set_term_and_vote(req.term, None) {
             tracing::warn!("persist vote failed: {e}");
         }
         if rt.is_leader() {
@@ -111,15 +111,14 @@ pub async fn handle_vote(
             }
         }
     }
-    let current = rt.shared.term();
+    let current = rt.term();
     // A candidate in the current term is alive: give it a full election
     // timeout to win and send heartbeats before this node campaigns too.
-    rt.shared.touch_leader();
+    rt.touch_leader();
     // Same fact for the status page: a replica that campaigns is up, and its
     // `applied_seq` is the one thing that says whether it would be a safe
     // leader.
-    rt.shared
-        .observe_peer(&req.candidate_id, true, Some(req.applied_seq));
+    rt.observe_peer(&req.candidate_id, true, Some(req.applied_seq));
     if applied_seq > req.applied_seq {
         tracing::info!(
             candidate = %req.candidate_id,
@@ -129,15 +128,12 @@ pub async fn handle_vote(
         );
         return deny(current);
     }
-    let grant = match rt.shared.voted_for() {
+    let grant = match rt.voted_for() {
         None => true,
         Some(v) => v == req.candidate_id,
     };
     if grant {
-        if let Err(e) = rt
-            .shared
-            .set_term_and_vote(current, Some(&req.candidate_id))
-        {
+        if let Err(e) = rt.set_term_and_vote(current, Some(&req.candidate_id)) {
             tracing::warn!("persist vote failed: {e}");
             return deny(current);
         }
@@ -173,7 +169,7 @@ fn handle_pre_vote(
     req: &VoteRequest,
     deny: impl Fn(u64) -> VoteResponse,
 ) -> VoteResponse {
-    let term = rt.shared.term();
+    let term = rt.term();
     if applied_seq > req.applied_seq {
         tracing::debug!(
             candidate = %req.candidate_id,
@@ -198,9 +194,9 @@ fn handle_pre_vote(
     //    first probe would be refused and the cluster would need a second
     //    timer round, which is exactly the two-round election this is meant to
     //    remove.
-    let stickiness = (rt.config.election_timeout.as_millis() as u64) / 2;
-    if rt.shared.leader().is_some() {
-        let age = mono_ms().saturating_sub(rt.shared.last_contact_ms());
+    let stickiness = (rt.election_timeout().as_millis() as u64) / 2;
+    if rt.leader().is_some() {
+        let age = mono_ms().saturating_sub(rt.last_contact_ms());
         if age < stickiness {
             tracing::debug!(
                 candidate = %req.candidate_id,
@@ -232,36 +228,34 @@ pub async fn handle_heartbeat(
         applied_seq,
         role: rt.role().as_str().into(),
     };
-    if req.cluster_id != rt.config.cluster_id {
-        return deny(rt.shared.term());
+    if req.cluster_id != rt.cluster_id() {
+        return deny(rt.term());
     }
-    let term = rt.shared.term();
+    let term = rt.term();
     if req.term < term {
         return deny(term);
     }
     if req.term > term {
-        if let Err(e) = rt.shared.set_term_and_vote(req.term, None) {
+        if let Err(e) = rt.set_term_and_vote(req.term, None) {
             tracing::warn!("persist term failed: {e}");
         }
     }
-    let current = rt.shared.term();
+    let current = rt.term();
     // A heartbeat from a leader in the current or a newer term is authoritative
     // even if this node voted for a different candidate: the winner already
     // holds a voter majority, and rejecting it here (as an earlier version
     // did) makes two candidates campaign in lockstep forever.
-    if rt.is_leader() && req.leader_id != rt.config.node_id {
+    if rt.is_leader() && req.leader_id != rt.node_id() {
         if let Some(state) = state {
             demote(state, "heartbeat from another leader").await;
         }
     }
-    if req.epoch > rt.gate.epoch() {
-        rt.gate.set_epoch(req.epoch);
-    }
-    rt.shared.set_leader(&req.leader_id, &req.leader_url);
-    rt.shared.touch_leader();
+    rt.observe_epoch(req.epoch);
+    rt.set_leader(&req.leader_id, &req.leader_url);
+    rt.touch_leader();
     // A follower's view of its leader. The leader itself never appears in this
     // list on the leader's own status page — that is what `leader_id` is for.
-    rt.shared.observe_peer(&req.leader_id, true, None);
+    rt.observe_peer(&req.leader_id, true, None);
     HeartbeatResponse {
         term: current,
         ok: true,
@@ -274,7 +268,7 @@ pub async fn handle_heartbeat(
 /// from the known leader, then an immediate epoch bump.
 pub async fn manual_promote(state: &Arc<AppState>) -> Result<()> {
     let rt = &state.ha;
-    if !rt.is_ha() || rt.config.role != NodeRole::Data {
+    if !rt.is_ha() || rt.topology_role() != NodeRole::Data {
         anyhow::bail!("manual promotion requires a data node in HA mode");
     }
     if rt.is_leader() {
@@ -284,10 +278,9 @@ pub async fn manual_promote(state: &Arc<AppState>) -> Result<()> {
     // asking for votes; the old leader may be gone, so peer catch-up is not
     // enough to establish freshness.
     catch_up_s3(state).await?;
-    let term = rt.shared.term() + 1;
-    rt.shared
-        .set_term_and_vote(term, Some(&rt.config.node_id))?;
-    if let Some(leader) = rt.shared.leader() {
+    let term = rt.term() + 1;
+    rt.set_term_and_vote(term, Some(&rt.node_id()))?;
+    if let Some(leader) = rt.leader() {
         if let Err(e) = catch_up(state, &leader).await {
             if transport::status(rt, &leader.url).await.is_ok() {
                 anyhow::bail!(
@@ -298,7 +291,7 @@ pub async fn manual_promote(state: &Arc<AppState>) -> Result<()> {
             tracing::warn!("manual promotion catch-up failed: {e}");
         }
     }
-    if rt.shared.need_full_snapshot() {
+    if rt.need_full_snapshot() {
         anyhow::bail!("local replica must restore the leader snapshot before promotion");
     }
     promote(state, term).await
@@ -307,11 +300,11 @@ pub async fn manual_promote(state: &Arc<AppState>) -> Result<()> {
 /// Step down from leader. Idempotent; closes WS sessions so nodes reconnect.
 pub async fn demote(state: &Arc<AppState>, reason: &str) {
     let rt = &state.ha;
-    if rt.gate.role() != HaRole::Leader {
+    if rt.role() != HaRole::Leader {
         return;
     }
-    rt.gate.demote();
-    rt.shared.clear_leader();
+    rt.step_down();
+    rt.clear_leader();
     // A demoted leader may have committed writes the rest of the cluster never
     // saw. Its local copy is untrusted until those writes are gone: either
     // undone (they are still in the replicator's rewind buffer, which makes the
@@ -324,18 +317,18 @@ pub async fn demote(state: &Arc<AppState>, reason: &str) {
     // nothing; condemning it to a snapshot made it permanently ineligible to
     // campaign, which in a 3-host cluster where the third host is frozen left
     // no electable candidate at all.
-    if rt.gate.admitted_writes() > 0 {
+    if rt.admitted_writes() > 0 {
         // Bounded: this runs inside `handle_vote` too, and a vote that arrives
         // while a sync write is still waiting for its quorum acknowledgement
         // must not stall the election behind the write gate. Falling back to
         // the snapshot path is always correct, just more expensive.
-        let budget = rt.config.election_timeout.min(Duration::from_secs(5));
+        let budget = rt.election_timeout().min(Duration::from_secs(5));
         match tokio::time::timeout(budget, discard_unreplicated_writes(state)).await {
             Ok(Ok(seq)) => {
                 incremental::note_rewind(true);
                 tracing::warn!(
                     seq,
-                    admitted = rt.gate.admitted_writes(),
+                    admitted = rt.admitted_writes(),
                     "demoted; undid the writes no data quorum acknowledged"
                 );
             }
@@ -345,8 +338,8 @@ pub async fn demote(state: &Arc<AppState>, reason: &str) {
                     "demoted with un-replicated writes that cannot be undone ({e}); \
                      this replica needs a snapshot before it may campaign"
                 );
-                rt.shared.set_need_full_snapshot();
-                rt.shared.set_applied_seq(0);
+                rt.set_need_full_snapshot();
+                rt.set_applied_seq(0);
             }
             Err(_) => {
                 incremental::note_rewind(false);
@@ -355,24 +348,18 @@ pub async fn demote(state: &Arc<AppState>, reason: &str) {
                     "demoted; undoing the un-replicated writes did not finish in time, \
                      falling back to a snapshot"
                 );
-                rt.shared.set_need_full_snapshot();
-                rt.shared.set_applied_seq(0);
+                rt.set_need_full_snapshot();
+                rt.set_applied_seq(0);
             }
         }
     } else {
         tracing::info!(
-            term = rt.shared.term(),
+            term = rt.term(),
             "demoted without admitting a write; local state is still trustworthy"
         );
     }
-    state
-        .ws_registry
-        .close_all(
-            agentgrid_common::ws::WS_CLOSE_DEMOTED,
-            "control plane demoted; reconnect to the new leader",
-        )
-        .await;
-    tracing::warn!(reason, epoch = rt.gate.epoch(), "HA leader demoted");
+    state.close_ws_sessions().await;
+    tracing::warn!(reason, epoch = rt.epoch(), "HA leader demoted");
 }
 
 /// Undo the writes this leadership admitted but no data quorum acknowledged.
@@ -384,18 +371,15 @@ pub async fn demote(state: &Arc<AppState>, reason: &str) {
 /// without either cost. Returns the sequence the database was rewound to.
 async fn discard_unreplicated_writes(state: &Arc<AppState>) -> Result<u64> {
     let rt = &state.ha;
-    let Some(repl) = state.store.replicator() else {
-        anyhow::bail!("this build has no incremental replicator to undo changesets with");
-    };
     // Group commit releases the write gate before the quorum round trip, so
     // writers can still be waiting on acknowledgements here. Rewind only
     // after all of them resolve; otherwise a late ack can move the watermark
     // over changesets this rewind just removed locally.
-    let _sync_barrier = repl.sync_barrier().await;
-    let seq = repl
-        .rewind_to(&state.store, rt.shared.last_replicated_seq())
+    let seq = state
+        .store
+        .rewind_unreplicated(rt.last_replicated_seq())
         .await?;
-    rt.shared.set_applied_seq(seq);
+    rt.set_applied_seq(seq);
     Ok(seq)
 }
 
@@ -403,17 +387,17 @@ async fn election_loop(state: Arc<AppState>) {
     let rt = &state.ha;
     loop {
         if rt.is_leader() {
-            tokio::time::sleep(rt.config.lease_ttl / 3).await;
+            tokio::time::sleep(rt.lease_ttl() / 3).await;
             continue;
         }
         if leader_contact_fresh(rt) {
-            tokio::time::sleep(rt.config.election_timeout / 3).await;
+            tokio::time::sleep(rt.election_timeout() / 3).await;
             continue;
         }
         tokio::select! {
             _ = tokio::time::sleep(randomized_timeout(rt)) => {}
-            _ = rt.shared.manual_promote.notified() => {
-                tokio::time::sleep(rt.config.election_timeout).await;
+            _ = rt.manual_promote_notified() => {
+                tokio::time::sleep(rt.election_timeout()).await;
                 continue;
             }
         }
@@ -422,8 +406,8 @@ async fn election_loop(state: Arc<AppState>) {
         }
         if let Err(e) = election_round(&state).await {
             tracing::warn!("election round failed: {e}");
-            rt.shared.set_error(Some(format!("election: {e}")));
-            tokio::time::sleep(rt.config.election_timeout).await;
+            rt.set_error(Some(format!("election: {e}")));
+            tokio::time::sleep(rt.election_timeout()).await;
         }
     }
 }
@@ -439,7 +423,7 @@ async fn election_round(state: &Arc<AppState>) -> Result<()> {
     // leader still answers but catch-up failed, do NOT campaign: a reachable
     // leader means no failover is due, and promoting with an older snapshot
     // would roll back acknowledged writes for no reason.
-    if let Some(leader) = rt.shared.leader() {
+    if let Some(leader) = rt.leader() {
         if let Err(e) = catch_up(state, &leader).await {
             // Probe with a tight budget. `catch_up` already bounds the snapshot
             // apply itself, so it is not wrapped here (cancelling it mid-restore
@@ -451,13 +435,11 @@ async fn election_round(state: &Arc<AppState>) -> Result<()> {
             // stale hint, and treating mere reachability as "no failover is
             // due" deadlocked the cluster: every survivor refused to campaign
             // while pointing at a demoted peer.
-            let still_leading = tokio::time::timeout(
-                rt.config.election_timeout,
-                transport::status(rt, &leader.url),
-            )
-            .await
-            .map(|r| matches!(r, Ok(s) if s.role == "leader"))
-            .unwrap_or(false);
+            let still_leading =
+                tokio::time::timeout(rt.election_timeout(), transport::status(rt, &leader.url))
+                    .await
+                    .map(|r| matches!(r, Ok(s) if s.role == "leader"))
+                    .unwrap_or(false);
             if still_leading {
                 anyhow::bail!("leader {} reachable but catch-up failed: {e}", leader.id);
             }
@@ -467,17 +449,17 @@ async fn election_round(state: &Arc<AppState>) -> Result<()> {
             );
         }
     }
-    if rt.shared.need_full_snapshot() {
+    if rt.need_full_snapshot() {
         tracing::info!("not campaigning: local database awaits a full snapshot");
         return Ok(());
     }
     let voters = voters_of(rt);
-    let term = rt.shared.term() + 1;
+    let term = rt.term() + 1;
     let bid = VoteRequest {
-        cluster_id: rt.config.cluster_id.clone(),
+        cluster_id: rt.cluster_id().clone(),
         term,
-        candidate_id: rt.config.node_id.clone(),
-        applied_seq: rt.shared.applied_seq(),
+        candidate_id: rt.node_id().clone(),
+        applied_seq: rt.applied_seq(),
         pre_vote: false,
     };
 
@@ -497,10 +479,10 @@ async fn election_round(state: &Arc<AppState>) -> Result<()> {
     )
     .await;
     if let Some(newer) = probe.newer_term {
-        rt.shared.set_term_and_vote(newer, None)?;
+        rt.set_term_and_vote(newer, None)?;
         return Ok(());
     }
-    if !voters.election_won(probe.votes, probe.data_votes, rt.config.rpo_mode) {
+    if !voters.election_won(probe.votes, probe.data_votes, rt.rpo_mode()) {
         tracing::info!(
             term,
             votes = probe.votes,
@@ -509,35 +491,34 @@ async fn election_round(state: &Arc<AppState>) -> Result<()> {
         );
         return Ok(());
     }
-    if probe.max_seq > rt.shared.applied_seq() {
+    if probe.max_seq > rt.applied_seq() {
         tracing::warn!(
             term,
-            local_seq = rt.shared.applied_seq(),
+            local_seq = rt.applied_seq(),
             max_seq = probe.max_seq,
             "not campaigning: a voter is ahead of this replica"
         );
         return Ok(());
     }
 
-    rt.shared
-        .set_term_and_vote(term, Some(&rt.config.node_id))
+    rt.set_term_and_vote(term, Some(&rt.node_id()))
         .context("persist candidacy")?;
     let ballot = solicit(rt, &voters, &bid).await;
     if let Some(newer) = ballot.newer_term {
-        rt.shared.set_term_and_vote(newer, None)?;
+        rt.set_term_and_vote(newer, None)?;
         return Ok(());
     }
     let max_seq = ballot.max_seq.max(probe.max_seq);
-    if max_seq > rt.shared.applied_seq() {
+    if max_seq > rt.applied_seq() {
         tracing::warn!(
             term,
-            local_seq = rt.shared.applied_seq(),
+            local_seq = rt.applied_seq(),
             max_seq,
             "not promoting: a voter is ahead of this replica"
         );
         return Ok(());
     }
-    if voters.election_won(ballot.votes, ballot.data_votes, rt.config.rpo_mode) {
+    if voters.election_won(ballot.votes, ballot.data_votes, rt.rpo_mode()) {
         tracing::info!(
             term,
             votes = ballot.votes,
@@ -581,7 +562,7 @@ async fn solicit(rt: &HaRuntime, voters: &VoterSet, req: &VoteRequest) -> Ballot
     let mut ballot = Ballot {
         votes: 1,
         data_votes: 1,
-        max_seq: rt.shared.applied_seq(),
+        max_seq: rt.applied_seq(),
         newer_term: None,
     };
     let mut pending = FuturesUnordered::new();
@@ -604,7 +585,7 @@ async fn solicit(rt: &HaRuntime, voters: &VoterSet, req: &VoteRequest) -> Ballot
             (is_data, id, out)
         });
     }
-    let mut won = voters.election_won(ballot.votes, ballot.data_votes, rt.config.rpo_mode);
+    let mut won = voters.election_won(ballot.votes, ballot.data_votes, rt.rpo_mode());
     while !won {
         let Some((is_data, id, result)) = pending.next().await else {
             break;
@@ -612,7 +593,7 @@ async fn solicit(rt: &HaRuntime, voters: &VoterSet, req: &VoteRequest) -> Ballot
         match result {
             Ok(resp) => {
                 ballot.max_seq = ballot.max_seq.max(resp.applied_seq);
-                if resp.term > rt.shared.term() {
+                if resp.term > rt.term() {
                     ballot.newer_term = Some(resp.term);
                     return ballot;
                 }
@@ -622,7 +603,7 @@ async fn solicit(rt: &HaRuntime, voters: &VoterSet, req: &VoteRequest) -> Ballot
                         ballot.data_votes += 1;
                     }
                 }
-                won = voters.election_won(ballot.votes, ballot.data_votes, rt.config.rpo_mode);
+                won = voters.election_won(ballot.votes, ballot.data_votes, rt.rpo_mode());
             }
             Err(e) => tracing::debug!(peer = %id, "vote request failed: {e}"),
         }
@@ -632,11 +613,11 @@ async fn solicit(rt: &HaRuntime, voters: &VoterSet, req: &VoteRequest) -> Ballot
 
 async fn promote(state: &Arc<AppState>, term: u64) -> Result<()> {
     let rt = &state.ha;
-    if rt.shared.need_full_snapshot() {
+    if rt.need_full_snapshot() {
         anyhow::bail!("refusing to promote a replica that needs a full snapshot");
     }
-    let _guard = rt.shared.promote_lock.lock().await;
-    if rt.is_leader() || rt.shared.term() != term {
+    let _guard = rt.promote_guard().await;
+    if rt.is_leader() || rt.term() != term {
         return Ok(());
     }
     let db_epoch = state.store.ha_epoch().await?;
@@ -644,26 +625,25 @@ async fn promote(state: &Arc<AppState>, term: u64) -> Result<()> {
     // Snapshot mode reserves a fresh sequence for the snapshot the new leader
     // ships; incremental modes continue from the applied position so standbys
     // do not see a gap in the changeset stream.
-    let bump_seq = rt.config.rpo_mode == RpoMode::Snapshot;
+    let bump_seq = rt.rpo_mode() == RpoMode::Snapshot;
     let seq = state
         .store
-        .promote_epoch(epoch, term, &rt.config.node_id, bump_seq)
+        .promote_epoch(epoch, term, &rt.node_id(), bump_seq)
         .await?;
-    rt.gate.promote_for(epoch, rt.config.lease_ttl);
-    rt.shared
-        .set_leader(&rt.config.node_id, &rt.config.advertise_url);
-    rt.shared.touch_leader();
-    rt.shared.set_applied_seq(seq);
+    rt.promote_for(epoch, rt.lease_ttl());
+    rt.set_leader(&rt.node_id(), &rt.advertise_url());
+    rt.touch_leader();
+    rt.set_applied_seq(seq);
     // Everything local right now is what won the election, so a data quorum has
     // it. That is the floor a future demotion may rewind to: without it the
     // watermark would still be 0 from process start and no rewind could ever
     // reach below the cluster's history.
-    rt.shared.advance_last_replicated_seq(seq);
-    rt.shared.set_error(None);
+    rt.advance_last_replicated_seq(seq);
+    rt.set_error(None);
     if let Err(e) = state.store.reconcile_on_startup().await {
         tracing::warn!("post-promotion reconcile failed: {e}");
     }
-    tracing::info!(epoch, term, seq, node = %rt.config.node_id, "promoted to HA leader");
+    tracing::info!(epoch, term, seq, node = %rt.node_id(), "promoted to HA leader");
     Ok(())
 }
 
@@ -673,7 +653,7 @@ async fn leader_loop(state: Arc<AppState>) {
     // otherwise a healthy leader is suspected and terms churn forever. Tie the
     // cadence to the (shorter) election timeout, not the lease TTL; the first
     // tick completes immediately so followers see the new leader at once.
-    let tick = (rt.config.election_timeout / 3).max(Duration::from_millis(50));
+    let tick = (rt.election_timeout() / 3).max(Duration::from_millis(50));
     let mut heartbeat = tokio::time::interval(tick);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut next_snapshot = Instant::now();
@@ -682,17 +662,17 @@ async fn leader_loop(state: Arc<AppState>) {
         if !rt.is_leader() {
             continue;
         }
-        if !rt.gate.lease_live() {
+        if !rt.lease_live() {
             demote(&state, "quorum lease expired").await;
             continue;
         }
         let req = HeartbeatRequest {
-            cluster_id: rt.config.cluster_id.clone(),
-            term: rt.shared.term(),
-            epoch: rt.gate.epoch(),
-            leader_id: rt.config.node_id.clone(),
-            leader_url: rt.config.advertise_url.clone(),
-            commit_seq: rt.shared.applied_seq(),
+            cluster_id: rt.cluster_id().clone(),
+            term: rt.term(),
+            epoch: rt.epoch(),
+            leader_id: rt.node_id().clone(),
+            leader_url: rt.advertise_url().clone(),
+            commit_seq: rt.applied_seq(),
         };
         let voters = voters_of(rt);
         let mut acks = 1usize;
@@ -737,13 +717,13 @@ async fn leader_loop(state: Arc<AppState>) {
                     // so this is also where "how far behind is that replica"
                     // is observed rather than guessed.
                     match &result {
-                        Ok(resp) => rt.shared.observe_peer(&id, resp.ok, Some(resp.applied_seq)),
-                        Err(_) => rt.shared.observe_peer(&id, false, None),
+                        Ok(resp) => rt.observe_peer(&id, resp.ok, Some(resp.applied_seq)),
+                        Err(_) => rt.observe_peer(&id, false, None),
                     }
                     match result {
                         Ok(resp) => {
-                            if resp.term > rt.shared.term() {
-                                rt.shared.set_term_and_vote(resp.term, None).ok();
+                            if resp.term > rt.term() {
+                                rt.set_term_and_vote(resp.term, None).ok();
                                 let reason = if is_data {
                                     "peer reported a newer term"
                                 } else {
@@ -774,15 +754,14 @@ async fn leader_loop(state: Arc<AppState>) {
         // Incremental replication fell outside its RPO budget: the leader can
         // no longer promise the configured durability, so stop accepting
         // writes and let a caught-up replica take over.
-        if rt.shared.take_replication_lost() {
+        if rt.take_replication_lost() {
             demote(&state, "incremental replication lost").await;
             continue;
         }
-        let met =
-            acks >= voters.majority() && voters.write_quorum_met(data_acks, rt.config.rpo_mode);
+        let met = acks >= voters.majority() && voters.write_quorum_met(data_acks, rt.rpo_mode());
         if met {
-            rt.gate.renew_for(rt.config.lease_ttl);
-            rt.shared.touch_leader();
+            rt.renew_for(rt.lease_ttl());
+            rt.touch_leader();
         } else {
             tracing::warn!(
                 acks,
@@ -791,17 +770,17 @@ async fn leader_loop(state: Arc<AppState>) {
                 "HA quorum acknowledgement missing; lease will expire"
             );
         }
-        let requested = rt.shared.take_snapshot_request();
-        if requested || next_snapshot.elapsed() >= rt.config.snapshot_interval {
+        let requested = rt.take_snapshot_request();
+        if requested || next_snapshot.elapsed() >= rt.snapshot_interval() {
             next_snapshot = Instant::now();
-            let _create = rt.shared.snapshot_lock.lock().await;
+            let _create = rt.snapshot_guard().await;
             match snapshot::create(rt, &state.store).await {
                 Ok(m) => {
                     tracing::info!(snapshot = %m.snapshot_id, seq = m.seq, "wrote HA snapshot")
                 }
                 Err(e) => {
                     tracing::warn!("HA snapshot failed: {e}");
-                    rt.shared.set_error(Some(format!("snapshot: {e}")));
+                    rt.set_error(Some(format!("snapshot: {e}")));
                 }
             }
         }
@@ -823,18 +802,18 @@ async fn apply_loop(state: Arc<AppState>) {
         // S3 is a data plane independent of the leader's HTTP surface: a
         // standby must keep applying changesets and the latest snapshot even
         // while the old leader is unreachable.
-        if rt.s3.is_some() {
+        if rt.has_s3() {
             match incremental::apply_s3_pending(rt, &state.store).await {
                 Ok(0) => {}
                 Ok(n) => tracing::debug!(batches = n, "applied object-storage changesets"),
                 Err(e) => {
                     tracing::warn!("object-storage changeset apply failed: {e}");
-                    rt.shared.set_error(Some(format!("changeset: {e}")));
+                    rt.set_error(Some(format!("changeset: {e}")));
                 }
             }
             if let Err(e) = snapshot::apply_from_s3(rt, &state.store).await {
                 tracing::warn!("object-storage snapshot apply failed: {e}");
-                rt.shared.set_error(Some(format!("apply: {e}")));
+                rt.set_error(Some(format!("apply: {e}")));
             }
         }
         // A condemned replica waits for the new leader's snapshot — but if no
@@ -843,18 +822,18 @@ async fn apply_loop(state: Arc<AppState>) {
         // from the snapshot this replica was last built from instead of waiting
         // forever. At most once per window: a base that cannot be restored
         // (schema drift) must not retry every tick.
-        let silent_for = mono_ms().saturating_sub(rt.shared.last_contact_ms());
-        if rt.shared.need_full_snapshot()
+        let silent_for = mono_ms().saturating_sub(rt.last_contact_ms());
+        if rt.need_full_snapshot()
             && silent_for > BASE_FALLBACK_DELAY.as_millis() as u64
             && last_rebase.elapsed() >= BASE_FALLBACK_DELAY
         {
             last_rebase = Instant::now();
             if let Err(e) = snapshot::restore_local_base(rt, &state.store).await {
                 tracing::warn!("local base snapshot restore failed: {e}");
-                rt.shared.set_error(Some(format!("rebase: {e}")));
+                rt.set_error(Some(format!("rebase: {e}")));
             }
         }
-        let Some(leader) = rt.shared.leader() else {
+        let Some(leader) = rt.leader() else {
             continue;
         };
         match transport::status(rt, &leader.url).await {
@@ -864,15 +843,14 @@ async fn apply_loop(state: Arc<AppState>) {
                         leader = %leader.id,
                         "leader JWT fingerprint mismatch; refusing its snapshot"
                     );
-                    rt.shared
-                        .set_error(Some("jwt fingerprint mismatch with leader".into()));
+                    rt.set_error(Some("jwt fingerprint mismatch with leader".into()));
                     continue;
                 }
-                rt.shared.set_leader(&status.node_id, &leader.url);
-                rt.shared.touch_leader();
+                rt.set_leader(&status.node_id, &leader.url);
+                rt.touch_leader();
                 if let Err(e) = snapshot::apply_from(rt, &state.store, &status).await {
                     tracing::warn!("snapshot apply failed: {e}");
-                    rt.shared.set_error(Some(format!("apply: {e}")));
+                    rt.set_error(Some(format!("apply: {e}")));
                 }
             }
             Ok(_) => {}
@@ -883,12 +861,12 @@ async fn apply_loop(state: Arc<AppState>) {
 
 async fn catch_up_s3(state: &Arc<AppState>) -> Result<()> {
     let rt = &state.ha;
-    if rt.s3.is_none() {
+    if !rt.has_s3() {
         return Ok(());
     }
     incremental::apply_s3_pending(rt, &state.store).await?;
     snapshot::apply_from_s3(rt, &state.store).await?;
-    if rt.shared.need_full_snapshot() {
+    if rt.need_full_snapshot() {
         anyhow::bail!("object storage did not provide a snapshot this replica can trust");
     }
     Ok(())
@@ -903,16 +881,16 @@ async fn catch_up(state: &Arc<AppState>, leader: &LeaderInfo) -> Result<()> {
     if status.jwt_fingerprint != rt.jwt_fingerprint() {
         anyhow::bail!("{} has a different JWT secret fingerprint", leader.id);
     }
-    rt.shared.set_leader(&status.node_id, &leader.url);
-    rt.shared.touch_leader();
+    rt.set_leader(&status.node_id, &leader.url);
+    rt.touch_leader();
     // A snapshot download/restore that outlives the apply budget would let a
     // promotion respond while far behind; bound it and stay a standby.
     tokio::time::timeout(
-        rt.config.apply_timeout,
+        rt.apply_timeout(),
         snapshot::apply_from(rt, &state.store, &status),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("snapshot apply exceeded {:?}", rt.config.apply_timeout))??;
+    .map_err(|_| anyhow::anyhow!("snapshot apply exceeded {:?}", rt.apply_timeout()))??;
     Ok(())
 }
 
@@ -924,25 +902,25 @@ pub async fn status_of(rt: &HaRuntime, store: Option<&Store>) -> Result<super::p
         Some(s) => (s.schema_version().await?, s.ha_repl_seq().await?),
         None => (0, 0),
     };
-    let leader = rt.shared.leader();
+    let leader = rt.leader();
     Ok(super::protocol::HaStatus {
-        node_id: rt.config.node_id.clone(),
-        cluster_id: rt.config.cluster_id.clone(),
+        node_id: rt.node_id().clone(),
+        cluster_id: rt.cluster_id().clone(),
         role: rt.role().as_str().to_string(),
-        term: rt.shared.term(),
-        epoch: rt.gate.epoch(),
+        term: rt.term(),
+        epoch: rt.epoch(),
         leader_id: leader.as_ref().map(|l| l.id.clone()),
         leader_url: leader.as_ref().map(|l| l.url.clone()),
         applied_seq,
         schema_version,
-        snapshot_id: rt.shared.snapshot_id(),
-        snapshot_seq: rt.shared.snapshot_seq(),
-        snapshot_created_unix: rt.shared.snapshot_created_unix(),
-        rpo_mode: rpo_str(rt.config.rpo_mode).to_string(),
-        data_replicas: rt.config.data_replicas,
-        witnesses: rt.config.witnesses_count,
+        snapshot_id: rt.snapshot_id(),
+        snapshot_seq: rt.snapshot_seq(),
+        snapshot_created_unix: rt.snapshot_created_unix(),
+        rpo_mode: rpo_str(rt.rpo_mode()).to_string(),
+        data_replicas: rt.data_replicas(),
+        witnesses: rt.witnesses_count(),
         jwt_fingerprint: rt.jwt_fingerprint(),
-        error: rt.shared.last_error(),
+        error: rt.last_error(),
         peers: peer_status(rt),
     })
 }
@@ -956,17 +934,17 @@ pub async fn status_of(rt: &HaRuntime, store: Option<&Store>) -> Result<super::p
 /// appended: a stale peer list is a real condition, and hiding it would make
 /// the answer lie by omission.
 fn peer_status(rt: &HaRuntime) -> Vec<super::protocol::PeerStatus> {
-    let seen = rt.shared.peers_seen();
+    let seen = rt.peers_seen();
     let now = chrono::Utc::now().timestamp();
-    let timeout = rt.config.election_timeout.as_secs().max(1) as i64;
+    let timeout = rt.election_timeout().as_secs().max(1) as i64;
 
     let mut out: Vec<super::protocol::PeerStatus> = Vec::new();
-    let configured: Vec<(&str, &super::config::HaPeer)> = rt
-        .config
-        .peers
+    let data_peers = rt.peers();
+    let witness_peers = rt.witnesses();
+    let configured: Vec<(&str, &super::config::HaPeer)> = data_peers
         .iter()
         .map(|p| ("data", p))
-        .chain(rt.config.witnesses.iter().map(|p| ("witness", p)))
+        .chain(witness_peers.iter().map(|p| ("witness", p)))
         .collect();
     for (role, p) in &configured {
         let obs = seen.get(&p.id);

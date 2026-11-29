@@ -6,8 +6,8 @@ use agentgrid_common::{CancelState, CompleteAttemptRequest, CreateAgentSessionRe
 use reqwest::Client;
 use tokio::sync::Notify;
 
+use crate::io::send_with_retry;
 use crate::outbox;
-use crate::polling::send_with_retry;
 
 /// Cancel notifiers for in-flight attempts: the WS transport signals a
 /// `Cancel` message here so supervisors wake instantly instead of waiting for

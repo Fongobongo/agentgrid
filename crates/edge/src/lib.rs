@@ -225,6 +225,17 @@ impl Edge {
         }))
     }
 
+    /// TLS acceptor and mTLS flag for this edge, if it terminates TLS.
+    fn tls_acceptor(&self) -> anyhow::Result<Option<(tokio_rustls::TlsAcceptor, bool)>> {
+        self.tls
+            .as_ref()
+            .map(|tls| {
+                let mtls = tls.client_ca.is_some();
+                tls_acceptor(tls).map(|acceptor| (acceptor, mtls))
+            })
+            .transpose()
+    }
+
     /// Upstreams to report in logs and metrics.
     fn upstream_label(&self) -> Vec<String> {
         match &self.upstream {
@@ -463,10 +474,9 @@ pub async fn serve(edge: Arc<Edge>, listener: tokio::net::TcpListener) -> anyhow
     let listen = listener.local_addr()?;
     let app = app(edge.clone());
     let service = app.into_make_service_with_connect_info::<PeerAddr>();
-    match &edge.tls {
-        Some(tls) => {
-            let acceptor = tls_acceptor(tls)?;
-            tracing::info!(%listen, mtls = tls.client_ca.is_some(), "relay listening with TLS");
+    match edge.tls_acceptor()? {
+        Some((acceptor, mtls)) => {
+            tracing::info!(%listen, mtls, "relay listening with TLS");
             axum::serve(
                 TlsListener {
                     tcp: listener,

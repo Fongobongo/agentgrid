@@ -529,12 +529,18 @@ async fn handle_client_msg(state: &Arc<AppState>, node_id: &str, msg: NodeWsMsg)
 /// ack/heartbeat) push fresh assignments to all connected WS nodes. A 1 s
 /// safety tick covers a missed notify. Polling nodes are unaffected — the
 /// pump only talks to the registry.
-pub fn start_pump(state: Arc<AppState>) {
+pub fn start_pump(
+    registry: Arc<WsRegistry>,
+    store: crate::Store,
+    assignment_notify: Arc<tokio::sync::Notify>,
+    is_leader: Arc<dyn Fn() -> bool + Send + Sync>,
+) {
     tokio::spawn(async move {
         loop {
             // Standbys have no API mutations and therefore no assignments to
-            // push; idle until promotion.
-            if !state.ha.is_leader() {
+            // push; idle until promotion. The predicate is supplied by the
+            // owner of the HA runtime so this module needs no knowledge of it.
+            if !is_leader() {
                 tokio::time::sleep(PUMP_TICK).await;
                 continue;
             }
@@ -544,10 +550,10 @@ pub fn start_pump(state: Arc<AppState>) {
             // unpolled `Notified` misses a wake-up that lands while the pass
             // is running (the pump then sat on the 1 s safety tick — seen as
             // a flaky >200 ms push in ws_assignment_pushed_under_200ms).
-            let notified = state.assignment_notify.notified();
+            let notified = assignment_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            pump_once(&state).await;
+            pump_once(&registry, &store).await;
             tokio::select! {
                 _ = &mut notified => {}
                 _ = tokio::time::sleep(PUMP_TICK) => {}
@@ -556,9 +562,9 @@ pub fn start_pump(state: Arc<AppState>) {
     });
 }
 
-async fn pump_once(state: &Arc<AppState>) {
+async fn pump_once(registry: &WsRegistry, store: &crate::Store) {
     let targets: Vec<(String, u32)> = {
-        let conns = state.ws_registry.conns.lock().await;
+        let conns = registry.conns.lock().await;
         conns
             .iter()
             .map(|(id, c)| (id.clone(), c.max_concurrency))
@@ -568,11 +574,10 @@ async fn pump_once(state: &Arc<AppState>) {
         // try_assign_batch caps at the node's free slots itself (store is the
         // source of truth); an empty result means no matching queued work.
         let cap = max_conc.max(1) as usize;
-        match state.store.try_assign_batch(&node_id, cap).await {
+        match store.try_assign_batch(&node_id, cap).await {
             Ok(batch) if !batch.is_empty() => {
                 WS_PUSHES.fetch_add(1, Ordering::Relaxed);
-                state
-                    .ws_registry
+                registry
                     .send(&node_id, &NodeWsMsg::Assignment { assignments: batch })
                     .await;
             }

@@ -1,6 +1,64 @@
-//! HTTP/CLI command handlers and output helpers.
+//! HTTP/CLI command handlers. The only entry point for callers outside this
+//! module is [`dispatch`]; individual handlers and formatting helpers are
+//! private so the command surface stays a single, stable seam.
 
 use super::*;
+use crate::support::{create_enrollment_token, err_if_fail, list_items, load_token, save_token};
+
+/// Single entry point for the CLI. Owns the top-level subcommand match and
+/// routes each variant to its handler (private here, or a sibling module's
+/// `cmd_*`). Keeping the match inside `commands` means the rest of the crate
+/// sees one `dispatch` seam instead of every handler individually.
+pub(crate) async fn dispatch(cli: Cli, client: &reqwest::Client, base: &str) -> Result<()> {
+    match cli.command {
+        AgCommand::Run(a) => cmd_run(client, base, a).await,
+        AgCommand::Logs(a) => cmd_logs(client, base, a).await,
+        AgCommand::Show(a) => cmd_show(client, base, a, cli.json).await,
+        AgCommand::Nodes(a) => nodes::cmd_nodes(client, base, cli.json, a).await,
+        AgCommand::Cancel(a) => cmd_cancel(client, base, a).await,
+        AgCommand::Retry(a) => cmd_retry(client, base, a).await,
+        AgCommand::Token(a) => cmd_token(client, base, cli.json, a).await,
+        AgCommand::Repo(a) => cmd_repo(client, base, a).await,
+        AgCommand::Login(a) => cmd_login(client, base, a).await,
+        AgCommand::Approvals(a) => registry::cmd_approvals(client, base, a).await,
+        AgCommand::Skills(a) => registry::cmd_skills(client, base, a).await,
+        AgCommand::Mcp(a) => registry::cmd_mcp(client, base, a).await,
+        AgCommand::Profiles(a) => registry::cmd_profiles(client, base, a).await,
+        AgCommand::Watch { interval, tasks } => cmd_watch(client, base, interval, tasks).await,
+        AgCommand::Proxy(a) => registry::cmd_proxy(client, base, a).await,
+        AgCommand::Eval(a) => eval::cmd_eval(client, base, a, cli.json).await,
+        AgCommand::AdapterEnv(a) => registry::cmd_adapter_env(client, base, a).await,
+        AgCommand::Server(a) => cmd_server_start(a),
+        AgCommand::Cluster(a) => cluster::cmd_cluster(client, base, cli.json, a).await,
+        AgCommand::Workflow(a) => workflow::cmd_workflow(client, base, a, cli.json).await,
+        AgCommand::Assemble(a) => workflow::cmd_assemble(client, base, a).await,
+        AgCommand::Tui(a) => cmd_tui(client, base, a).await,
+        AgCommand::Status => cmd_status(client, base, cli.json).await,
+        AgCommand::Completions { shell } => {
+            use clap::CommandFactory;
+            clap_complete::generate(shell, &mut Cli::command(), "ag", &mut std::io::stdout());
+            Ok(())
+        }
+        AgCommand::Storage(a) => cmd_storage(client, base, a, cli.json).await,
+        AgCommand::Search(a) => cmd_search(client, base, a, cli.json).await,
+        AgCommand::Resume(a) => cmd_resume(client, base, a).await,
+        AgCommand::Tag(a) => cmd_tag(client, base, a, cli.json).await,
+        AgCommand::Issue(a) => cmd_issue(client, base, a).await,
+        AgCommand::Ctx(a) => cmd_ctx(client, base, a).await,
+        AgCommand::Agent(a) => registry::cmd_agent(client, base, a).await,
+        AgCommand::Opencode(a) => registry::cmd_opencode(client, base, a).await,
+        AgCommand::Index(a) => index::cmd_index(a, cli.json),
+        AgCommand::Brain(a) => cmd_brain(client, base, a).await,
+        AgCommand::Review(a) => cmd_review(client, base, a).await,
+        AgCommand::Autopilot(a) => cmd_autopilot(client, base, a).await,
+        AgCommand::Setup(a) => cmd_setup(client, base, a).await,
+        AgCommand::Doctor(a) => match a.command {
+            Some(DoctorSubcommand::Runtime) => cmd_doctor_runtime(cli.json),
+            None => cmd_doctor(client, base, cli.json).await,
+        },
+        AgCommand::Learn(a) => registry::cmd_learn(client, base, a).await,
+    }
+}
 
 const C_RESET: &str = "\x1b[0m";
 const C_GRAY: &str = "\x1b[90m";
@@ -35,7 +93,7 @@ pub mod exit_code {
 /// Map a command failure to its exit-code category. Inspects the anyhow
 /// error chain: reqwest status errors carry the HTTP code; connect/timeout
 /// errors map to SERVER_UNREACHABLE; everything else stays generic (1).
-pub(super) async fn cmd_storage(
+async fn cmd_storage(
     client: &reqwest::Client,
     base: &str,
     a: StorageArgs,
@@ -106,12 +164,7 @@ pub(super) async fn cmd_storage(
 
 /// Plan 1.3: FTS5 task search (`ag search <query>`) — or event search
 /// (`ag search --events <query>`) over past agent output.
-pub(super) async fn cmd_search(
-    client: &reqwest::Client,
-    base: &str,
-    a: SearchArgs,
-    json: bool,
-) -> Result<()> {
+async fn cmd_search(client: &reqwest::Client, base: &str, a: SearchArgs, json: bool) -> Result<()> {
     if a.events {
         return cmd_search_events(client, base, &a.query, json).await;
     }
@@ -138,7 +191,7 @@ pub(super) async fn cmd_search(
 }
 
 /// Competitor-gap feature: full-text search over task events.
-pub(super) async fn cmd_search_events(
+async fn cmd_search_events(
     client: &reqwest::Client,
     base: &str,
     query: &str,
@@ -179,7 +232,7 @@ pub(super) async fn cmd_search_events(
 
 /// Plan 1.3: resume an attempt — fetch its detail (prompt) and create a fresh
 /// task with the same prompt.
-pub(super) async fn cmd_resume(client: &reqwest::Client, base: &str, a: ResumeArgs) -> Result<()> {
+async fn cmd_resume(client: &reqwest::Client, base: &str, a: ResumeArgs) -> Result<()> {
     let resp = client
         .get(format!("{base}/v1/attempts/{}", a.attempt_id))
         .send()
@@ -204,12 +257,7 @@ pub(super) async fn cmd_resume(client: &reqwest::Client, base: &str, a: ResumeAr
 }
 
 /// Plan 1.3: tag add/remove/list.
-pub(super) async fn cmd_tag(
-    client: &reqwest::Client,
-    base: &str,
-    a: TagArgs,
-    json: bool,
-) -> Result<()> {
+async fn cmd_tag(client: &reqwest::Client, base: &str, a: TagArgs, json: bool) -> Result<()> {
     match a.command {
         TagSub::Add { task_id, tag } => {
             let resp = client
@@ -257,7 +305,7 @@ pub(super) async fn cmd_tag(
     Ok(())
 }
 
-pub(crate) fn urlencode(s: &str) -> String {
+fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -272,7 +320,7 @@ pub(crate) fn urlencode(s: &str) -> String {
 
 /// Plan 1.4 (#2b): run `gh <args>` in `repo` (or the current dir), returning
 /// stdout. `gh` is a required runtime dep for the issue commands only.
-pub(crate) fn gh_out(repo: Option<&str>, args: &[&str]) -> anyhow::Result<String> {
+fn gh_out(repo: Option<&str>, args: &[&str]) -> anyhow::Result<String> {
     let mut cmd = std::process::Command::new("gh");
     if let Some(r) = repo {
         cmd.current_dir(r);
@@ -292,7 +340,7 @@ pub(crate) fn gh_out(repo: Option<&str>, args: &[&str]) -> anyhow::Result<String
 }
 
 /// Plan 1.4 (#2b): issue-as-task — `ag issue run/ls/show`.
-pub(super) async fn cmd_issue(client: &reqwest::Client, base: &str, a: IssueArgs) -> Result<()> {
+async fn cmd_issue(client: &reqwest::Client, base: &str, a: IssueArgs) -> Result<()> {
     match a.command {
         IssueSub::Show { number, repo } => {
             let out = gh_out(repo.as_deref(), &["issue", "view", &number.to_string()])?;
@@ -359,11 +407,11 @@ pub(super) async fn cmd_issue(client: &reqwest::Client, base: &str, a: IssueArgs
     }
 }
 
-pub(super) async fn cmd_tui(client: &reqwest::Client, base: &str, a: TuiArgs) -> Result<()> {
+async fn cmd_tui(client: &reqwest::Client, base: &str, a: TuiArgs) -> Result<()> {
     tui::run_dashboard(client.clone(), base.to_string(), a.no_color).await
 }
 
-pub(super) async fn cmd_run(client: &reqwest::Client, base: &str, a: RunArgs) -> Result<()> {
+async fn cmd_run(client: &reqwest::Client, base: &str, a: RunArgs) -> Result<()> {
     // Plan 1.9 (#17): `--workflow <path|dir>` runs a workflow file instead of
     // a plain task. The YAML is validated locally, then the template is
     // created via the API and a run is started.
@@ -452,7 +500,7 @@ pub(super) async fn cmd_run(client: &reqwest::Client, base: &str, a: RunArgs) ->
     Ok(())
 }
 
-pub(super) async fn cmd_ctx(client: &reqwest::Client, base: &str, a: CtxArgs) -> Result<()> {
+async fn cmd_ctx(client: &reqwest::Client, base: &str, a: CtxArgs) -> Result<()> {
     match a.command {
         CtxSub::Set { group, key, value } => {
             let resp = client
@@ -511,11 +559,7 @@ pub(super) async fn cmd_ctx(client: &reqwest::Client, base: &str, a: CtxArgs) ->
 /// per iteration against the CP. Rollback on fail; writes
 /// `<summary-root>/<objective-slug>/SUMMARY.md` at the end so the operator has
 /// the full trail next morning.
-pub(super) async fn cmd_autopilot(
-    client: &reqwest::Client,
-    base: &str,
-    a: AutopilotArgs,
-) -> Result<()> {
+async fn cmd_autopilot(client: &reqwest::Client, base: &str, a: AutopilotArgs) -> Result<()> {
     let root = std::path::PathBuf::from(&a.local_path);
     if !root.join(".git").exists() {
         anyhow::bail!("--local-path must be a git checkout (has .git): {:?}", root);
@@ -544,7 +588,7 @@ pub(super) async fn cmd_autopilot(
 /// (CI-friendly); without it goes line-by-line: server, credentials,
 /// default adapter, optional smoke task. At the end runs `cmd_doctor` so the
 /// operator walks away with a green diagnostic screen.
-pub(super) async fn cmd_setup(client: &reqwest::Client, base: &str, a: SetupArgs) -> Result<()> {
+async fn cmd_setup(client: &reqwest::Client, base: &str, a: SetupArgs) -> Result<()> {
     println!("agentgrid setup");
     println!("  server: {base}");
 
@@ -585,8 +629,8 @@ pub(super) async fn cmd_setup(client: &reqwest::Client, base: &str, a: SetupArgs
             anyhow::bail!("login failed ({})", r.status());
         }
         let body: LoginResponse = r.json().await.context("parse login response")?;
-        save_token(&body.token)?;
-        println!("  credentials: token saved to {:?}", credential_path());
+        let path = save_token(&body.token)?;
+        println!("  credentials: token saved to {:?}", path);
     }
 
     // Default adapter hint. All work actually flows through `--adapter` at
@@ -618,7 +662,7 @@ pub(super) async fn cmd_setup(client: &reqwest::Client, base: &str, a: SetupArgs
 
 /// Plan 2.7 (#25): doctor — quick diagnostic pass over the surface the CLI
 /// touches. Existing checks only; no new endpoints introduced.
-pub(super) async fn cmd_doctor(client: &reqwest::Client, base: &str, json: bool) -> Result<()> {
+async fn cmd_doctor(client: &reqwest::Client, base: &str, json: bool) -> Result<()> {
     let health = client
         .get(format!("{base}/health/ready"))
         .send()
@@ -685,7 +729,7 @@ pub(super) async fn cmd_doctor(client: &reqwest::Client, base: &str, json: bool)
 }
 
 /// Local runtime diagnostics: files, lock, WAL, disk, deleted FDs, stale temp.
-pub(super) fn cmd_doctor_runtime(json: bool) -> Result<()> {
+fn cmd_doctor_runtime(json: bool) -> Result<()> {
     let report = runtime::collect();
     if json {
         let checks: Vec<_> = report
@@ -718,12 +762,7 @@ pub(super) fn cmd_doctor_runtime(json: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn cmd_show(
-    client: &reqwest::Client,
-    base: &str,
-    a: ShowArgs,
-    json: bool,
-) -> Result<()> {
+async fn cmd_show(client: &reqwest::Client, base: &str, a: ShowArgs, json: bool) -> Result<()> {
     let resp = client
         .get(format!("{base}/v1/tasks/{}", a.task_id))
         .send()
@@ -783,7 +822,7 @@ pub(super) async fn cmd_show(
     Ok(())
 }
 
-pub(super) async fn cmd_logs(client: &reqwest::Client, base: &str, a: LogsArgs) -> Result<()> {
+async fn cmd_logs(client: &reqwest::Client, base: &str, a: LogsArgs) -> Result<()> {
     let nc = a.no_color;
     let mut after_ingest: u64 = 0;
     let mut has_ingest = false;
@@ -880,13 +919,7 @@ pub(super) async fn cmd_logs(client: &reqwest::Client, base: &str, a: LogsArgs) 
     Ok(())
 }
 
-pub(crate) fn print_event(
-    e: &serde_json::Value,
-    seq: u64,
-    ty: &str,
-    nc: bool,
-    attempt_id: Option<&str>,
-) {
+fn print_event(e: &serde_json::Value, seq: u64, ty: &str, nc: bool, attempt_id: Option<&str>) {
     let payload = e.get("payload").cloned().unwrap_or(serde_json::Value::Null);
     let text = payload.get("text").and_then(|t| t.as_str()).unwrap_or("");
     let line = match ty {
@@ -936,44 +969,10 @@ pub(crate) fn print_event(
     println!("{} {}", paint(nc, C_GRAY, &seq_tag), line);
 }
 
-/// Extract `items` from the control plane's ListResponse envelope
-/// (`{"items":[...],"next_cursor":...}`); list endpoints no longer return a
-/// bare array.
-pub(crate) fn list_items(v: &serde_json::Value) -> Vec<serde_json::Value> {
-    v.get("items")
-        .and_then(|i| i.as_array())
-        .cloned()
-        .unwrap_or_default()
-}
-
-/// Unified API error format (plan 6.1): one consistent message shape for
-/// non-2xx responses, with an actionable hint where the cause is obvious
-/// (401/403 = missing/expired session -> `ag login`).
-pub(crate) fn api_error(status: reqwest::StatusCode, what: &str) -> anyhow::Error {
-    use reqwest::StatusCode as S;
-    match status {
-        S::UNAUTHORIZED | S::FORBIDDEN => {
-            anyhow::anyhow!("{what} failed ({status}): not authenticated — run `ag login` first")
-        }
-        S::NOT_FOUND => anyhow::anyhow!("{what}: not found"),
-        s => anyhow::anyhow!("{what} failed ({s})"),
-    }
-}
-
-/// Uniform non-2xx gate: every CLI command funnels through `api_error` so
-/// 401/403 always get the login hint and 404 reads "not found".
-pub(crate) fn err_if_fail(status: reqwest::StatusCode, what: &str) -> Result<()> {
-    if status.is_success() {
-        Ok(())
-    } else {
-        Err(api_error(status, what))
-    }
-}
-
 /// Plan 6.1: `ag status` — one-screen overview of server, nodes, tasks and
 /// workflow runs. Each section is independent: a failing/unauthorized section
 /// renders "(unavailable)" instead of aborting the whole overview.
-pub(super) async fn cmd_status(client: &reqwest::Client, base: &str, json: bool) -> Result<()> {
+async fn cmd_status(client: &reqwest::Client, base: &str, json: bool) -> Result<()> {
     async fn fetch_items(client: &reqwest::Client, url: String) -> Option<Vec<serde_json::Value>> {
         let resp = client.get(url).send().await.ok()?;
         if !resp.status().is_success() {
@@ -1068,7 +1067,7 @@ async fn current_status(client: &reqwest::Client, base: &str, task_id: &str) -> 
     Ok(task.status)
 }
 
-pub(super) async fn cmd_review(client: &reqwest::Client, base: &str, a: ReviewArgs) -> Result<()> {
+async fn cmd_review(client: &reqwest::Client, base: &str, a: ReviewArgs) -> Result<()> {
     if a.models.len() < 2 {
         anyhow::bail!("--models needs at least 2 adapters for a consensus review");
     }
@@ -1136,7 +1135,7 @@ pub(super) async fn cmd_review(client: &reqwest::Client, base: &str, a: ReviewAr
     Ok(())
 }
 
-pub(super) async fn cmd_brain(client: &reqwest::Client, base: &str, a: BrainArgs) -> Result<()> {
+async fn cmd_brain(client: &reqwest::Client, base: &str, a: BrainArgs) -> Result<()> {
     let url = format!(
         "{base}/v1/tasks?repository={}&limit={}",
         urlencode(&a.repository),
@@ -1197,7 +1196,7 @@ pub(super) async fn cmd_brain(client: &reqwest::Client, base: &str, a: BrainArgs
 
 /// Hardening P2 item 37: drain a node (no NEW assignments; in-flight attempts
 /// finish) or undrain it.
-pub(super) async fn cmd_cancel(client: &reqwest::Client, base: &str, a: CancelArgs) -> Result<()> {
+async fn cmd_cancel(client: &reqwest::Client, base: &str, a: CancelArgs) -> Result<()> {
     let resp = client
         .post(format!("{base}/v1/tasks/{}/cancel", a.task_id))
         .send()
@@ -1208,7 +1207,7 @@ pub(super) async fn cmd_cancel(client: &reqwest::Client, base: &str, a: CancelAr
     Ok(())
 }
 
-pub(super) async fn cmd_retry(client: &reqwest::Client, base: &str, a: RetryArgs) -> Result<()> {
+async fn cmd_retry(client: &reqwest::Client, base: &str, a: RetryArgs) -> Result<()> {
     let resp = client
         .post(format!("{base}/v1/tasks/{}/retry", a.task_id))
         .send()
@@ -1219,7 +1218,7 @@ pub(super) async fn cmd_retry(client: &reqwest::Client, base: &str, a: RetryArgs
     Ok(())
 }
 
-pub(super) async fn cmd_repo(client: &reqwest::Client, base: &str, a: RepoArgs) -> Result<()> {
+async fn cmd_repo(client: &reqwest::Client, base: &str, a: RepoArgs) -> Result<()> {
     match a.action {
         RepoAction::Add(add) => {
             // Plan 6.9: parse the requirements JSON client-side so a typo
@@ -1252,12 +1251,7 @@ pub(super) async fn cmd_repo(client: &reqwest::Client, base: &str, a: RepoArgs) 
     }
 }
 
-pub(super) async fn cmd_token(
-    client: &reqwest::Client,
-    base: &str,
-    json: bool,
-    a: TokenArgs,
-) -> Result<()> {
+async fn cmd_token(client: &reqwest::Client, base: &str, json: bool, a: TokenArgs) -> Result<()> {
     match a.action {
         TokenAction::Create => {
             let token = create_enrollment_token(client, base, None, None).await?;
@@ -1274,83 +1268,7 @@ pub(super) async fn cmd_token(
     }
 }
 
-/// Mint a one-time enrollment token via the control-plane API.
-///
-/// `host`/`name` are optional and exist for one reason: the token mint is the
-/// only thing every install path has in common, so naming the host here is what
-/// lets the control plane record "a token went out for this host" even when the
-/// install itself runs on the operator's laptop and never touches
-/// `/v1/node-installs`. `ag token create` passes neither — it is a bare token
-/// for a host the operator enrolls by hand.
-pub(crate) async fn create_enrollment_token(
-    client: &reqwest::Client,
-    base: &str,
-    host: Option<&str>,
-    name: Option<&str>,
-) -> Result<String> {
-    let mut rb = client.post(format!("{base}/v1/nodes/enrollment-token"));
-    if let Some(host) = host {
-        rb = rb.json(&serde_json::json!({ "host": host, "name": name }));
-    }
-    let resp = rb.send().await.context("enrollment-token request failed")?;
-    if !resp.status().is_success() {
-        anyhow::bail!(
-            "token creation failed ({}): are you logged in? (ag login)",
-            resp.status()
-        );
-    }
-    let body: serde_json::Value = resp.json().await?;
-    body.get("token")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .context("enrollment-token response missing 'token'")
-}
-
-pub(crate) fn dirs_config() -> std::path::PathBuf {
-    std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| std::path::PathBuf::from(h).join(".config"))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from(".config"))
-}
-
-pub(crate) fn credential_path() -> std::path::PathBuf {
-    let mut dir = dirs_config();
-    dir.push("agentgrid");
-    dir.push("credentials");
-    dir
-}
-
-/// Load a previously stored session token, if present.
-pub(crate) fn load_token() -> Option<String> {
-    let content = std::fs::read_to_string(credential_path()).ok()?;
-    serde_json::from_str::<LoginResponse>(&content)
-        .ok()
-        .map(|r| r.token)
-}
-
-/// Persist a session token with 0600 perms (Stage 4.1).
-pub(crate) fn save_token(token: &str) -> Result<()> {
-    let path = credential_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(
-        &path,
-        serde_json::to_string(&LoginResponse {
-            token: token.to_string(),
-        })?,
-    )?;
-    #[cfg(unix)]
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-pub(super) fn cmd_server_start(a: ServerStartArgs) -> Result<()> {
+fn cmd_server_start(a: ServerStartArgs) -> Result<()> {
     // The control plane binary ships alongside `ag` in the same install dir.
     let exe = std::env::current_exe()?;
     let bin = exe
@@ -1386,7 +1304,7 @@ pub(super) fn cmd_server_start(a: ServerStartArgs) -> Result<()> {
     }
 }
 
-pub(super) async fn cmd_login(client: &reqwest::Client, base: &str, a: LoginArgs) -> Result<()> {
+async fn cmd_login(client: &reqwest::Client, base: &str, a: LoginArgs) -> Result<()> {
     let password = match &a.password {
         Some(p) if p != "-" => p.clone(),
         _ => {
@@ -1416,12 +1334,12 @@ pub(super) async fn cmd_login(client: &reqwest::Client, base: &str, a: LoginArgs
         .context("login request failed")?;
     err_if_fail(resp.status(), "login")?;
     let lr: LoginResponse = resp.json().await.context("parse login response")?;
-    save_token(&lr.token)?;
-    println!("logged in; token stored at {}", credential_path().display());
+    let path = save_token(&lr.token)?;
+    println!("logged in; token stored at {}", path.display());
     Ok(())
 }
 
-pub(super) async fn cmd_watch(
+async fn cmd_watch(
     client: &reqwest::Client,
     base: &str,
     interval: u64,

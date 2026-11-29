@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Structural cleanup: deep modules, narrow interfaces.** All 30
+  `deslop-please` findings are fixed. `dto` now holds only wire types;
+  validation/protocol rules moved to `common::contracts`. `HaRuntime` exposes
+  operations instead of fields, and `Store` defines `WritePolicy`,
+  `PolicyFactory` and `ChangesetSession` traits that HA implements — the
+  persistence layer no longer depends on HA internals. The CLI has one
+  `dispatch` entry point and a shared `support` layer; router assembly moved
+  into `routes::router`. The node daemon is layered into `channels`,
+  `coordinator`, `domain`, `io`, `platform` and `settings`, breaking its
+  module cycle. Directories were regrouped by concern. No behavior changes.
+  See `docs/decisions/0031-deep-modules-structural-cleanup.md`.
+
 ### Added
 
 - **Untrusted project skills are hidden from the agent for the whole ACP

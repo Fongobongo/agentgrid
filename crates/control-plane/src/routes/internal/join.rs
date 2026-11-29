@@ -49,8 +49,8 @@ use crate::AppState;
 /// script also works when read from the repo by a human.
 const SERVER_PLACEHOLDER: &str = "__AGENTGRID_SERVER__";
 
-const JOIN_SH: &str = include_str!("../../../../deploy/join-node.sh");
-const INSTALL_SH: &str = include_str!("../../../../deploy/install-node.sh");
+const JOIN_SH: &str = include_str!("../../../../../deploy/join-node.sh");
+const INSTALL_SH: &str = include_str!("../../../../../deploy/install-node.sh");
 
 /// `GET /v1/node/join.sh`
 pub async fn join_script(headers: HeaderMap) -> Response {

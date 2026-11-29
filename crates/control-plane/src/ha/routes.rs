@@ -62,7 +62,7 @@ pub fn token_ok(rt: &HaRuntime, headers: &HeaderMap) -> bool {
     let Some(v) = headers.get(HA_TOKEN_HEADER).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    constant_time_eq(v.as_bytes(), rt.config.cluster_token.as_bytes())
+    constant_time_eq(v.as_bytes(), rt.cluster_token().as_bytes())
 }
 
 async fn data_token(State(state): State<Arc<AppState>>, req: Request, next: Next) -> Response {
@@ -118,7 +118,7 @@ async fn vote(
     State(state): State<Arc<AppState>>,
     Json(req): Json<VoteRequest>,
 ) -> Json<VoteResponse> {
-    let applied = state.ha.shared.applied_seq();
+    let applied = state.ha.applied_seq();
     Json(election::handle_vote(&state.ha, Some(&state), applied, req).await)
 }
 
@@ -126,7 +126,7 @@ async fn heartbeat(
     State(state): State<Arc<AppState>>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Json<HeartbeatResponse> {
-    let applied = state.ha.shared.applied_seq();
+    let applied = state.ha.applied_seq();
     Json(election::handle_heartbeat(&state.ha, Some(&state), applied, req).await)
 }
 
@@ -135,7 +135,7 @@ async fn promote(State(state): State<Arc<AppState>>) -> Response {
         Ok(()) => Json(PromoteResponse {
             ok: true,
             role: state.ha.role().as_str().into(),
-            epoch: state.ha.gate.epoch(),
+            epoch: state.ha.epoch(),
             message: "promoted".into(),
         })
         .into_response(),
@@ -148,7 +148,7 @@ async fn demote(State(state): State<Arc<AppState>>) -> Response {
     Json(PromoteResponse {
         ok: true,
         role: state.ha.role().as_str().into(),
-        epoch: state.ha.gate.epoch(),
+        epoch: state.ha.epoch(),
         message: "demoted".into(),
     })
     .into_response()
@@ -183,21 +183,19 @@ async fn changeset(
     };
     let reject = |applied: u64, reason: &str| changeset_rejected(applied, reason);
     if rt.is_leader() {
-        return reject(rt.shared.applied_seq(), "this node is the leader");
+        return reject(rt.applied_seq(), "this node is the leader");
     }
-    if rt.shared.need_full_snapshot() {
-        return reject(rt.shared.applied_seq(), "needs full snapshot");
+    if rt.need_full_snapshot() {
+        return reject(rt.applied_seq(), "needs full snapshot");
     }
-    let local_epoch = rt.gate.epoch();
+    let local_epoch = rt.epoch();
     if epoch < local_epoch {
-        return reject(rt.shared.applied_seq(), "stale epoch");
+        return reject(rt.applied_seq(), "stale epoch");
     }
-    if epoch > local_epoch {
-        rt.gate.set_epoch(epoch);
-    }
-    let _apply = rt.shared.apply_lock.lock().await;
-    if rt.shared.need_full_snapshot() {
-        return reject(rt.shared.applied_seq(), "needs full snapshot");
+    rt.observe_epoch(epoch);
+    let _apply = rt.apply_guard().await;
+    if rt.need_full_snapshot() {
+        return reject(rt.applied_seq(), "needs full snapshot");
     }
     match state
         .store
@@ -205,16 +203,16 @@ async fn changeset(
         .await
     {
         Ok(ApplyOutcome::Applied { seq }) => {
-            rt.shared.set_applied_seq(seq);
-            rt.shared.touch_leader();
+            rt.set_applied_seq(seq);
+            rt.touch_leader();
             super::incremental::note_batches(1);
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(ApplyOutcome::Duplicate) => {
-            if rt.shared.applied_seq() < last_seq {
-                rt.shared.set_applied_seq(last_seq);
+            if rt.applied_seq() < last_seq {
+                rt.set_applied_seq(last_seq);
             }
-            rt.shared.touch_leader();
+            rt.touch_leader();
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(ApplyOutcome::Rejected {
@@ -258,7 +256,7 @@ async fn snapshot_now(State(state): State<Arc<AppState>>) -> Response {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let rt = &state.ha;
-    let _create = rt.shared.snapshot_lock.lock().await;
+    let _create = rt.snapshot_guard().await;
     match snapshot::create(rt, &state.store).await {
         Ok(m) => Json(m).into_response(),
         Err(e) => error_500(e),
@@ -270,13 +268,13 @@ async fn snapshot_now(State(state): State<Arc<AppState>>) -> Response {
 /// `AGENTGRID_HA_SECRET_FETCH=1`. Disable the flag after provisioning.
 async fn secret(State(state): State<Arc<AppState>>) -> Response {
     let rt = &state.ha;
-    if !rt.config.secret_fetch {
+    if !rt.secret_fetch() {
         return StatusCode::NOT_FOUND.into_response();
     }
     if !rt.is_leader() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if !rt.config.allow_plaintext && !rt.config.advertise_url.starts_with("https://") {
+    if !rt.allow_plaintext() && !rt.advertise_url().starts_with("https://") {
         return StatusCode::FORBIDDEN.into_response();
     }
     match (rt.jwt_secret(), rt.jwt_fingerprint()) {
@@ -438,7 +436,7 @@ pub async fn leader_gate(State(state): State<Arc<AppState>>, req: Request, next:
         header::HeaderName::from_static("retry-after"),
         header::HeaderValue::from_static("2"),
     );
-    if let Some(leader) = state.ha.shared.leader() {
+    if let Some(leader) = state.ha.leader() {
         if let Ok(v) = leader.url.try_into() {
             let _ = res
                 .headers_mut()

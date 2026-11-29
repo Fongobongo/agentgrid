@@ -328,10 +328,7 @@ pub async fn check_fencing_token(
     attempt_id: &str,
     presented: Option<&str>,
 ) -> Result<(), StatusCode> {
-    let stored = sqlx::query_scalar::<_, String>("SELECT fencing_token FROM attempts WHERE id = ?")
-        .bind(attempt_id)
-        .fetch_optional(&state.store.pool)
-        .await;
+    let stored = state.store.attempt_fencing_token(attempt_id).await;
     match stored {
         Ok(None) => Err(StatusCode::NOT_FOUND),
         // N-1 backcompat: a legacy attempt (or legacy node on a freshly

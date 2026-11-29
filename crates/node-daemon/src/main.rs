@@ -17,42 +17,27 @@ use anyhow::Result;
 
 use serde_json::{json, Value};
 
-mod account_usage;
-mod artifact_spool;
-mod attempt_runner;
-mod capabilities;
-mod command_guard;
-mod completion;
-mod config;
-mod config_error;
-mod cred_gateway;
-mod ctx;
-mod enrollment;
-pub mod evals;
-mod event_sink;
-mod git;
-mod github;
-mod heartbeat;
-mod mcp;
-mod notes;
-mod opencode_config;
-mod outbox;
-mod polling;
-mod probe;
-mod process_supervisor;
-mod profiles;
-mod proxy;
-mod recovery;
-mod relay;
-mod sandbox;
-mod sealed_env;
-mod secret_redactor;
-pub(crate) mod skills;
+mod channels;
+mod coordinator;
+mod domain;
+mod io;
+mod platform;
+mod settings;
+
+// Facade: keep the crate-relative module paths stable while the files are
+// grouped by layer on disk. Descendant modules can see these private imports.
+pub(crate) use domain::evals;
+use domain::{
+    attempt_runner, completion, ctx, event_sink, process_supervisor, recovery, skills, validation,
+};
+use io::{artifact_spool, outbox, proxy, sealed_env, secret_redactor};
+use platform::{capabilities, command_guard, git, github, mcp, notes, sandbox, zeroshot};
 #[cfg(test)]
-mod test_support;
-mod validation;
-mod ws;
-mod zeroshot;
+use settings::test_support;
+use settings::{
+    account_usage, config, config_error, cred_gateway, enrollment, opencode_config, probe,
+    profiles, relay,
+};
 
 use capabilities::{probe_adapter, probe_cluster_adapter, resolve_acp_launch, resolve_adapter_bin};
 use completion::{terminate_group, wait_for_cancel};
@@ -1230,7 +1215,7 @@ async fn amain() -> Result<()> {
     {
         let cfg_init = cfg.clone();
         let cred_init = cred.clone();
-        let client_init = polling::daemon_http_client()?;
+        let client_init = io::daemon_http_client()?;
         tokio::spawn(async move {
             if let Err(e) = crate::opencode_config::pull_and_apply(
                 &cfg_init,
@@ -1258,7 +1243,7 @@ async fn amain() -> Result<()> {
                 // The credential is refreshed per tick via process_credential —
                 // enrol-side restores after a CP restart deliver a fresh bearer
                 // without restarting the daemon.
-                let client_i = polling::daemon_http_client()?;
+                let client_i = io::daemon_http_client()?;
                 tracing::info!(
                     interval_secs = secs,
                     "opencode-config interval pull enabled"
@@ -1347,13 +1332,13 @@ async fn amain() -> Result<()> {
             "adapter env delivery"
         );
     }
-    let transport = polling::run_transport(cfg.clone(), cred.clone());
+    let transport = coordinator::run_transport(cfg.clone(), cred.clone());
     tokio::pin!(transport);
     tokio::select! {
         result = &mut transport => result,
         _ = shutdown_signal() => {
             tracing::info!("shutdown requested; draining in-flight attempts");
-            polling::graceful_drain(&cfg, &cred).await;
+            coordinator::graceful_drain(&cfg, &cred).await;
             Ok(())
         }
     }

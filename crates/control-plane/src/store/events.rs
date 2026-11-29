@@ -6,6 +6,33 @@ use anyhow::Result;
 use sqlx::Row;
 use uuid::Uuid;
 
+/// Newest `result` event text of an attempt, truncated to 2000 chars
+/// (plan 3.3 step outcome). Adapter result payloads are JSON with a `text`
+/// field; fall back to the raw payload if that shape changes.
+/// Event reading belongs with event ingestion, not with any one consumer.
+pub(crate) async fn latest_result_text(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    attempt_id: &str,
+) -> Result<Option<String>> {
+    let row = sqlx::query(
+        "SELECT payload FROM task_events WHERE attempt_id = ? AND type = 'result' \
+         ORDER BY sequence DESC LIMIT 1",
+    )
+    .bind(attempt_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let payload: String = row.try_get("payload").unwrap_or_default();
+    let text = serde_json::from_str::<serde_json::Value>(&payload)
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+        .unwrap_or(payload);
+    let trimmed: String = text.chars().take(2000).collect();
+    Ok(Some(trimmed))
+}
+
 impl Store {
     pub async fn ingest_events(
         &self,

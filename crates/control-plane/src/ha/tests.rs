@@ -6,6 +6,7 @@ use std::sync::Arc;
 use super::config::{HaConfig, HaMode, NodeRole, ReplBackend, RpoMode, S3Config};
 use super::protocol::{HeartbeatRequest, VoteRequest};
 use super::role::{HaRole, HaRuntime};
+use super::write_policy::HaWritePolicy;
 use super::{election, snapshot};
 use crate::store::Store;
 
@@ -188,9 +189,9 @@ async fn pre_vote_never_bumps_the_term_or_topples_a_live_leader() {
         r.term, 1,
         "a probe must not report the probed term as adopted"
     );
-    assert_eq!(rt.shared.term(), 1, "a probe must not persist the term");
+    assert_eq!(rt.term(), 1, "a probe must not persist the term");
     assert_eq!(
-        rt.shared.leader().map(|l| l.id),
+        rt.leader().map(|l| l.id),
         Some("cp-b".into()),
         "the incumbent must survive the probe"
     );
@@ -211,7 +212,7 @@ async fn pre_vote_is_granted_once_the_leader_goes_quiet() {
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     let r = election::handle_vote(&rt, None, 1, pre_vote_req(2, "cp-c", 1)).await;
     assert!(r.granted, "stickiness must expire with the leader");
-    assert_eq!(rt.shared.term(), 1, "even a granted probe persists nothing");
+    assert_eq!(rt.term(), 1, "even a granted probe persists nothing");
 }
 
 #[tokio::test]
@@ -235,7 +236,7 @@ async fn a_granted_pre_vote_does_not_consume_the_durable_vote() {
     );
     // A probe that burned the durable vote would deadlock the very round it
     // exists to protect: the candidate would then be refused in its real round.
-    assert_eq!(rt.shared.term(), 0, "the probe must not persist a term");
+    assert_eq!(rt.term(), 0, "the probe must not persist a term");
     let r = election::handle_vote(&rt, None, 1, vote_req(1, "cp-c", 1)).await;
     assert!(r.granted, "the real vote must still be available");
 }
@@ -245,11 +246,11 @@ async fn heartbeat_adopts_leader_and_rejects_older_term() {
     let rt = rt("cp-a");
     let r = election::handle_heartbeat(&rt, None, 4, hb(1, "cp-b", 7)).await;
     assert!(r.ok);
-    assert_eq!(rt.shared.leader().unwrap().id, "cp-b");
-    assert_eq!(rt.gate.epoch(), 7);
+    assert_eq!(rt.leader().unwrap().id, "cp-b");
+    assert_eq!(rt.epoch(), 7);
     let r = election::handle_heartbeat(&rt, None, 4, hb(0, "cp-c", 6)).await;
     assert!(!r.ok);
-    assert_eq!(rt.shared.leader().unwrap().id, "cp-b");
+    assert_eq!(rt.leader().unwrap().id, "cp-b");
 }
 
 #[tokio::test]
@@ -261,7 +262,7 @@ async fn same_term_winner_heartbeat_ends_candidacy() {
     assert!(r.granted);
     let r = election::handle_heartbeat(&rt, None, 1, hb(1, "cp-b", 1)).await;
     assert!(r.ok);
-    assert_eq!(rt.shared.leader().unwrap().id, "cp-b");
+    assert_eq!(rt.leader().unwrap().id, "cp-b");
 }
 
 #[tokio::test]
@@ -394,9 +395,9 @@ async fn snapshot_round_trips_through_object_storage() {
     dst.create_user("bob", "secret123", agentgrid_common::ROLE_ADMIN)
         .await
         .unwrap();
-    dst_rt.shared.set_need_full_snapshot();
+    dst_rt.set_need_full_snapshot();
     assert!(snapshot::restore_local_base(&dst_rt, &dst).await.unwrap());
-    assert!(!dst_rt.shared.need_full_snapshot());
+    assert!(!dst_rt.need_full_snapshot());
     assert_eq!(
         dst.user_count().await.unwrap(),
         1,
@@ -464,9 +465,12 @@ async fn object_storage_changesets_apply_in_order() {
 async fn promoted_standby_replicates_and_fences_old_leader() {
     let leader_rt = rt("cp-a");
     let leader_path = temp_db("fo-leader");
-    let leader = Store::open_with_gate(leader_path.to_str().unwrap(), Some(leader_rt.gate.clone()))
-        .await
-        .unwrap();
+    let leader = Store::open_with_gate(
+        leader_path.to_str().unwrap(),
+        Some(HaWritePolicy::gate_only(leader_rt.gate.clone())),
+    )
+    .await
+    .unwrap();
     leader.promote_epoch(1, 1, "cp-a", true).await.unwrap();
     leader_rt
         .gate
@@ -480,7 +484,7 @@ async fn promoted_standby_replicates_and_fences_old_leader() {
     let standby_path = temp_db("fo-standby");
     let standby = Store::open_with_gate(
         standby_path.to_str().unwrap(),
-        Some(standby_rt.gate.clone()),
+        Some(HaWritePolicy::gate_only(standby_rt.gate.clone())),
     )
     .await
     .unwrap();
@@ -503,7 +507,7 @@ async fn promoted_standby_replicates_and_fences_old_leader() {
 
     // The old leader is fenced: its lease/role no longer permits writes, and
     // the persisted epoch inside its copy cannot match the new epoch.
-    leader_rt.gate.demote();
+    leader_rt.step_down();
     let err = match leader.write_txn().await {
         Ok(_) => panic!("demoted leader accepted a write"),
         Err(e) => e,
@@ -522,11 +526,14 @@ async fn promoted_standby_replicates_and_fences_old_leader() {
 #[tokio::test]
 async fn manual_promotion_flips_gate_and_writes_epoch() {
     let runtime = rt("cp-a");
-    let gate = runtime.gate.clone();
+    let gate = runtime.clone();
     let path = temp_db("promote");
-    let store = Store::open_with_gate(path.to_str().unwrap(), Some(gate.clone()))
-        .await
-        .unwrap();
+    let store = Store::open_with_gate(
+        path.to_str().unwrap(),
+        Some(HaWritePolicy::gate_only(gate.gate.clone())),
+    )
+    .await
+    .unwrap();
     assert_eq!(gate.role(), HaRole::Standby);
     assert!(store.write_txn().await.is_err());
 
@@ -536,7 +543,7 @@ async fn manual_promotion_flips_gate_and_writes_epoch() {
     assert_eq!(gate.role(), HaRole::Leader);
     assert!(store.write_txn().await.is_ok());
 
-    gate.demote();
+    gate.step_down();
     assert!(store.write_txn().await.is_err());
     store.pool.close().await;
     cleanup(&path);
@@ -654,11 +661,11 @@ async fn writes_record_changesets_and_bump_seq() {
         .unwrap();
     assert_eq!(src.ha_repl_seq().await.unwrap(), 1);
     // Async mode advances the applied watermark on enqueue.
-    assert_eq!(runtime.shared.applied_seq(), 1);
+    assert_eq!(runtime.applied_seq(), 1);
 
     src.set_shared_context("grp", "key", "value").await.unwrap();
     assert_eq!(src.ha_repl_seq().await.unwrap(), 2);
-    assert_eq!(runtime.shared.applied_seq(), 2);
+    assert_eq!(runtime.applied_seq(), 2);
 
     // Reads and zero-row writes record nothing and do not burn a sequence.
     assert_eq!(src.user_count().await.unwrap(), 1);
@@ -682,8 +689,8 @@ async fn a_demoted_leader_undoes_its_unreplicated_tail() {
     runtime
         .gate
         .promote_for(1, std::time::Duration::from_secs(60));
-    runtime.shared.set_applied_seq(base);
-    runtime.shared.advance_last_replicated_seq(base);
+    runtime.set_applied_seq(base);
+    runtime.advance_last_replicated_seq(base);
     let repl = Replicator::new(runtime.clone(), &store.pool).await.unwrap();
     store.attach_replicator(repl.clone());
 
@@ -700,13 +707,13 @@ async fn a_demoted_leader_undoes_its_unreplicated_tail() {
     let local = store.ha_repl_seq().await.unwrap();
     assert_eq!(local, base + 2);
     assert_eq!(
-        runtime.shared.last_replicated_seq(),
+        runtime.last_replicated_seq(),
         base,
         "nothing was acknowledged by a data quorum"
     );
 
     let rewound = repl
-        .rewind_to(&store, runtime.shared.last_replicated_seq())
+        .rewind_to(&store, runtime.last_replicated_seq())
         .await
         .expect("the tail is still in the rewind buffer");
     assert_eq!(rewound, base);
@@ -732,8 +739,8 @@ async fn a_rewind_to_the_current_position_changes_nothing() {
     runtime
         .gate
         .promote_for(1, std::time::Duration::from_secs(60));
-    runtime.shared.set_applied_seq(base);
-    runtime.shared.advance_last_replicated_seq(base);
+    runtime.set_applied_seq(base);
+    runtime.advance_last_replicated_seq(base);
     let repl = Replicator::new(runtime.clone(), &store.pool).await.unwrap();
     store.attach_replicator(repl.clone());
 
@@ -744,7 +751,7 @@ async fn a_rewind_to_the_current_position_changes_nothing() {
     let local = store.ha_repl_seq().await.unwrap();
     // A quorum ack trims the buffer: the write is durable elsewhere, so it must
     // not be undone even if a demotion asks for the current position.
-    runtime.shared.advance_last_replicated_seq(local);
+    runtime.advance_last_replicated_seq(local);
 
     assert_eq!(repl.rewind_to(&store, local).await.unwrap(), local);
     assert_eq!(store.user_count().await.unwrap(), 1);
@@ -764,8 +771,8 @@ async fn a_rewind_below_an_evicted_changeset_is_refused() {
     runtime
         .gate
         .promote_for(1, std::time::Duration::from_secs(60));
-    runtime.shared.set_applied_seq(base);
-    runtime.shared.advance_last_replicated_seq(base);
+    runtime.set_applied_seq(base);
+    runtime.advance_last_replicated_seq(base);
     let repl = Replicator::new(runtime.clone(), &store.pool).await.unwrap();
     store.attach_replicator(repl.clone());
 
@@ -811,7 +818,7 @@ async fn status_lists_every_configured_peer_even_when_it_never_answered() {
 #[tokio::test]
 async fn an_answered_heartbeat_makes_a_peer_up_and_reports_its_position() {
     let rt = rt("cp-a");
-    rt.shared.observe_peer("cp-b", true, Some(42));
+    rt.observe_peer("cp-b", true, Some(42));
     let s = election::status_of(&rt, None).await.unwrap();
     let b = s.peers.iter().find(|p| p.id == "cp-b").expect("listed");
     assert_eq!(b.state, "up");
@@ -830,15 +837,15 @@ async fn an_answered_heartbeat_makes_a_peer_up_and_reports_its_position() {
 #[tokio::test]
 async fn one_failure_is_stale_and_two_are_down() {
     let rt = rt("cp-a");
-    rt.shared.observe_peer("cp-b", true, Some(1));
-    rt.shared.observe_peer("cp-b", false, None);
+    rt.observe_peer("cp-b", true, Some(1));
+    rt.observe_peer("cp-b", false, None);
     let s = election::status_of(&rt, None).await.unwrap();
     assert_eq!(
         s.peers.iter().find(|p| p.id == "cp-b").unwrap().state,
         "stale"
     );
 
-    rt.shared.observe_peer("cp-b", false, None);
+    rt.observe_peer("cp-b", false, None);
     let s = election::status_of(&rt, None).await.unwrap();
     let b = s.peers.iter().find(|p| p.id == "cp-b").unwrap();
     assert_eq!(b.state, "down");
@@ -854,7 +861,7 @@ async fn one_failure_is_stale_and_two_are_down() {
 #[tokio::test]
 async fn a_peer_that_is_not_configured_is_not_hidden() {
     let rt = rt("cp-a");
-    rt.shared.observe_peer("cp-z", true, Some(7));
+    rt.observe_peer("cp-z", true, Some(7));
     let s = election::status_of(&rt, None).await.unwrap();
     let z = s.peers.iter().find(|p| p.id == "cp-z").expect("listed");
     assert_eq!(z.role, "unknown");

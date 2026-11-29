@@ -14,8 +14,8 @@ use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::Connection;
 
+use super::changeset::apply_raw;
 use super::Store;
-use crate::ha::incremental;
 use crate::store::WRITE_GATE;
 
 /// Result of applying a replicated changeset batch on a standby.
@@ -254,7 +254,7 @@ impl Store {
             let mut handle = tx.lock_handle().await?;
             let db = handle.as_raw_handle().as_ptr();
             // SAFETY: `db` is a live handle and the lock is held for the call.
-            unsafe { incremental::apply_raw(db, bytes) }
+            unsafe { apply_raw(db, bytes) }
         };
         if let Err(e) = applied_raw {
             tx.rollback().await?;
@@ -311,7 +311,7 @@ impl Store {
             let mut handle = tx.lock_handle().await?;
             let db = handle.as_raw_handle().as_ptr();
             // SAFETY: `db` is a live handle and the lock is held for the call.
-            unsafe { incremental::apply_raw(db, inverted) }
+            unsafe { apply_raw(db, inverted) }
         };
         if let Err(e) = undone {
             tx.rollback().await?;

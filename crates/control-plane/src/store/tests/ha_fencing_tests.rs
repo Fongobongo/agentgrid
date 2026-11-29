@@ -3,6 +3,7 @@
 use super::*;
 
 use super::Store;
+use crate::ha::write_policy::HaWritePolicy;
 use crate::ha::{FencedError, HaGate, HaRole};
 use sqlx::Row;
 use uuid::Uuid;
@@ -10,7 +11,7 @@ use uuid::Uuid;
 async fn store_with_gate(gate: std::sync::Arc<HaGate>) -> (Store, std::path::PathBuf) {
     let p = std::env::temp_dir().join(format!("ag-ha-gate-{}.db", Uuid::new_v4()));
     let _ = std::fs::remove_file(&p);
-    let s = Store::open_with_gate(p.to_str().unwrap(), Some(gate))
+    let s = Store::open_with_gate(p.to_str().unwrap(), Some(HaWritePolicy::gate_only(gate)))
         .await
         .unwrap();
     (s, p)

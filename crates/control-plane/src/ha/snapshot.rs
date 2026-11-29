@@ -87,8 +87,8 @@ fn hex(bytes: &[u8]) -> String {
 pub async fn create(rt: &HaRuntime, store: &Store) -> Result<SnapshotManifest> {
     let dir = store.data_dir().to_path_buf();
     std::fs::create_dir_all(&dir)?;
-    if let Some(id) = rt.shared.snapshot_id() {
-        if rt.shared.snapshot_seq() == store.ha_repl_seq().await? {
+    if let Some(id) = rt.snapshot_id() {
+        if rt.snapshot_seq() == store.ha_repl_seq().await? {
             if let Ok(m) = read_manifest(&dir, &id) {
                 publish_s3(rt, &dir, &m).await?;
                 return Ok(m);
@@ -98,14 +98,14 @@ pub async fn create(rt: &HaRuntime, store: &Store) -> Result<SnapshotManifest> {
     // `backup_to` refuses to overwrite; write a unique temp name then rename so
     // a leftover file from a crashed previous attempt cannot wedge replication.
     let tmp_name = format!("ha-snap-tmp-{}.db", uuid::Uuid::new_v4());
-    let seq = if store.replicator().is_some() {
+    let seq = if store.has_incremental_repl() {
         store.snapshot_to(&tmp_name).await?
     } else {
         let seq = store.next_repl_seq().await?;
         store.backup_to(&tmp_name).await?;
         seq
     };
-    let id = snapshot_id(rt.gate.epoch(), seq);
+    let id = snapshot_id(rt.epoch(), seq);
     let db_name = db_file_name(&id);
     let db_path = dir.join(&db_name);
     std::fs::rename(dir.join(&tmp_name), &db_path)?;
@@ -116,10 +116,10 @@ pub async fn create(rt: &HaRuntime, store: &Store) -> Result<SnapshotManifest> {
             .context("snapshot hash task panicked")??
     };
     let manifest = SnapshotManifest {
-        cluster_id: rt.config.cluster_id.clone(),
+        cluster_id: rt.cluster_id().clone(),
         snapshot_id: id.clone(),
-        epoch: rt.gate.epoch(),
-        term: rt.shared.term(),
+        epoch: rt.epoch(),
+        term: rt.term(),
         seq,
         schema_version: store.schema_version().await?,
         sha256,
@@ -130,19 +130,15 @@ pub async fn create(rt: &HaRuntime, store: &Store) -> Result<SnapshotManifest> {
     let tmp = mpath.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)?;
     std::fs::rename(&tmp, &mpath)?;
-    rt.shared
-        .set_snapshot(Some(id), manifest.seq, manifest.created_unix);
+    rt.set_snapshot(Some(id), manifest.seq, manifest.created_unix);
     prune(&dir);
     publish_s3(rt, &dir, &manifest).await?;
     Ok(manifest)
 }
 
 async fn publish_s3(rt: &HaRuntime, dir: &Path, manifest: &SnapshotManifest) -> Result<()> {
-    let Some(s3) = &rt.s3 else {
-        return Ok(());
-    };
     let db_path = snapshot_path(dir, &manifest.snapshot_id)?;
-    s3.put_snapshot(
+    rt.s3_put_snapshot(
         &manifest.snapshot_id,
         &db_path,
         &serde_json::to_vec_pretty(manifest)?,
@@ -154,9 +150,9 @@ async fn publish_s3(rt: &HaRuntime, dir: &Path, manifest: &SnapshotManifest) -> 
     // this the bucket grows one object per second forever and every standby
     // LIST gets slower. A standby that still needed a pruned batch detects
     // the gap and restores this snapshot instead (documented behaviour).
-    let keep = rt.config.changeset_retention;
+    let keep = rt.changeset_retention();
     if keep > 0 && rt.is_leader() {
-        match s3.prune_changesets(manifest.seq, keep).await {
+        match rt.s3_prune_changesets(manifest.seq, keep).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(
                 deleted = n,
@@ -215,12 +211,12 @@ fn prune(dir: &Path) {
 }
 
 fn validate_manifest(rt: &HaRuntime, manifest: &SnapshotManifest) -> Result<()> {
-    if manifest.cluster_id != rt.config.cluster_id {
+    if manifest.cluster_id != rt.cluster_id() {
         anyhow::bail!(
             "snapshot {} belongs to cluster {:?}, not {:?}",
             manifest.snapshot_id,
             manifest.cluster_id,
-            rt.config.cluster_id
+            rt.cluster_id()
         );
     }
     if !is_safe_snapshot_id(&manifest.snapshot_id) {
@@ -233,8 +229,7 @@ fn validate_manifest(rt: &HaRuntime, manifest: &SnapshotManifest) -> Result<()> 
 /// unacknowledged writes), or when the advertised snapshot is newer than both
 /// the applied position and the last snapshot this replica restored.
 fn is_stale(rt: &HaRuntime, seq: u64, created_unix: i64) -> bool {
-    rt.shared.need_full_snapshot()
-        || (seq > rt.shared.applied_seq() && created_unix > rt.shared.snapshot_created_unix())
+    rt.need_full_snapshot() || (seq > rt.applied_seq() && created_unix > rt.snapshot_created_unix())
 }
 
 /// Standby: fetch and apply the leader's advertised snapshot when it is newer
@@ -255,7 +250,7 @@ pub async fn apply_from(rt: &HaRuntime, store: &Store, status: &HaStatus) -> Res
     // A download can take minutes; changesets keep applying meanwhile, so only
     // the swap itself takes the restore lock. This lock dedupes parallel
     // downloads (apply loop vs. operator catch-up).
-    let Ok(_snapshot) = rt.shared.snapshot_lock.try_lock() else {
+    let Some(_snapshot) = rt.try_snapshot_guard() else {
         return Ok(false);
     };
     let schema_differs = status.schema_version != store.schema_version().await?;
@@ -269,7 +264,7 @@ pub async fn apply_from(rt: &HaRuntime, store: &Store, status: &HaStatus) -> Res
     transport::download(rt, leader_url, id, &incoming).await?;
     let applied = install_snapshot(rt, store, &manifest, &incoming).await?;
     if applied {
-        rt.shared.set_leader(&status.node_id, leader_url);
+        rt.set_leader(&status.node_id, leader_url);
     }
     Ok(applied)
 }
@@ -278,10 +273,7 @@ pub async fn apply_from(rt: &HaRuntime, store: &Store, status: &HaStatus) -> Res
 /// must work when the old leader is unreachable, which is exactly when a new
 /// standby needs a base snapshot most.
 pub async fn apply_from_s3(rt: &HaRuntime, store: &Store) -> Result<bool> {
-    let Some(s3) = &rt.s3 else {
-        return Ok(false);
-    };
-    let Some(bytes) = s3.latest_snapshot_manifest().await? else {
+    let Some(bytes) = rt.s3_latest_snapshot_manifest().await? else {
         return Ok(false);
     };
     let manifest: SnapshotManifest =
@@ -291,7 +283,7 @@ pub async fn apply_from_s3(rt: &HaRuntime, store: &Store) -> Result<bool> {
     if !is_stale(rt, manifest.seq, manifest.created_unix) && !schema_differs {
         return Ok(false);
     }
-    let Ok(_snapshot) = rt.shared.snapshot_lock.try_lock() else {
+    let Some(_snapshot) = rt.try_snapshot_guard() else {
         return Ok(false);
     };
     let schema_differs = manifest.schema_version != store.schema_version().await?;
@@ -300,7 +292,7 @@ pub async fn apply_from_s3(rt: &HaRuntime, store: &Store) -> Result<bool> {
     }
     let dir = store.data_dir().to_path_buf();
     let incoming = dir.join(format!("incoming-{}.db", manifest.snapshot_id));
-    s3.download_snapshot(&manifest.snapshot_id, &incoming)
+    rt.s3_download_snapshot(&manifest.snapshot_id, &incoming)
         .await?;
     install_snapshot(rt, store, &manifest, &incoming).await
 }
@@ -338,20 +330,20 @@ async fn install_snapshot(
     }
     let schema_mismatch = check.schema_version != store.schema_version().await?;
     let applied = {
-        let _apply = rt.shared.apply_lock.lock().await;
-        let forced = rt.shared.need_full_snapshot() || schema_mismatch;
+        let _apply = rt.apply_guard().await;
+        let forced = rt.need_full_snapshot() || schema_mismatch;
         // Increments may have caught up past the snapshot while it downloaded;
         // restoring would roll them back.
         let local_seq = store.ha_repl_seq().await?;
         if !forced && local_seq >= manifest.seq {
-            if rt.shared.applied_seq() < local_seq {
-                rt.shared.set_applied_seq(local_seq);
+            if rt.applied_seq() < local_seq {
+                rt.set_applied_seq(local_seq);
             }
             let _ = tokio::fs::remove_file(incoming).await;
             return Ok(false);
         }
-        if rt.shared.need_full_snapshot() {
-            let _ = store.quarantine(rt.gate.epoch()).await;
+        if rt.need_full_snapshot() {
+            let _ = store.quarantine(rt.epoch()).await;
         }
         store.restore_snapshot(incoming.to_path_buf()).await?;
         true
@@ -371,14 +363,14 @@ async fn install_snapshot(
     } else {
         let _ = tokio::fs::remove_file(incoming).await;
     }
-    rt.shared.set_applied_seq(manifest.seq);
-    rt.shared.set_snapshot(
+    rt.set_applied_seq(manifest.seq);
+    rt.set_snapshot(
         Some(manifest.snapshot_id.clone()),
         manifest.seq,
         manifest.created_unix,
     );
-    rt.gate.set_epoch(store.ha_epoch().await?);
-    rt.shared.clear_need_full_snapshot();
+    rt.adopt_epoch(store.ha_epoch().await?);
+    rt.clear_need_full_snapshot();
     tracing::info!(
         snapshot = %manifest.snapshot_id,
         seq = manifest.seq,
@@ -410,14 +402,14 @@ pub async fn restore_local_base(rt: &HaRuntime, store: &Store) -> Result<bool> {
             check.schema_version
         );
     }
-    let Ok(_snapshot) = rt.shared.snapshot_lock.try_lock() else {
+    let Some(_snapshot) = rt.try_snapshot_guard() else {
         return Ok(false);
     };
-    let _apply = rt.shared.apply_lock.lock().await;
+    let _apply = rt.apply_guard().await;
     store.restore_snapshot(path).await?;
-    rt.shared.set_applied_seq(check.repl_seq);
-    rt.gate.set_epoch(store.ha_epoch().await?);
-    rt.shared.clear_need_full_snapshot();
+    rt.set_applied_seq(check.repl_seq);
+    rt.adopt_epoch(store.ha_epoch().await?);
+    rt.clear_need_full_snapshot();
     tracing::warn!(
         seq = check.repl_seq,
         "no leader to restore from; rebuilt this replica from its local base snapshot"

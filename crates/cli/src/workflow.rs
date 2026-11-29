@@ -1,5 +1,5 @@
 //! `ag workflow …` and `ag run --workflow <path>` — extracted from main.rs
-//! in the CLI monolith split. Handlers only; shared helpers live in main.rs.
+//! in the CLI monolith split. Handlers only; shared helpers live in [`crate::support`].
 
 use agentgrid_common::{
     CreateWorkflowRequest, CreateWorkflowRunRequest, WorkflowStep, WorkflowTemplate,
@@ -7,7 +7,7 @@ use agentgrid_common::{
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
-use crate::{api_error, err_if_fail, list_items};
+use crate::support::{api_error, err_if_fail, list_items};
 
 #[derive(Args)]
 pub struct WorkflowArgs {

@@ -2,12 +2,26 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::time::Instant;
 
 use anyhow::Result;
 
-use super::role::mono_ms;
 use super::state_file::{self, PersistedVote};
+
+/// Process-wide monotonic clock, in milliseconds. Shared state, so it lives
+/// with the rest of the consensus state rather than with the role that uses
+/// it: election, replication and the gate all timestamp against the same
+/// origin.
+static MONO_START: OnceLock<Instant> = OnceLock::new();
+
+pub(crate) fn mono_ms() -> u64 {
+    MONO_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeaderInfo {

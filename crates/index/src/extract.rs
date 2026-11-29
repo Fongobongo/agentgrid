@@ -1,23 +1,8 @@
 //! The parse half: one tree walk, one definition table per language.
 
-use tree_sitter::{Language, Node, Parser};
+use tree_sitter::{Node, Parser};
 
 use crate::{Lang, Symbol, SymbolKind};
-
-/// Grammar compiled in for `lang`, if any.
-pub(crate) fn grammar(lang: Lang) -> Option<Language> {
-    Some(match lang {
-        Lang::Rust => tree_sitter_rust::LANGUAGE.into(),
-        Lang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        Lang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        Lang::JavaScript | Lang::Jsx => tree_sitter_javascript::LANGUAGE.into(),
-        Lang::Python => tree_sitter_python::LANGUAGE.into(),
-        Lang::Go => tree_sitter_go::LANGUAGE.into(),
-        Lang::Java => tree_sitter_java::LANGUAGE.into(),
-        Lang::C => tree_sitter_c::LANGUAGE.into(),
-        Lang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-    })
-}
 
 /// Every definition in `source`, in document order.
 ///
@@ -28,7 +13,7 @@ pub fn symbols(lang: Lang, source: &str) -> Vec<Symbol> {
     if source.trim().is_empty() {
         return Vec::new();
     }
-    let Some(grammar) = grammar(lang) else {
+    let Some(grammar) = lang.grammar() else {
         return Vec::new();
     };
     let mut parser = Parser::new();

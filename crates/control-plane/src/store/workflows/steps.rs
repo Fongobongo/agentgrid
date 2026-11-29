@@ -3,11 +3,11 @@
 //! Workflow schedules, runs, step projections, and the background ticker
 //! (Stage 6 / 8 / 14). Extracted from `store.rs`.
 
-use super::latest_result_text;
 use super::{
     from_snake, iso_to_unix, now_iso, page_limit, parse_autonomy_level, role_str_status,
     schedule_from_row, unix_to_iso, workflow_budget_from_col, KEYSET_ORDER, KEYSET_PREDICATE,
 };
+use crate::store::events::latest_result_text;
 use crate::Store;
 use agentgrid_common::{
     CreateTaskRequest, TaskStatus, WorkflowBudget, WorkflowRole, WorkflowRun, WorkflowRunStatus,

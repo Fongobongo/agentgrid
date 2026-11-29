@@ -19,22 +19,17 @@ mod nodes;
 mod phase;
 mod registry;
 mod runtime;
+mod support;
 mod tui;
 mod workflow;
 use phase::Phase;
-// Windows-local dev fix: the 0600 chmod is already `#[cfg(unix)]`-gated at
-// the call site, but the trait import was unconditional, so the CLI (and the
-// whole workspace build on a Windows host) failed with "could not find
-// `unix` in `os`". Gate the import to match.
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
 
 mod args;
 mod commands;
 
 use args::*;
-use commands::*;
-pub(crate) use commands::{api_error, create_enrollment_token, err_if_fail, list_items};
+use commands::exit_code;
+use support::load_token;
 
 pub fn classify_failure(e: &anyhow::Error) -> i32 {
     for cause in e.chain() {
@@ -117,54 +112,7 @@ async fn main() -> Result<()> {
     let client = client_builder.build()?;
     let base = resolve_base(&client, &cli.server).await;
 
-    let res: Result<()> = match cli.command {
-        AgCommand::Run(a) => cmd_run(&client, &base, a).await,
-        AgCommand::Logs(a) => cmd_logs(&client, &base, a).await,
-        AgCommand::Show(a) => cmd_show(&client, &base, a, cli.json).await,
-        AgCommand::Nodes(a) => nodes::cmd_nodes(&client, &base, cli.json, a).await,
-        AgCommand::Cancel(a) => cmd_cancel(&client, &base, a).await,
-        AgCommand::Retry(a) => cmd_retry(&client, &base, a).await,
-        AgCommand::Token(a) => cmd_token(&client, &base, cli.json, a).await,
-        AgCommand::Repo(a) => cmd_repo(&client, &base, a).await,
-        AgCommand::Login(a) => cmd_login(&client, &base, a).await,
-        AgCommand::Approvals(a) => registry::cmd_approvals(&client, &base, a).await,
-        AgCommand::Skills(a) => registry::cmd_skills(&client, &base, a).await,
-        AgCommand::Mcp(a) => registry::cmd_mcp(&client, &base, a).await,
-        AgCommand::Profiles(a) => registry::cmd_profiles(&client, &base, a).await,
-        AgCommand::Watch { interval, tasks } => cmd_watch(&client, &base, interval, tasks).await,
-        AgCommand::Proxy(a) => registry::cmd_proxy(&client, &base, a).await,
-        AgCommand::Eval(a) => eval::cmd_eval(&client, &base, a, cli.json).await,
-        AgCommand::AdapterEnv(a) => registry::cmd_adapter_env(&client, &base, a).await,
-        AgCommand::Server(a) => cmd_server_start(a),
-        AgCommand::Cluster(a) => cluster::cmd_cluster(&client, &base, cli.json, a).await,
-        AgCommand::Workflow(a) => workflow::cmd_workflow(&client, &base, a, cli.json).await,
-        AgCommand::Assemble(a) => workflow::cmd_assemble(&client, &base, a).await,
-        AgCommand::Tui(a) => cmd_tui(&client, &base, a).await,
-        AgCommand::Status => cmd_status(&client, &base, cli.json).await,
-        AgCommand::Completions { shell } => {
-            use clap::CommandFactory;
-            clap_complete::generate(shell, &mut Cli::command(), "ag", &mut std::io::stdout());
-            Ok(())
-        }
-        AgCommand::Storage(a) => cmd_storage(&client, &base, a, cli.json).await,
-        AgCommand::Search(a) => cmd_search(&client, &base, a, cli.json).await,
-        AgCommand::Resume(a) => cmd_resume(&client, &base, a).await,
-        AgCommand::Tag(a) => cmd_tag(&client, &base, a, cli.json).await,
-        AgCommand::Issue(a) => cmd_issue(&client, &base, a).await,
-        AgCommand::Ctx(a) => cmd_ctx(&client, &base, a).await,
-        AgCommand::Agent(a) => registry::cmd_agent(&client, &base, a).await,
-        AgCommand::Opencode(a) => registry::cmd_opencode(&client, &base, a).await,
-        AgCommand::Index(a) => index::cmd_index(a, cli.json),
-        AgCommand::Brain(a) => cmd_brain(&client, &base, a).await,
-        AgCommand::Review(a) => cmd_review(&client, &base, a).await,
-        AgCommand::Autopilot(a) => cmd_autopilot(&client, &base, a).await,
-        AgCommand::Setup(a) => cmd_setup(&client, &base, a).await,
-        AgCommand::Doctor(a) => match a.command {
-            Some(DoctorSubcommand::Runtime) => cmd_doctor_runtime(cli.json),
-            None => cmd_doctor(&client, &base, cli.json).await,
-        },
-        AgCommand::Learn(a) => registry::cmd_learn(&client, &base, a).await,
-    };
+    let res: Result<()> = commands::dispatch(cli, &client, &base).await;
     // Plan 1.10 (#3): categorized exit codes. `ag` used to flatten every
     // failure to anyhow's exit 1; scripts could not branch on cause.
     // The runtime wrapper (below) inspects the error chain.
@@ -210,8 +158,8 @@ mod phase_tests {
 
     #[test]
     fn paint_no_color_passthrough() {
-        assert_eq!(paint(true, "\x1b[31m", "x"), "x");
-        assert!(paint(false, "\x1b[31m", "x").contains("\x1b[31m"));
+        assert_eq!(commands::paint(true, "\x1b[31m", "x"), "x");
+        assert!(commands::paint(false, "\x1b[31m", "x").contains("\x1b[31m"));
     }
 
     #[test]

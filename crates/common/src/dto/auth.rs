@@ -35,7 +35,7 @@ pub struct CreateUserRequest {
     pub username: String,
     pub password: String,
     /// "admin" or "operator"; defaults to "operator".
-    #[serde(default = "default_role")]
+    #[serde(default = "crate::contracts::default_role")]
     pub role: String,
 }
 

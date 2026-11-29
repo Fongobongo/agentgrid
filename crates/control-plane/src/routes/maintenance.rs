@@ -386,12 +386,12 @@ pub async fn metrics(
         }
         s.push_str("# HELP agentgrid_cp_epoch Current HA epoch (fencing generation).\n");
         s.push_str("# TYPE agentgrid_cp_epoch gauge\n");
-        s.push_str(&format!("agentgrid_cp_epoch {}\n", state.ha.gate.epoch()));
+        s.push_str(&format!("agentgrid_cp_epoch {}\n", state.ha.epoch()));
         s.push_str("# HELP agentgrid_ha_lease_remaining_seconds Seconds left on the leader quorum lease.\n");
         s.push_str("# TYPE agentgrid_ha_lease_remaining_seconds gauge\n");
         s.push_str(&format!(
             "agentgrid_ha_lease_remaining_seconds {:.3}\n",
-            state.ha.gate.lease_remaining().as_secs_f64()
+            state.ha.lease_remaining().as_secs_f64()
         ));
         s.push_str(
             "# HELP agentgrid_ha_fenced_writes_total Writes rejected by the HA lease/epoch gate.\n",
@@ -399,36 +399,33 @@ pub async fn metrics(
         s.push_str("# TYPE agentgrid_ha_fenced_writes_total counter\n");
         s.push_str(&format!(
             "agentgrid_ha_fenced_writes_total {}\n",
-            state.ha.gate.fenced_writes()
+            state.ha.fenced_writes()
         ));
 
         // Replication progress and liveness. A standby that stops advancing
         // `applied_seq`, or a cluster with no leader contact, is invisible
         // without these — the alert rules in docs/monitoring.md rely on them.
-        let shared = &state.ha.shared;
+        let ha = &state.ha;
         s.push_str("# HELP agentgrid_cp_term Current HA election term.\n");
         s.push_str("# TYPE agentgrid_cp_term gauge\n");
-        s.push_str(&format!("agentgrid_cp_term {}\n", shared.term()));
+        s.push_str(&format!("agentgrid_cp_term {}\n", ha.term()));
         s.push_str(
             "# HELP agentgrid_cp_applied_seq Highest replication sequence applied locally.\n",
         );
         s.push_str("# TYPE agentgrid_cp_applied_seq gauge\n");
-        s.push_str(&format!(
-            "agentgrid_cp_applied_seq {}\n",
-            shared.applied_seq()
-        ));
+        s.push_str(&format!("agentgrid_cp_applied_seq {}\n", ha.applied_seq()));
         s.push_str(
             "# HELP agentgrid_cp_snapshot_seq Sequence contained in the newest local snapshot.\n",
         );
         s.push_str("# TYPE agentgrid_cp_snapshot_seq gauge\n");
         s.push_str(&format!(
             "agentgrid_cp_snapshot_seq {}\n",
-            shared.snapshot_seq()
+            ha.snapshot_seq()
         ));
         s.push_str("# HELP agentgrid_cp_snapshot_age_seconds Age of the newest local snapshot (0 when none).\n");
         s.push_str("# TYPE agentgrid_cp_snapshot_age_seconds gauge\n");
         let snap_age = {
-            let created = shared.snapshot_created_unix();
+            let created = ha.snapshot_created_unix();
             if created > 0 {
                 (chrono::Utc::now().timestamp() - created).max(0)
             } else {
@@ -442,14 +439,14 @@ pub async fn metrics(
         s.push_str("# TYPE agentgrid_cp_has_leader gauge\n");
         s.push_str(&format!(
             "agentgrid_cp_has_leader {}\n",
-            u8::from(shared.leader().is_some())
+            u8::from(ha.leader().is_some())
         ));
-        if shared.leader().is_some() {
-            let contact = shared.last_contact_ms();
+        if ha.leader().is_some() {
+            let contact = ha.last_contact_ms();
             let age = if contact == 0 {
                 0.0
             } else {
-                (crate::ha::role::mono_ms().saturating_sub(contact) as f64) / 1000.0
+                (crate::ha::shared::mono_ms().saturating_sub(contact) as f64) / 1000.0
             };
             s.push_str("# HELP agentgrid_cp_leader_contact_age_seconds Seconds since the leader last confirmed its role.\n");
             s.push_str("# TYPE agentgrid_cp_leader_contact_age_seconds gauge\n");
@@ -461,7 +458,7 @@ pub async fn metrics(
         s.push_str("# TYPE agentgrid_cp_need_full_snapshot gauge\n");
         s.push_str(&format!(
             "agentgrid_cp_need_full_snapshot {}\n",
-            u8::from(shared.need_full_snapshot())
+            u8::from(ha.need_full_snapshot())
         ));
         let (batches, failures) = crate::ha::incremental::changeset_stats();
         s.push_str("# HELP agentgrid_cp_changeset_batches_applied_total Changeset batches applied on this host.\n");

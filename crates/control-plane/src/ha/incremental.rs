@@ -27,7 +27,8 @@ use tokio::time::Instant;
 
 use super::config::RpoMode;
 use super::quorum::VoterSet;
-use super::role::{mono_ms, HaRuntime};
+use super::role::HaRuntime;
+use super::shared::mono_ms;
 use super::transport::{self, ChangesetAck};
 
 /// Changeset batches applied on this host, and apply attempts that ended in a
@@ -212,76 +213,6 @@ impl Drop for Session {
     }
 }
 
-#[derive(Default)]
-struct ApplyCtx {
-    conflicts: u32,
-}
-
-unsafe extern "C" fn abort_on_conflict(
-    ctx: *mut c_void,
-    _conflict: c_int,
-    _iter: *mut libsqlite3_sys::sqlite3_changeset_iter,
-) -> c_int {
-    // SAFETY: `ctx` points to the live ApplyCtx owned by `apply_raw`.
-    let ctx = unsafe { &mut *(ctx as *mut ApplyCtx) };
-    ctx.conflicts += 1;
-    libsqlite3_sys::SQLITE_CHANGESET_ABORT
-}
-
-/// Apply a changeset (or concatenated batch) to the connection behind `db`.
-/// The caller holds the connection's lock handle. Any conflict aborts the
-/// whole apply, which makes the caller fall back to a snapshot.
-///
-/// # Safety
-/// `db` must be a live sqlite3 handle and the caller must hold its lock.
-pub unsafe fn apply_raw(db: *mut libsqlite3_sys::sqlite3, bytes: &[u8]) -> Result<u32> {
-    let mut ctx = ApplyCtx::default();
-    // SAFETY: valid handle; `bytes` outlives the call; the context is live.
-    let rc = unsafe {
-        libsqlite3_sys::sqlite3changeset_apply(
-            db,
-            bytes.len() as c_int,
-            bytes.as_ptr() as *mut c_void,
-            None,
-            Some(abort_on_conflict),
-            &mut ctx as *mut ApplyCtx as *mut c_void,
-        )
-    };
-    if rc != libsqlite3_sys::SQLITE_OK {
-        bail!(
-            "sqlite3changeset_apply failed (rc={rc}, conflicts={})",
-            ctx.conflicts
-        );
-    }
-    Ok(ctx.conflicts)
-}
-
-/// Reverse a changeset: `INSERT` becomes `DELETE`, `DELETE` becomes `INSERT`,
-/// and `UPDATE` keeps its primary key with the old/new images swapped. Applying
-/// the result to the database the forward changeset produced restores the rows
-/// exactly as they were before it.
-pub fn invert_changeset(bytes: &[u8]) -> Result<Vec<u8>> {
-    let mut n: c_int = 0;
-    let mut ptr: *mut c_void = std::ptr::null_mut();
-    // SAFETY: `bytes` is a well-formed changeset; `n`/`ptr` are out pointers.
-    let rc = unsafe {
-        libsqlite3_sys::sqlite3changeset_invert(
-            bytes.len() as c_int,
-            bytes.as_ptr() as *const c_void,
-            &mut n,
-            &mut ptr,
-        )
-    };
-    if rc != libsqlite3_sys::SQLITE_OK || ptr.is_null() {
-        bail!("sqlite3changeset_invert failed (rc={rc})");
-    }
-    // SAFETY: SQLite allocated `n` readable bytes at `ptr`.
-    let out = unsafe { std::slice::from_raw_parts(ptr as *const u8, n as usize) }.to_vec();
-    // SAFETY: freed exactly once, after the copy.
-    unsafe { libsqlite3_sys::sqlite3_free(ptr) };
-    Ok(out)
-}
-
 /// Fail at startup, not on the first write, when SQLite lacks the session
 /// extension (the C flags live in `.cargo/config.toml`).
 async fn probe_session_support(pool: &SqlitePool) -> Result<()> {
@@ -399,7 +330,7 @@ impl Replicator {
     }
 
     pub fn max_changeset_bytes(&self) -> u64 {
-        self.rt.config.max_changeset_bytes
+        self.rt.max_changeset_bytes()
     }
 
     /// Exclusive barrier for demotion: wait for every queued sync write to
@@ -413,7 +344,7 @@ impl Replicator {
     /// Ask the leader to cut a snapshot (one write exceeded the changeset cap
     /// or a peer reported a gap).
     pub fn request_snapshot(&self) {
-        self.rt.shared.request_snapshot();
+        self.rt.request_snapshot();
     }
 
     /// Start the push worker (idempotent; the receiver is taken once).
@@ -425,7 +356,7 @@ impl Replicator {
         drop(guard);
         let this = self.clone();
         tokio::spawn(async move {
-            if this.rt.config.rpo_mode == RpoMode::Sync {
+            if this.rt.rpo_mode() == RpoMode::Sync {
                 this.run_sync(rx).await;
             } else {
                 this.run_async(rx).await;
@@ -439,7 +370,7 @@ impl Replicator {
     /// write-gate permit as soon as this returns — the job is already in the
     /// FIFO queue with its sequence, so a later write cannot overtake it.
     pub async fn enqueue(&self, seq: u64, bytes: Vec<u8>) -> Result<Option<SyncWait>> {
-        if self.rt.config.rpo_mode == RpoMode::Snapshot {
+        if self.rt.rpo_mode() == RpoMode::Snapshot {
             return Ok(None);
         }
         // Keep the changeset until a data quorum has it: if this node is
@@ -448,7 +379,7 @@ impl Replicator {
         // share one copy instead of duplicating every write.
         let bytes = Arc::new(bytes);
         self.lock_rewind().push(seq, bytes.clone());
-        match self.rt.config.rpo_mode {
+        match self.rt.rpo_mode() {
             RpoMode::Snapshot => Ok(None),
             RpoMode::Async => {
                 self.tx
@@ -459,7 +390,7 @@ impl Replicator {
                     })
                     .await
                     .map_err(|_| anyhow::anyhow!("HA replication worker stopped"))?;
-                self.rt.shared.set_applied_seq(seq);
+                self.rt.set_applied_seq(seq);
                 Ok(None)
             }
             RpoMode::Sync => {
@@ -468,7 +399,7 @@ impl Replicator {
                 // the worker. A demotion that starts from here on cannot
                 // rewind until this writer's ack has resolved.
                 let guard = self.sync_gate.clone().read_owned().await;
-                let wait = (self.rt.config.lease_ttl / 2).max(Duration::from_secs(1));
+                let wait = (self.rt.lease_ttl() / 2).max(Duration::from_secs(1));
                 let deadline = Instant::now() + wait;
                 self.tx
                     .send(Job {
@@ -502,22 +433,22 @@ impl Replicator {
         } = wait;
         match tokio::time::timeout_at(deadline, rx).await {
             Ok(Ok(Ok(()))) => {
-                self.rt.shared.set_applied_seq(seq);
+                self.rt.set_applied_seq(seq);
                 Ok(())
             }
             Ok(Ok(Err(e))) => {
-                self.rt.shared.set_replication_lost();
-                self.rt.gate.suspend_writes();
+                self.rt.set_replication_lost();
+                self.rt.suspend_writes();
                 bail!("sync replication failed: {e}");
             }
             Ok(Err(_)) => {
-                self.rt.shared.set_replication_lost();
-                self.rt.gate.suspend_writes();
+                self.rt.set_replication_lost();
+                self.rt.suspend_writes();
                 bail!("sync replication worker dropped the acknowledgement");
             }
             Err(_) => {
-                self.rt.shared.set_replication_lost();
-                self.rt.gate.suspend_writes();
+                self.rt.set_replication_lost();
+                self.rt.suspend_writes();
                 bail!("sync replication ack exceeded the lease-bounded deadline");
             }
         }
@@ -533,7 +464,7 @@ impl Replicator {
     }
 
     fn data_majority(&self) -> usize {
-        VoterSet::new(self.rt.config.data_replicas, self.rt.config.witnesses_count).data_majority()
+        VoterSet::new(self.rt.data_replicas(), self.rt.witnesses_count()).data_majority()
     }
 
     fn lock_rewind(&self) -> std::sync::MutexGuard<'_, RewindBuffer> {
@@ -547,7 +478,7 @@ impl Replicator {
     fn note_replicated(&self, seq: u64) {
         let mut buf = self.lock_rewind();
         buf.trim(seq);
-        self.rt.shared.advance_last_replicated_seq(seq);
+        self.rt.advance_last_replicated_seq(seq);
     }
 
     /// Undo this node's own un-replicated writes, so its database is a valid
@@ -565,16 +496,19 @@ impl Replicator {
     /// Returns the sequence it rewound to. Any doubt — a changeset evicted from
     /// the buffer, a gap, a conflicting apply, a position that moved under us —
     /// is an error, and the caller falls back to the full snapshot.
-    pub async fn rewind_to(&self, store: &Store, hint: u64) -> Result<u64> {
-        let local = store.ha_repl_seq().await?;
+    /// Plan an undo of this node's own un-replicated writes. Returns the
+    /// target sequence and the concatenated inverted changesets, or `None`
+    /// when the local database is already at or behind the target. The caller
+    /// owns applying the plan to the database.
+    pub async fn rewind_plan(&self, local: u64, hint: u64) -> Result<Option<(u64, Vec<u8>)>> {
         let (target, inverted) = {
             let buf = self.lock_rewind();
             // Re-read the watermark under the lock: a quorum acknowledgement
             // that landed while this demotion was in flight moved it up, and
             // its changeset is gone from the buffer by now.
-            let target = hint.max(self.rt.shared.last_replicated_seq());
+            let target = hint.max(self.rt.last_replicated_seq());
             if local <= target {
-                return Ok(local);
+                return Ok(None);
             }
             if !buf.can_rewind_to(target) {
                 bail!(
@@ -591,7 +525,7 @@ impl Replicator {
                 if *seq != expect {
                     bail!("changeset {expect} is not retained");
                 }
-                inverted.extend_from_slice(&invert_changeset(bytes)?);
+                inverted.extend_from_slice(&crate::store::changeset::invert_changeset(bytes)?);
                 expect -= 1;
             }
             if expect != target {
@@ -599,14 +533,7 @@ impl Replicator {
             }
             (target, inverted)
         };
-        store.apply_rewind(local, target, &inverted).await?;
-        tracing::info!(
-            from = local,
-            to = target,
-            undone = local - target,
-            "undid un-replicated writes from the demoted leadership"
-        );
-        Ok(target)
+        Ok(Some((target, inverted)))
     }
 
     async fn run_sync(self: Arc<Self>, mut rx: mpsc::Receiver<Job>) {
@@ -625,7 +552,7 @@ impl Replicator {
             // everything already queued (bounded by the changeset cap) and
             // acknowledge all of them from one replication round trip. No
             // extra waiting is added for a lone writer.
-            let max_bytes = self.rt.config.max_changeset_bytes as usize;
+            let max_bytes = self.rt.max_changeset_bytes() as usize;
             if first.bytes.len() > max_bytes {
                 // `WriteTxn::commit` filters this before enqueueing, but the
                 // public `publish` path does not. Never send a batch a peer
@@ -636,8 +563,8 @@ impl Replicator {
                     cap = max_bytes,
                     "sync changeset exceeds the peer cap; requesting a snapshot"
                 );
-                self.rt.shared.set_replication_lost();
-                self.rt.gate.suspend_writes();
+                self.rt.set_replication_lost();
+                self.rt.suspend_writes();
                 self.request_snapshot();
                 if let Some(ack) = first.ack {
                     let _ = ack.send(Err("changeset exceeds the replication cap".into()));
@@ -666,8 +593,8 @@ impl Replicator {
                         need = self.data_majority(),
                         "sync write missed the data quorum"
                     );
-                    self.rt.shared.set_replication_lost();
-                    self.rt.gate.suspend_writes();
+                    self.rt.set_replication_lost();
+                    self.rt.suspend_writes();
                     Err(format!(
                         "changeset batch {first_seq}..{last_seq} acknowledged by {acks} \
                          data replicas, need {}",
@@ -676,8 +603,8 @@ impl Replicator {
                 }
                 Err(e) => {
                     tracing::warn!(first_seq, last_seq, "sync write replication failed: {e}");
-                    self.rt.shared.set_replication_lost();
-                    self.rt.gate.suspend_writes();
+                    self.rt.set_replication_lost();
+                    self.rt.suspend_writes();
                     Err(e.to_string())
                 }
             };
@@ -692,9 +619,9 @@ impl Replicator {
     }
 
     async fn run_async(self: Arc<Self>, mut rx: mpsc::Receiver<Job>) {
-        let lag = self.rt.config.async_max_lag;
+        let lag = self.rt.async_max_lag();
         let window = ASYNC_BATCH_WINDOW.min(lag);
-        let max = self.rt.config.max_changeset_bytes as usize;
+        let max = self.rt.max_changeset_bytes() as usize;
         loop {
             let Some(first) = rx.recv().await else {
                 return;
@@ -745,8 +672,8 @@ impl Replicator {
                             behind_ms = behind,
                             "no data replica acknowledged within the async lag budget"
                         );
-                        self.rt.shared.set_replication_lost();
-                        self.rt.gate.suspend_writes();
+                        self.rt.set_replication_lost();
+                        self.rt.suspend_writes();
                     }
                 }
             }
@@ -759,14 +686,15 @@ impl Replicator {
     /// successful PUT is the remote durable acknowledgement: self + object
     /// store = 2 data acks, which is the majority for 2 and 3 data replicas.
     async fn push_batch(&self, first_seq: u64, last_seq: u64, bytes: &[u8]) -> Result<usize> {
-        let epoch = self.rt.gate.epoch();
-        if let Some(s3) = &self.rt.s3 {
-            s3.put_changeset(epoch, self.schema_version, first_seq, last_seq, bytes)
+        let epoch = self.rt.epoch();
+        if self.rt.has_s3() {
+            self.rt
+                .s3_put_changeset(epoch, self.schema_version, first_seq, last_seq, bytes)
                 .await?;
             return Ok(2);
         }
         let mut acks = 1;
-        for peer in &self.rt.config.peers {
+        for peer in self.rt.peers() {
             match transport::push_changeset(
                 &self.rt,
                 &peer.url,
@@ -790,7 +718,7 @@ impl Replicator {
                         reason,
                         "peer rejected changeset; requesting a snapshot"
                     );
-                    self.rt.shared.request_snapshot();
+                    self.rt.request_snapshot();
                 }
                 Err(e) => tracing::debug!(peer = %peer.id, "changeset push failed: {e}"),
             }
@@ -803,10 +731,10 @@ impl Replicator {
 /// Returns the number of batches applied. A gap, schema mismatch or rejected
 /// batch stops the pass; the snapshot loop then restores `latest.json`.
 pub async fn apply_s3_pending(rt: &HaRuntime, store: &Store) -> Result<usize> {
-    let Some(s3) = &rt.s3 else {
+    if !rt.has_s3() {
         return Ok(0);
-    };
-    if rt.is_leader() || rt.shared.need_full_snapshot() {
+    }
+    if rt.is_leader() || rt.need_full_snapshot() {
         return Ok(0);
     }
     let schema_version = store.schema_version().await?;
@@ -814,12 +742,12 @@ pub async fn apply_s3_pending(rt: &HaRuntime, store: &Store) -> Result<usize> {
     // Start the LIST after what we already have: the previous version listed
     // the whole `changesets/` prefix on every 2 s tick, so an idle standby's
     // poll cost grew linearly with the cluster's write history.
-    let start_after = store.ha_repl_seq().await?.max(rt.shared.applied_seq());
-    for key in s3.list_changesets_after(start_after).await? {
+    let start_after = store.ha_repl_seq().await?.max(rt.applied_seq());
+    for key in rt.s3_list_changesets_after(start_after).await? {
         let Some((first_seq, last_seq)) = super::backend::S3Client::changeset_range(&key) else {
             continue;
         };
-        let local = store.ha_repl_seq().await?.max(rt.shared.applied_seq());
+        let local = store.ha_repl_seq().await?.max(rt.applied_seq());
         if last_seq <= local {
             continue;
         }
@@ -832,7 +760,7 @@ pub async fn apply_s3_pending(rt: &HaRuntime, store: &Store) -> Result<usize> {
             note_apply_failure();
             break;
         }
-        let Some(obj) = s3.get_changeset(&key).await? else {
+        let Some(obj) = rt.s3_get_changeset(&key).await? else {
             continue;
         };
         if obj.first_seq != first_seq || obj.last_seq != last_seq {
@@ -847,24 +775,22 @@ pub async fn apply_s3_pending(rt: &HaRuntime, store: &Store) -> Result<usize> {
             );
             break;
         }
-        if obj.epoch < rt.gate.epoch() {
+        if obj.epoch < rt.epoch() {
             continue;
         }
-        if obj.epoch > rt.gate.epoch() {
-            rt.gate.set_epoch(obj.epoch);
-        }
-        let _apply = rt.shared.apply_lock.lock().await;
+        rt.observe_epoch(obj.epoch);
+        let _apply = rt.apply_guard().await;
         match store
             .apply_changeset_batch(obj.first_seq, obj.last_seq, obj.schema_version, &obj.bytes)
             .await?
         {
             ApplyOutcome::Applied { seq } => {
-                rt.shared.set_applied_seq(seq);
+                rt.set_applied_seq(seq);
                 applied += 1;
             }
             ApplyOutcome::Duplicate => {
-                if rt.shared.applied_seq() < obj.last_seq {
-                    rt.shared.set_applied_seq(obj.last_seq);
+                if rt.applied_seq() < obj.last_seq {
+                    rt.set_applied_seq(obj.last_seq);
                 }
             }
             ApplyOutcome::Rejected {

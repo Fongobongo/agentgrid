@@ -5,6 +5,8 @@
 //! selects a queued task, conditionally `UPDATE ... WHERE status='queued'`,
 //! and checks `rows_affected` so concurrent schedulers can never double-assign.
 
+use std::any::Any;
+use std::pin::Pin;
 use std::time::Duration;
 
 use agentgrid_common::{
@@ -15,17 +17,85 @@ use agentgrid_common::{
 use anyhow::Result;
 use sqlx::pool::PoolOptions;
 
-use crate::ha::{FencedError, HaGate};
 use sqlx::sqlite::{
     Sqlite, SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous,
 };
 use sqlx::Row;
 
+/// A boxed future: the store's HA-facing traits must be object-safe so a
+/// single `Arc<dyn WritePolicy>` can stand for single, gate-only and fully
+/// replicated modes alike.
+pub type BoxFuture<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Target sequence plus concatenated inverted changesets for a rewind.
+pub type RewindPlan = Option<(u64, Vec<u8>)>;
+
+/// What the store needs from HA write coordination. The store defines this
+/// interface; HA implements it. That keeps persistence independent of
+/// elections, replication transport and the runtime that owns them.
+pub trait WritePolicy: Send + Sync {
+    /// Check at `BEGIN` that this node may accept a write.
+    fn assert_writable(&self) -> Result<()>;
+    /// Check again at `COMMIT`, when the lease may have expired mid-write.
+    fn assert_still_writable(&self) -> Result<()>;
+    fn note_fenced_write(&self);
+    fn epoch(&self) -> u64;
+    fn is_leader(&self) -> bool;
+    /// Typed fencing error for an epoch mismatch, without leaking HA's type.
+    fn epoch_mismatch(&self) -> anyhow::Error;
+    /// Attach a changeset recorder, if incremental replication is configured.
+    fn attach_session<'a>(
+        &'a self,
+        tx: &'a mut sqlx::SqliteConnection,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn ChangesetSession>>>>;
+    fn has_replication(&self) -> bool;
+    /// Start shipping changesets to peers. Idempotent.
+    fn start_replication(&self);
+    fn max_changeset_bytes(&self) -> u64;
+    fn request_snapshot(&self);
+    fn enqueue<'a>(
+        &'a self,
+        seq: u64,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'a, Result<Option<Box<dyn Any + Send>>>>;
+    fn await_sync(&self, ticket: Box<dyn Any + Send>) -> BoxFuture<'_, Result<()>>;
+    /// Plan an undo of unreplicated writes: target sequence plus inverted
+    /// changesets. Applying the plan is the store's job.
+    fn rewind_plan<'a>(&'a self, local: u64, hint: u64) -> BoxFuture<'a, Result<RewindPlan>>;
+}
+
+/// One transaction's changeset recorder. Kept opaque so the store never names
+/// a concrete SQLite session type.
+pub trait ChangesetSession: Send {
+    fn take_changeset<'a>(
+        &'a mut self,
+        conn: &'a mut sqlx::SqliteConnection,
+    ) -> BoxFuture<'a, Result<Option<Vec<u8>>>>;
+}
+
+/// Builds the write policy for a store. HA implements this so the store can
+/// ask for a policy without naming HA types or reaching for a connection pool.
+pub trait PolicyFactory: Send + Sync {
+    fn build<'a>(
+        &'a self,
+        pool: &'a sqlx::SqlitePool,
+    ) -> BoxFuture<'a, Result<std::sync::Arc<dyn WritePolicy>>>;
+}
+
+#[path = "store/internal/adapter_env.rs"]
 mod adapter_env;
+#[path = "store/internal/agents.rs"]
 mod agents;
+#[path = "store/internal/approvals.rs"]
 mod approvals;
+#[path = "store/internal/artifacts.rs"]
 mod artifacts;
 mod attempts;
+#[path = "store/internal/audit.rs"]
+mod audit;
+#[path = "store/internal/changeset.rs"]
+pub(crate) mod changeset;
+#[path = "store/internal/conversations.rs"]
 mod conversations;
 mod events;
 mod ha;
@@ -37,15 +107,19 @@ mod maintenance;
 // streaming-artifact handle the download handlers consume.
 pub use artifacts::compress_if_worthwhile_pub;
 pub use artifacts::{ArtifactBlob, OpenArtifact};
+#[path = "store/internal/installs.rs"]
 mod installs;
 pub use installs::InstallRecord;
 mod nodes;
 pub(crate) mod opencode_profiles;
+#[path = "store/internal/profiles.rs"]
 mod profiles;
+#[path = "store/internal/proxies.rs"]
 mod proxies;
 mod repositories;
 mod scheduler;
 mod shared_context;
+#[path = "store/internal/skills.rs"]
 mod skills;
 mod tasks;
 mod users;
@@ -122,12 +196,10 @@ pub struct Store {
     /// Database file path (metrics, HA snapshots, in-place restore).
     db_path: std::path::PathBuf,
     artifact_root: std::path::PathBuf,
-    /// `None` in single mode. In HA mode every write checks the lease gate
-    /// and re-verifies the replicated epoch inside the transaction.
-    ha_gate: Option<std::sync::Arc<HaGate>>,
-    /// Incremental replication (RPO async/sync). `None` in single and snapshot
-    /// modes; when set, every write transaction records a changeset.
-    repl: Option<std::sync::Arc<crate::ha::incremental::Replicator>>,
+    /// `None` in single mode. In HA mode the policy fences every write and,
+    /// once replication is attached, records a changeset for it. HA supplies
+    /// the implementation; the store only knows the trait.
+    policy: Option<std::sync::Arc<dyn WritePolicy>>,
     /// Observability: last scheduler latency (queued→assigned) in ms and total
     /// assignments (Stage 2.5 ops). Wrapped in Arc so `Store` can derive Clone.
     pub(crate) scheduler_latency_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -235,13 +307,12 @@ pub fn write_txn_stats() -> (u64, u64) {
 pub struct WriteTxn<'a> {
     /// Session recording changes for incremental replication. Declared before
     /// `tx` so it is deleted before the connection is released on drop.
-    session: Option<crate::ha::incremental::Session>,
+    session: Option<Box<dyn ChangesetSession>>,
     tx: sqlx::Transaction<'a, sqlx::Sqlite>,
     _permit: tokio::sync::SemaphorePermit<'static>,
-    repl: Option<std::sync::Arc<crate::ha::incremental::Replicator>>,
     /// Re-checked at commit: the lease can expire, or replication can be lost,
     /// while the transaction runs.
-    gate: Option<std::sync::Arc<crate::ha::HaGate>>,
+    policy: Option<std::sync::Arc<dyn WritePolicy>>,
 }
 
 impl std::ops::Deref for WriteTxn<'_> {
@@ -263,8 +334,7 @@ impl<'a> WriteTxn<'a> {
             mut session,
             mut tx,
             _permit,
-            repl,
-            gate,
+            policy,
         } = self;
         // Last check before the row becomes durable. `begin_checked` asked the
         // same question at BEGIN, but the answer can change while the
@@ -272,14 +342,14 @@ impl<'a> WriteTxn<'a> {
         // replica may already have been elected and be writing the same rows.
         // A refusal here rolls back, so the write never happened — which is
         // what makes it safe to answer an error.
-        if let Some(gate) = gate.as_deref() {
-            if let Err(e) = gate.assert_still_writable() {
+        if let Some(policy) = policy.as_deref() {
+            if let Err(e) = policy.assert_still_writable() {
                 drop(session.take());
                 tx.rollback().await?;
-                return Err(e.into());
+                return Err(e);
             }
         }
-        let (Some(repl), Some(mut session)) = (repl, session.take()) else {
+        let (Some(policy), Some(mut session)) = (policy.as_deref(), session.take()) else {
             return Ok(tx.commit().await?);
         };
         let changes = session.take_changeset(&mut tx).await?;
@@ -287,15 +357,15 @@ impl<'a> WriteTxn<'a> {
         let Some(bytes) = changes else {
             return Ok(tx.commit().await?);
         };
-        if bytes.len() as u64 > repl.max_changeset_bytes() {
+        if bytes.len() as u64 > policy.max_changeset_bytes() {
             tx.commit().await?;
             tracing::warn!(
                 bytes = bytes.len(),
-                cap = repl.max_changeset_bytes(),
+                cap = policy.max_changeset_bytes(),
                 "write transaction exceeds the incremental changeset cap; \
                  requesting a snapshot instead of shipping it"
             );
-            repl.request_snapshot();
+            policy.request_snapshot();
             return Ok(());
         }
         // The sequence bump is part of the transaction, so an increment can
@@ -312,10 +382,10 @@ impl<'a> WriteTxn<'a> {
         // is still held, then the permit is released before the quorum round
         // trip. The worker may batch this job with later ones, but each writer
         // still waits for its own acknowledgement before answering the client.
-        let wait = repl.enqueue(seq.max(0) as u64, bytes).await?;
+        let wait = policy.enqueue(seq.max(0) as u64, bytes).await?;
         drop(_permit);
         match wait {
-            Some(wait) => repl.await_sync(wait).await,
+            Some(wait) => policy.await_sync(wait).await,
             None => Ok(()),
         }
     }
@@ -346,8 +416,7 @@ async fn begin_immediate(pool: &sqlx::SqlitePool) -> Result<WriteTxn<'static>> {
                 session: None,
                 tx,
                 _permit: permit,
-                repl: None,
-                gate: None,
+                policy: None,
             })
         }
         Err(e) => {
@@ -367,44 +436,37 @@ async fn begin_immediate(pool: &sqlx::SqlitePool) -> Result<WriteTxn<'static>> {
 /// changeset for the peer replicas.
 async fn begin_checked(
     pool: &SqlitePool,
-    gate: Option<&std::sync::Arc<HaGate>>,
-    repl: Option<&std::sync::Arc<crate::ha::incremental::Replicator>>,
+    policy: Option<&std::sync::Arc<dyn WritePolicy>>,
 ) -> Result<WriteTxn<'static>> {
-    let mut tx = match gate {
-        Some(gate) => {
-            gate.assert_writable()?;
+    let mut tx = match policy {
+        Some(policy) => {
+            policy.assert_writable()?;
             let mut tx = begin_immediate(pool).await?;
             // The lease can expire while queued on the write gate. Not counted
             // as an admitted write twice — the admission was the check above.
-            if let Err(e) = gate.assert_still_writable() {
+            if let Err(e) = policy.assert_still_writable() {
                 tx.rollback().await?;
-                return Err(e.into());
+                return Err(e);
             }
             let epoch: i64 = sqlx::query_scalar("SELECT epoch FROM ha_cluster_state WHERE id = 1")
                 .fetch_one(&mut *tx)
                 .await?;
-            if epoch as u64 != gate.epoch() {
-                gate.note_fenced_write();
-                let err = FencedError {
-                    role: gate.role(),
-                    epoch: gate.epoch(),
-                };
+            if epoch as u64 != policy.epoch() {
+                policy.note_fenced_write();
+                let err = policy.epoch_mismatch();
                 tx.rollback().await?;
-                return Err(err.into());
+                return Err(err);
             }
             // Kept on the transaction so `commit` can ask the same question
             // again, after the handler has done its work.
-            tx.gate = Some(gate.clone());
+            tx.policy = Some(policy.clone());
             tx
         }
         None => begin_immediate(pool).await?,
     };
-    if let Some(repl) = repl {
-        match crate::ha::incremental::Session::attach(&mut tx, repl.tables()).await {
-            Ok(session) => {
-                tx.session = Some(session);
-                tx.repl = Some(repl.clone());
-            }
+    if let Some(policy) = policy {
+        match policy.attach_session(&mut tx).await {
+            Ok(session) => tx.session = session,
             Err(e) => {
                 tx.rollback().await?;
                 return Err(e);
@@ -600,7 +662,7 @@ impl Store {
 
     /// Fenced write transaction without bumping the per-store counter.
     pub(crate) async fn fenced_txn(&self) -> Result<WriteTxn<'static>> {
-        begin_checked(&self.pool, self.ha_gate.as_ref(), self.repl.as_ref()).await
+        begin_checked(&self.pool, self.policy.as_ref()).await
     }
 
     /// Execute one statement as a fenced, replicated write transaction.
@@ -620,29 +682,71 @@ impl Store {
     /// True in single mode or on the current leader. Background loops use this
     /// to idle on standbys without touching the database.
     pub(crate) fn ha_allows_work(&self) -> bool {
-        self.ha_gate.as_ref().map(|g| g.is_leader()).unwrap_or(true)
+        self.policy.as_ref().map(|p| p.is_leader()).unwrap_or(true)
     }
 
-    pub(crate) fn ha_gate(&self) -> Option<&std::sync::Arc<HaGate>> {
-        self.ha_gate.as_ref()
+    /// Assert that this store may accept a write right now. Callers ask the
+    /// store whether it is writable instead of reaching for its gate: single
+    /// mode has no policy and must stay writable.
+    pub fn assert_writable(&self) -> Result<()> {
+        if let Some(policy) = &self.policy {
+            policy.assert_writable()?;
+        }
+        Ok(())
     }
 
-    /// Install the incremental replicator (HA async/sync modes only).
-    pub(crate) fn attach_replicator(
-        &mut self,
-        repl: std::sync::Arc<crate::ha::incremental::Replicator>,
-    ) {
-        self.repl = Some(repl);
+    /// Ask HA to build the write policy from this store's own pool, then
+    /// install it. The store passes the pool in; HA never borrows it out.
+    pub(crate) async fn attach_policy(&mut self, factory: &dyn PolicyFactory) -> Result<()> {
+        self.policy = Some(factory.build(&self.pool).await?);
+        Ok(())
     }
 
-    pub fn replicator(&self) -> Option<&std::sync::Arc<crate::ha::incremental::Replicator>> {
-        self.repl.as_ref()
+    /// True when writes are recorded as incremental changesets for peers.
+    pub(crate) fn has_incremental_repl(&self) -> bool {
+        self.policy.as_ref().is_some_and(|p| p.has_replication())
+    }
+
+    /// Undo changesets that were committed locally but never acknowledged by
+    /// a data quorum. The policy owns the barrier that keeps late acks from
+    /// moving the watermark past the changesets being removed.
+    pub(crate) async fn rewind_unreplicated(&self, last_replicated_seq: u64) -> Result<u64> {
+        let Some(policy) = self.policy.as_ref() else {
+            anyhow::bail!("this build has no incremental replicator to undo changesets with");
+        };
+        let local = self.ha_repl_seq().await?;
+        let Some((target, inverted)) = policy.rewind_plan(local, last_replicated_seq).await? else {
+            return Ok(local);
+        };
+        self.apply_rewind(local, target, &inverted).await?;
+        tracing::info!(
+            from = local,
+            to = target,
+            undone = local - target,
+            "undid un-replicated writes from the demoted leadership"
+        );
+        Ok(target)
+    }
+
+    /// Fencing token stored for one attempt, if the attempt exists.
+    pub(crate) async fn attempt_fencing_token(&self, attempt_id: &str) -> Result<Option<String>> {
+        sqlx::query_scalar::<_, String>("SELECT fencing_token FROM attempts WHERE id = ?")
+            .bind(attempt_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(Into::into)
+    }
+
+    /// Close the pool deterministically at shutdown so file locks are released
+    /// before the process exits.
+    pub(crate) async fn close(&self) {
+        self.pool.close().await;
     }
 
     /// Start the peer push worker. Idempotent; a no-op without a replicator.
     pub fn start_replicator(&self) {
-        if let Some(repl) = &self.repl {
-            repl.start();
+        if let Some(policy) = &self.policy {
+            policy.start_replication();
         }
     }
 
@@ -658,9 +762,9 @@ impl Store {
 
     pub async fn open_with_gate(
         db_path: &str,
-        ha_gate: Option<std::sync::Arc<HaGate>>,
+        policy: Option<std::sync::Arc<dyn WritePolicy>>,
     ) -> Result<Self> {
-        Self::open_with_gate_and_root(db_path, ha_gate, None).await
+        Self::open_with_gate_and_root(db_path, policy, None).await
     }
 
     /// `artifact_root` overrides the default `<db dir>/artifacts`.
@@ -676,7 +780,7 @@ impl Store {
     /// would leak between them.
     pub async fn open_with_gate_and_root(
         db_path: &str,
-        ha_gate: Option<std::sync::Arc<HaGate>>,
+        policy: Option<std::sync::Arc<dyn WritePolicy>>,
         artifact_root: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         let opts = SqliteConnectOptions::new()
@@ -721,8 +825,7 @@ impl Store {
             limits: std::sync::Arc::new(StoreLimits::from_env()),
             db_path: std::path::PathBuf::from(db_path),
             artifact_root,
-            ha_gate,
-            repl: None,
+            policy,
             scheduler_latency_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             scheduler_assignments: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             checkpoint_ms: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -852,15 +955,14 @@ impl Store {
 async fn revert_expired_leases(
     pool: &SqlitePool,
     now: &str,
-    gate: Option<&std::sync::Arc<HaGate>>,
-    repl: Option<&std::sync::Arc<crate::ha::incremental::Replicator>>,
+    policy: Option<&std::sync::Arc<dyn WritePolicy>>,
 ) -> Result<usize> {
     // Race-safe (hardening P0 item 7): a single `BEGIN IMMEDIATE` transaction
     // selects AND cancels expired leases so a concurrent `ack_attempt` cannot
     // double-flip. The per-attempt cancel is CAS (`status = 'assigned'`), and we
     // only requeue the task / decrement `active_attempts` for rows we actually
     // moved — never for an attempt that was already ACKed or terminal.
-    let mut tx = begin_checked(pool, gate, repl).await?;
+    let mut tx = begin_checked(pool, policy).await?;
     let rows = sqlx::query(
         "SELECT id, task_id, node_id FROM attempts WHERE status = 'assigned' AND ack_deadline < ?",
     )
@@ -912,8 +1014,7 @@ async fn revert_expired_leases(
 async fn mark_offline_nodes(
     pool: &SqlitePool,
     now: &str,
-    gate: Option<&std::sync::Arc<HaGate>>,
-    repl: Option<&std::sync::Arc<crate::ha::incremental::Replicator>>,
+    policy: Option<&std::sync::Arc<dyn WritePolicy>>,
 ) -> Result<()> {
     // Race-safe (hardening P0 item 7): CAS `online` -> `offline` under a single
     // write transaction and only run `lose_node_attempts` for nodes we actually
@@ -922,7 +1023,7 @@ async fn mark_offline_nodes(
     let cutoff = chrono::DateTime::parse_from_rfc3339(now)
         .map(|d| (d - chrono::Duration::seconds(30)).to_rfc3339())
         .unwrap_or_else(|_| (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339());
-    let mut tx = begin_checked(pool, gate, repl).await?;
+    let mut tx = begin_checked(pool, policy).await?;
     let rows = sqlx::query(
         "SELECT id FROM nodes WHERE status = 'online' AND (last_heartbeat_at IS NULL OR last_heartbeat_at < ?)",
     )
@@ -1442,18 +1543,6 @@ pub struct AuditEvent {
     pub subject: Option<String>,
     pub payload: Option<String>,
     pub created_at: String,
-}
-
-fn audit_from_row(r: &sqlx::sqlite::SqliteRow) -> AuditEvent {
-    AuditEvent {
-        id: r.try_get("id").unwrap_or_default(),
-        actor_type: r.try_get("actor_type").unwrap_or_default(),
-        actor_id: r.try_get("actor_id").ok(),
-        action: r.try_get("action").unwrap_or_default(),
-        subject: r.try_get("subject").ok(),
-        payload: r.try_get("payload").ok(),
-        created_at: r.try_get("created_at").unwrap_or_default(),
-    }
 }
 
 fn approval_from_row(r: &sqlx::sqlite::SqliteRow) -> ApprovalView {

@@ -17,8 +17,9 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::MaybeTlsStream;
 
+use crate::channels::polling::poll_loop_inner;
 use crate::config::{Config, Endpoints, SavedCredential};
-use crate::polling::{dispatch_batch, poll_loop_inner};
+use crate::settings::dispatcher::Dispatcher;
 
 /// Consecutive WS connection failures tolerated before `auto` transport runs
 /// the poll fallback window.
@@ -313,6 +314,7 @@ async fn run_session(
     client: &Client,
     sem: &Arc<Semaphore>,
     cred: &SavedCredential,
+    dispatcher: Dispatcher,
 ) -> Result<SessionEnd> {
     tracing::info!("ws control channel connected to {}", cfg.base());
     let mut hb = tokio::time::interval(Duration::from_secs(WS_HEARTBEAT_INTERVAL_SECS));
@@ -348,7 +350,9 @@ async fn run_session(
                 let Some(msg) = msg else { return Ok(SessionEnd::Closed) };
                 last_read = tokio::time::Instant::now();
                 match msg? {
-                    Message::Text(t) => handle_msg(&t, cfg, client, sem, &mut sock, cred).await?,
+                    Message::Text(t) => {
+                        handle_msg(&t, cfg, client, sem, &mut sock, cred, dispatcher).await?
+                    }
                     Message::Ping(p) => sock.send(Message::Pong(p)).await?,
                     Message::Close(cf) => {
                         tracing::info!("ws closed by control plane: {cf:?}");
@@ -376,6 +380,7 @@ async fn handle_msg(
     sem: &Arc<Semaphore>,
     sock: &mut WsStream,
     cred: &SavedCredential,
+    dispatcher: Dispatcher,
 ) -> Result<()> {
     let send = |msg: &NodeWsMsg| -> Result<Message> {
         Ok(Message::Text(serde_json::to_string(msg)?.into()))
@@ -398,7 +403,7 @@ async fn handle_msg(
             let client2 = client.clone();
             let sem2 = sem.clone();
             tokio::spawn(async move {
-                if let Err(e) = dispatch_batch(&cfg2, &client2, &sem2, assignments).await {
+                if let Err(e) = dispatcher(&cfg2, &client2, &sem2, assignments).await {
                     tracing::error!("ws dispatch_batch failed: {e}");
                 }
             });
@@ -513,6 +518,7 @@ pub async fn ws_loop<F: Fn() -> Client>(
     client: Client,
     sem: Arc<Semaphore>,
     mk_client: F,
+    dispatcher: Dispatcher,
 ) -> Result<()> {
     let _ = mk_client; // poll-fallback failover hook lives on the Poll path
     let mut backoff = Duration::from_secs(1);
@@ -523,7 +529,7 @@ pub async fn ws_loop<F: Fn() -> Client>(
                 // The handshake succeeded: this endpoint reaches the control
                 // plane, so a run of gateway errors against it is over.
                 cfg.endpoints.note_success();
-                match run_session(sock, &cfg, &client, &sem, &cred).await {
+                match run_session(sock, &cfg, &client, &sem, &cred, dispatcher).await {
                     Ok(SessionEnd::Demoted) => {
                         // Leader lost its lease: reconnect at once and try the
                         // next replica; failover is in progress.
@@ -558,6 +564,7 @@ pub async fn auto_loop<F: Fn() -> Client + Clone>(
     client: Client,
     sem: Arc<Semaphore>,
     mk_client: F,
+    dispatcher: Dispatcher,
 ) -> Result<()> {
     let mut backoff = Duration::from_secs(1);
     let mut consecutive_failures = 0usize;
@@ -567,7 +574,7 @@ pub async fn auto_loop<F: Fn() -> Client + Clone>(
                 consecutive_failures = 0;
                 backoff = Duration::from_secs(1);
                 cfg.endpoints.note_success();
-                match run_session(sock, &cfg, &client, &sem, &cred).await {
+                match run_session(sock, &cfg, &client, &sem, &cred, dispatcher).await {
                     Ok(SessionEnd::Demoted) => {
                         cfg.endpoints.advance();
                         tracing::info!("ws: demoted, reconnecting to {}", cfg.base());
@@ -597,6 +604,7 @@ pub async fn auto_loop<F: Fn() -> Client + Clone>(
                         cred.node_id.clone(),
                         Some(backoff),
                         mk_client.clone(),
+                        dispatcher,
                     )
                     .await?;
                     backoff = (backoff * 2).min(Duration::from_secs(60));
@@ -775,7 +783,14 @@ mod tests {
         };
         let sem = Arc::new(Semaphore::new(cfg.max_concurrency as usize));
         let http = authed_client(&cred);
-        let node_task = tokio::spawn(ws_loop(cfg, cred, http, sem, Client::new));
+        let node_task = tokio::spawn(ws_loop(
+            cfg,
+            cred,
+            http,
+            sem,
+            Client::new,
+            crate::coordinator::dispatcher(),
+        ));
 
         // 1) node registers automatically.
         let st = state.clone();
@@ -897,7 +912,14 @@ mod tests {
         };
         let sem = Arc::new(Semaphore::new(cfg.max_concurrency as usize));
         let http = authed_client(&cred);
-        let node_task = tokio::spawn(ws_loop(cfg, cred, http, sem, Client::new));
+        let node_task = tokio::spawn(ws_loop(
+            cfg,
+            cred,
+            http,
+            sem,
+            Client::new,
+            crate::coordinator::dispatcher(),
+        ));
 
         let st = state.clone();
         wait_until("ws registration", Duration::from_secs(10), || async {

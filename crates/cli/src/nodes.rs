@@ -1,10 +1,10 @@
 //! `ag node(s) …` handlers — extracted from main.rs in the CLI monolith
-//! split. Shared helpers (paint/api_error/…) live in main.rs.
+//! split. Shared helpers (api_error/…) live in [`crate::support`].
 
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 
-use crate::{api_error, create_enrollment_token, err_if_fail, list_items};
+use crate::support::{api_error, create_enrollment_token, err_if_fail, list_items};
 
 #[derive(Args)]
 pub(crate) struct NodeArgs {

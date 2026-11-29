@@ -14,8 +14,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Notify};
 
+use crate::io::send_with_retry;
 use crate::outbox;
-use crate::polling::send_with_retry;
 use crate::secret_redactor::StreamingRedactor;
 
 /// Shared, bounded-ish event buffer that flushes to the control plane in

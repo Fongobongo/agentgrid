@@ -18,49 +18,6 @@ use sqlx::Row;
 use uuid::Uuid;
 
 impl Store {
-    /// Stage 13: build the `BudgetSnapshot` for a run, if its template declares
-    /// a `WorkflowBudget`. Mirrors the enforcement path in `tick_workflow_run`:
-    /// usage is computed from observable state (wall + task-started rounds),
-    /// and `budget.check()` produces the first breach (if any).
-    pub(crate) async fn workflow_run_budget_snapshot(
-        &self,
-        run_id: &str,
-    ) -> Result<Option<agentgrid_common::BudgetSnapshot>> {
-        let run = match self.get_workflow_run(run_id).await? {
-            Some(r) => r,
-            None => return Ok(None),
-        };
-        let tpl = match self.get_workflow_template(&run.template_id).await? {
-            Some(t) => t,
-            None => return Ok(None),
-        };
-        let bud = match tpl.budget {
-            Some(b) => b,
-            None => return Ok(None),
-        };
-        let steps = self.get_workflow_run_steps(run_id).await?;
-        let task_count = steps
-            .iter()
-            .filter(|s| s.status != WorkflowStepStatus::Pending)
-            .count() as u32;
-        let created_unix = iso_to_unix(&run.created_at).unwrap_or(0);
-        let now = chrono::Utc::now().timestamp();
-        let mut usage = agentgrid_common::compute_budget_usage(created_unix, task_count, now);
-        usage.messages = self.workflow_message_count(run_id).await.unwrap_or(0);
-        // Stage 13: observe bytes + circuit breaker so the snapshot ceiling
-        // syncs with the tick enforcement path; 1.4 adds tokens/cost.
-        usage.bytes = self.workflow_message_bytes(run_id).await.unwrap_or(0);
-        usage.repeated_handoffs = self.workflow_repeated_handoffs(run_id).await.unwrap_or(0);
-        (usage.tokens, usage.cost_cents) =
-            self.workflow_tokens_cost(run_id).await.unwrap_or((0, 0));
-        let breach = bud.check(&usage);
-        Ok(Some(agentgrid_common::BudgetSnapshot {
-            limits: bud,
-            usage,
-            breach,
-        }))
-    }
-
     /// Stage 13: append a typed `AgentMessage` from one step of a run to another
     /// (or `"*"` to broadcast). The orchestrator publishes here, never an
     /// agent. Allocates a monotonic per-run sequence.
