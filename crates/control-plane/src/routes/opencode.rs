@@ -295,7 +295,7 @@ pub async fn assign_node_profile(
             "SELECT EXISTS(SELECT 1 FROM opencode_profiles WHERE id = ?)",
         )
         .bind(pid)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap_or(0);
         if exists == 0 {

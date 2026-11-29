@@ -19,7 +19,7 @@ use super::role::HaRuntime;
 /// Every peer request carries the cluster token and, when configured, the JWT
 /// fingerprint. Redirects are disabled on the shared client.
 fn auth(rt: &HaRuntime, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    let rb = rb.header(HA_TOKEN_HEADER, &rt.cluster_token());
+    let rb = rb.header(HA_TOKEN_HEADER, rt.cluster_token());
     match rt.jwt_fingerprint() {
         Some(fp) => rb.header(HA_JWT_FINGERPRINT_HEADER, fp),
         None => rb,

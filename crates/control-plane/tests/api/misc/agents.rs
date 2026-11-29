@@ -178,7 +178,7 @@ async fn self_healing_eval_case_stamped_and_shipped_on_retry() {
     // Force a task-level retry and re-assign; the eval suite ships with it.
     sqlx::query("UPDATE tasks SET status = 'failed' WHERE id = ?")
         .bind(&task_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     assert!(state.store.retry_task(&task_id).await.unwrap());
@@ -280,7 +280,7 @@ async fn consensus_disagreement_creates_human_review_approval() {
         .unwrap();
     let approvals_mid: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM approvals WHERE scope = 'consensus_disagreement' AND permission LIKE ?"
-    ).bind(format!("%{group}%")).fetch_one(&state.store.pool).await.unwrap();
+    ).bind(format!("%{group}%")).fetch_one(state.store.pool()).await.unwrap();
     assert_eq!(
         approvals_mid, 0,
         "consensus must not collapse until every member is terminal"
@@ -326,7 +326,7 @@ async fn consensus_disagreement_creates_human_review_approval() {
 
     let approvals_final: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM approvals WHERE scope = 'consensus_disagreement' AND permission LIKE ?"
-    ).bind(format!("%{group}%")).fetch_one(&state.store.pool).await.unwrap();
+    ).bind(format!("%{group}%")).fetch_one(state.store.pool()).await.unwrap();
     assert_eq!(
         approvals_final, 1,
         "2 members disagree → 1 human-review approval expected"

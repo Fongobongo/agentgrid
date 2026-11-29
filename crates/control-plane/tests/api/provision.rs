@@ -252,7 +252,7 @@ async fn a_join_command_names_the_control_plane_when_no_relay_is_asked_for() {
     // The record exists: a host that is configured and never arrives has to be
     // a fact in the database, not a memory of the request.
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT name, state FROM node_installs")
-        .fetch_all(&state.store.pool)
+        .fetch_all(state.store.pool())
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
@@ -275,7 +275,7 @@ async fn a_join_through_a_relay_names_the_relay_as_the_server() {
     sqlx::query("UPDATE nodes SET relay_url = ? WHERE id = ?")
         .bind("http://node-a.internal:7900")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
 
@@ -370,7 +370,7 @@ async fn a_node_that_is_not_a_relay_cannot_carry_a_join() {
     // `enroll` mints and spends a token of its own; the count has to be read
     // before the request to mean anything.
     let tokens_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM enrollment_tokens")
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
 
@@ -398,11 +398,11 @@ async fn a_node_that_is_not_a_relay_cannot_carry_a_join() {
 
     // Nothing was minted: a token that is spent nowhere is worse than a refusal.
     let tokens_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM enrollment_tokens")
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM node_installs")
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(rows, 0, "a refused join must not leave an install record");
@@ -426,7 +426,7 @@ async fn a_revoked_relay_cannot_carry_a_join() {
     sqlx::query("UPDATE nodes SET relay_url = ?, status = 'revoked' WHERE id = ?")
         .bind("http://node-a.internal:7900")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
 
@@ -470,7 +470,7 @@ async fn a_relay_that_listens_but_announces_nothing_says_so() {
     sqlx::query("UPDATE nodes SET relay_listen = ? WHERE id = ?")
         .bind("0.0.0.0:7900")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
 
@@ -517,7 +517,7 @@ async fn an_offline_relay_is_carried_with_its_status() {
     sqlx::query("UPDATE nodes SET relay_url = ?, status = 'offline' WHERE id = ?")
         .bind("http://node-a.internal:7900")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
 

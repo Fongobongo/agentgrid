@@ -187,7 +187,7 @@ impl AppState {
         }
         // Config rejects async/sync unless built with `ha-incremental`, so this
         // is only reachable in a build that has the SQLite session extension.
-        if ha.is_ha() && ha.config.rpo_mode != ha::RpoMode::Snapshot {
+        if ha.is_ha() && ha.rpo_mode() != ha::RpoMode::Snapshot {
             store
                 .attach_policy(&ha::write_policy::HaPolicyFactory::new(ha.clone()))
                 .await?;
@@ -202,7 +202,7 @@ impl AppState {
                  Set the token (docs/monitoring.md) so Prometheus can scrape it"
             );
         }
-        let preset = match ha.config.jwt_secret_file.as_ref() {
+        let preset = match ha.jwt_secret_file() {
             Some(path) => Some(
                 std::fs::read_to_string(path)
                     .map_err(|e| {

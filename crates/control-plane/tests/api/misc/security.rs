@@ -406,7 +406,7 @@ async fn strict_profile_refuses_wrapper_adapter() {
     // (simulating an ACP-only node) and verify the task becomes eligible
     sqlx::query("UPDATE nodes SET permission_interception = 'structured' WHERE id = ?")
         .bind(&wrapper_node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
 

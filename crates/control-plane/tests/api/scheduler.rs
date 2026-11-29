@@ -472,7 +472,7 @@ async fn race_ack_after_lease_expiry_is_idempotent() {
     // Capacity was freed exactly once.
     let aa: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(aa, 0, "active_attempts decremented once by lease revert");
@@ -489,7 +489,7 @@ async fn race_ack_after_lease_expiry_is_idempotent() {
     assert_eq!(show_status(&app, &assign.task_id).await, TaskStatus::Queued);
     let aa2: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(aa2, 0, "late ack must not double-decrement");
@@ -523,7 +523,7 @@ async fn race_ack_and_lease_settle_once() {
     );
     let aa: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -550,7 +550,7 @@ async fn race_fresh_heartbeat_beats_offline_sweep() {
     // running attempt (attempt=lost, task=failed/node_lost).
     sqlx::query("UPDATE nodes SET last_heartbeat_at = '1970-01-01T00:00:00Z' WHERE id = ?")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     state.store.tick_maintenance().await.unwrap();
@@ -615,7 +615,7 @@ async fn race_fresh_heartbeat_beats_offline_sweep() {
     state.store.tick_maintenance().await.unwrap();
     let st: String = sqlx::query_scalar("SELECT status FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(st, "online", "fresh heartbeat beats offline sweep");
@@ -714,7 +714,7 @@ async fn race_cancel_vs_complete_settles_once() {
         // Invariant: exactly one terminal transition, counter reconciled.
         let aa: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
             .bind(&node_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
         assert_eq!(aa, 0, "active_attempts reconciled after single terminal");
@@ -765,7 +765,7 @@ async fn race_lost_vs_complete_settles_once() {
         }
         let aa: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
             .bind(&node_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
         assert_eq!(aa, 0, "active_attempts reconciled after single terminal");
@@ -855,7 +855,7 @@ async fn race_ack_lease_100_iterations_no_drift() {
         );
         let aa: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
             .bind(&node_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
         assert_eq!(aa, 1, "ack wins -> exactly one running attempt");
@@ -875,7 +875,7 @@ async fn race_ack_lease_100_iterations_no_drift() {
         assert_eq!(show_status(&app, &assign.task_id).await, TaskStatus::Queued);
         let aa: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
             .bind(&node_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
         assert_eq!(aa, 0, "lease wins -> no running attempt, counter 0");
@@ -913,7 +913,7 @@ async fn state_machine_terminal_invariants_hold() {
         );
         let aa: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
             .bind(node_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
         assert_eq!(aa, 0, "active_attempts reconciled to 0 after terminal");
@@ -1015,7 +1015,7 @@ async fn state_machine_terminal_invariants_hold() {
         assert!(state.store.retry_task(&assign.task_id).await.unwrap());
         let aa_retry: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
             .bind(&node_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
         assert_eq!(
@@ -1026,7 +1026,7 @@ async fn state_machine_terminal_invariants_hold() {
         let a2 = state.store.try_assign(&node_id).await.unwrap().unwrap();
         let aa_run: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
             .bind(&node_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
         assert_eq!(aa_run, 1, "reassign bumps active_attempts to 1");
@@ -1086,7 +1086,7 @@ async fn complete_persists_resolved_base_sha() {
     let base: Option<String> =
         sqlx::query_scalar("SELECT resolved_base_sha FROM attempts WHERE id = ?")
             .bind(&assign.attempt_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
     assert_eq!(base.as_deref(), Some("BASECAFE"));
@@ -1147,7 +1147,7 @@ async fn complete_persists_remote_head_at_start_and_finish() {
         "SELECT remote_head_at_start, remote_head_at_finish FROM attempts WHERE id = ?",
     )
     .bind(&assign.attempt_id)
-    .fetch_one(&state.store.pool)
+    .fetch_one(state.store.pool())
     .await
     .unwrap();
     assert_eq!(

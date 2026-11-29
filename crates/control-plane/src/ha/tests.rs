@@ -304,7 +304,7 @@ async fn epoch_and_seq_bookkeeping() {
     assert_eq!(store.ha_epoch().await.unwrap(), 3);
     assert_eq!(store.ha_term().await.unwrap(), 2);
     assert_eq!(store.next_repl_seq().await.unwrap(), 2);
-    store.pool.close().await;
+    store.pool().close().await;
     cleanup(&path);
 }
 
@@ -338,8 +338,8 @@ async fn snapshot_round_trips_into_a_second_store() {
     assert_eq!(dst.ha_epoch().await.unwrap(), 1);
     assert_eq!(dst.ha_repl_seq().await.unwrap(), manifest.seq);
 
-    dst.pool.close().await;
-    src.pool.close().await;
+    dst.pool().close().await;
+    src.pool().close().await;
     let _ = std::fs::remove_file(&file);
     let _ = std::fs::remove_file(
         src.data_dir()
@@ -405,8 +405,8 @@ async fn snapshot_round_trips_through_object_storage() {
     );
     assert_eq!(dst.ha_repl_seq().await.unwrap(), manifest.seq);
 
-    dst.pool.close().await;
-    src.pool.close().await;
+    dst.pool().close().await;
+    src.pool().close().await;
     cleanup(&src_path);
     cleanup(&dst_path);
 }
@@ -422,7 +422,7 @@ async fn object_storage_changesets_apply_in_order() {
     let dst_rt = rt_s3("cp-b", &endpoint, RpoMode::Async);
     let (src, src_path) = open_store("s3-inc-src").await;
     let (dst, dst_path) = open_store("s3-inc-dst").await;
-    let repl = Replicator::new(src_rt.clone(), &src.pool).await.unwrap();
+    let repl = Replicator::new(src_rt.clone(), src.pool()).await.unwrap();
 
     let mut tx = src.write_txn().await.unwrap();
     let mut session = Session::attach(&mut tx, repl.tables()).await.unwrap();
@@ -455,8 +455,8 @@ async fn object_storage_changesets_apply_in_order() {
     assert_eq!(apply_s3_pending(&dst_rt, &dst).await.unwrap(), 0);
     assert_eq!(dst.user_count().await.unwrap(), 1);
 
-    dst.pool.close().await;
-    src.pool.close().await;
+    dst.pool().close().await;
+    src.pool().close().await;
     cleanup(&src_path);
     cleanup(&dst_path);
 }
@@ -467,14 +467,12 @@ async fn promoted_standby_replicates_and_fences_old_leader() {
     let leader_path = temp_db("fo-leader");
     let leader = Store::open_with_gate(
         leader_path.to_str().unwrap(),
-        Some(HaWritePolicy::gate_only(leader_rt.gate.clone())),
+        Some(HaWritePolicy::gate_only(leader_rt.gate())),
     )
     .await
     .unwrap();
     leader.promote_epoch(1, 1, "cp-a", true).await.unwrap();
-    leader_rt
-        .gate
-        .promote_for(1, std::time::Duration::from_secs(30));
+    leader_rt.promote_for(1, std::time::Duration::from_secs(30));
     leader
         .create_user("bob", "secret123", agentgrid_common::ROLE_ADMIN)
         .await
@@ -484,7 +482,7 @@ async fn promoted_standby_replicates_and_fences_old_leader() {
     let standby_path = temp_db("fo-standby");
     let standby = Store::open_with_gate(
         standby_path.to_str().unwrap(),
-        Some(HaWritePolicy::gate_only(standby_rt.gate.clone())),
+        Some(HaWritePolicy::gate_only(standby_rt.gate())),
     )
     .await
     .unwrap();
@@ -497,9 +495,7 @@ async fn promoted_standby_replicates_and_fences_old_leader() {
 
     // The standby takes over at a higher epoch and can write.
     let seq = standby.promote_epoch(2, 2, "cp-b", true).await.unwrap();
-    standby_rt
-        .gate
-        .promote_for(2, std::time::Duration::from_secs(30));
+    standby_rt.promote_for(2, std::time::Duration::from_secs(30));
     assert!(standby.write_txn().await.is_ok());
     assert!(seq >= manifest.seq);
     assert_eq!(standby.ha_epoch().await.unwrap(), 2);
@@ -517,8 +513,8 @@ async fn promoted_standby_replicates_and_fences_old_leader() {
         "expected FencedError, got {err}"
     );
 
-    standby.pool.close().await;
-    leader.pool.close().await;
+    standby.pool().close().await;
+    leader.pool().close().await;
     cleanup(&leader_path);
     cleanup(&standby_path);
 }
@@ -530,7 +526,7 @@ async fn manual_promotion_flips_gate_and_writes_epoch() {
     let path = temp_db("promote");
     let store = Store::open_with_gate(
         path.to_str().unwrap(),
-        Some(HaWritePolicy::gate_only(gate.gate.clone())),
+        Some(HaWritePolicy::gate_only(gate.gate())),
     )
     .await
     .unwrap();
@@ -545,7 +541,7 @@ async fn manual_promotion_flips_gate_and_writes_epoch() {
 
     gate.step_down();
     assert!(store.write_txn().await.is_err());
-    store.pool.close().await;
+    store.pool().close().await;
     cleanup(&path);
 }
 
@@ -559,7 +555,7 @@ async fn incremental_promotion_keeps_repl_seq() {
     assert_eq!(store.promote_epoch(2, 2, "cp-b", false).await.unwrap(), 1);
     assert_eq!(store.ha_repl_seq().await.unwrap(), 1);
     assert_eq!(store.ha_epoch().await.unwrap(), 2);
-    store.pool.close().await;
+    store.pool().close().await;
     cleanup(&path);
 }
 
@@ -587,7 +583,7 @@ async fn changeset_batch_round_trip_is_idempotent() {
 
     let runtime = rt_incremental("cp-a");
     let (src, src_path) = open_store("inc-src").await;
-    let repl = super::incremental::Replicator::new(runtime, &src.pool)
+    let repl = super::incremental::Replicator::new(runtime, src.pool())
         .await
         .unwrap();
     let (dst, dst_path) = open_store("inc-dst").await;
@@ -640,8 +636,8 @@ async fn changeset_batch_round_trip_is_idempotent() {
         ApplyOutcome::Rejected { .. }
     ));
 
-    dst.pool.close().await;
-    src.pool.close().await;
+    dst.pool().close().await;
+    src.pool().close().await;
     cleanup(&src_path);
     cleanup(&dst_path);
 }
@@ -651,7 +647,7 @@ async fn changeset_batch_round_trip_is_idempotent() {
 async fn writes_record_changesets_and_bump_seq() {
     let runtime = rt_incremental("cp-a");
     let (mut src, src_path) = open_store("inc-commit").await;
-    let repl = super::incremental::Replicator::new(runtime.clone(), &src.pool)
+    let repl = super::incremental::Replicator::new(runtime.clone(), src.pool())
         .await
         .unwrap();
     src.attach_replicator(repl);
@@ -672,7 +668,7 @@ async fn writes_record_changesets_and_bump_seq() {
     src.set_node_drained("missing-node", true).await.unwrap();
     assert_eq!(src.ha_repl_seq().await.unwrap(), 2);
 
-    src.pool.close().await;
+    src.pool().close().await;
     cleanup(&src_path);
 }
 
@@ -686,12 +682,12 @@ async fn a_demoted_leader_undoes_its_unreplicated_tail() {
     // Incremental modes do not bump the sequence at promotion, so the cluster
     // position the leader inherits is whatever it already applied.
     let base = store.promote_epoch(1, 1, "cp-a", false).await.unwrap();
-    runtime
-        .gate
-        .promote_for(1, std::time::Duration::from_secs(60));
+    runtime.promote_for(1, std::time::Duration::from_secs(60));
     runtime.set_applied_seq(base);
     runtime.advance_last_replicated_seq(base);
-    let repl = Replicator::new(runtime.clone(), &store.pool).await.unwrap();
+    let repl = Replicator::new(runtime.clone(), store.pool())
+        .await
+        .unwrap();
     store.attach_replicator(repl.clone());
 
     // Neither write can reach a peer, so both exist only on this host.
@@ -724,7 +720,7 @@ async fn a_demoted_leader_undoes_its_unreplicated_tail() {
         "the writes no data quorum saw are gone, so this copy is a valid prefix again"
     );
 
-    store.pool.close().await;
+    store.pool().close().await;
     cleanup(&path);
 }
 
@@ -736,12 +732,12 @@ async fn a_rewind_to_the_current_position_changes_nothing() {
     let runtime = rt_async("cp-a");
     let (mut store, path) = open_store("rewind-noop").await;
     let base = store.promote_epoch(1, 1, "cp-a", false).await.unwrap();
-    runtime
-        .gate
-        .promote_for(1, std::time::Duration::from_secs(60));
+    runtime.promote_for(1, std::time::Duration::from_secs(60));
     runtime.set_applied_seq(base);
     runtime.advance_last_replicated_seq(base);
-    let repl = Replicator::new(runtime.clone(), &store.pool).await.unwrap();
+    let repl = Replicator::new(runtime.clone(), store.pool())
+        .await
+        .unwrap();
     store.attach_replicator(repl.clone());
 
     store
@@ -756,7 +752,7 @@ async fn a_rewind_to_the_current_position_changes_nothing() {
     assert_eq!(repl.rewind_to(&store, local).await.unwrap(), local);
     assert_eq!(store.user_count().await.unwrap(), 1);
 
-    store.pool.close().await;
+    store.pool().close().await;
     cleanup(&path);
 }
 
@@ -768,12 +764,12 @@ async fn a_rewind_below_an_evicted_changeset_is_refused() {
     let runtime = rt_async("cp-a");
     let (mut store, path) = open_store("rewind-evicted").await;
     let base = store.promote_epoch(1, 1, "cp-a", false).await.unwrap();
-    runtime
-        .gate
-        .promote_for(1, std::time::Duration::from_secs(60));
+    runtime.promote_for(1, std::time::Duration::from_secs(60));
     runtime.set_applied_seq(base);
     runtime.advance_last_replicated_seq(base);
-    let repl = Replicator::new(runtime.clone(), &store.pool).await.unwrap();
+    let repl = Replicator::new(runtime.clone(), store.pool())
+        .await
+        .unwrap();
     store.attach_replicator(repl.clone());
 
     // Push far more changesets than the buffer keeps, so the earliest ones are
@@ -792,7 +788,7 @@ async fn a_rewind_below_an_evicted_changeset_is_refused() {
         "expected an eviction refusal, got: {err}"
     );
 
-    store.pool.close().await;
+    store.pool().close().await;
     cleanup(&path);
 }
 

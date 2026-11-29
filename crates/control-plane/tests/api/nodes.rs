@@ -18,7 +18,7 @@ async fn capacity_pressure_gate_uses_heartbeat_rss() {
     sqlx::query("UPDATE nodes SET max_rss_mib = ? WHERE id = ?")
         .bind(100i64)
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
 
@@ -85,7 +85,7 @@ async fn capacity_pressure_gate_uses_heartbeat_rss() {
     // Persisted — confirms the writer landed the value on the nodes row.
     let stored: i64 = sqlx::query_scalar("SELECT active_rss_mib FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -107,7 +107,7 @@ async fn capacity_pressure_gate_uses_heartbeat_rss() {
     let rejects: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM metrics_capacity_pressure WHERE node_id = ?")
             .bind(&node_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
     assert_eq!(
@@ -206,7 +206,7 @@ async fn heartbeat_max_rss_mib_overrides_schema_default_only_when_set() {
     // Schema default after enrollment.
     let initial: i64 = sqlx::query_scalar("SELECT max_rss_mib FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(initial, 1024, "schema default should be 1024");
@@ -272,7 +272,7 @@ async fn heartbeat_max_rss_mib_overrides_schema_default_only_when_set() {
     assert_eq!(resp.status(), StatusCode::OK);
     let kept: i64 = sqlx::query_scalar("SELECT max_rss_mib FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -295,7 +295,7 @@ async fn heartbeat_max_rss_mib_overrides_schema_default_only_when_set() {
     assert_eq!(resp.status(), StatusCode::OK);
     let lowered: i64 = sqlx::query_scalar("SELECT max_rss_mib FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -389,7 +389,7 @@ async fn heartbeat_sweep_skips_node_reonlined_in_race_window() {
     //    a FRESH assignment before a stale sweep would run.
     sqlx::query("UPDATE nodes SET status = 'online' WHERE id = ?")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     let assign2 = create_and_assign(&app, &node_id, &cred, "write:hello2.txt:hi").await;
@@ -415,7 +415,7 @@ async fn heartbeat_sweep_skips_node_reonlined_in_race_window() {
     // Control: when the node IS still offline, the same sweep loses it.
     sqlx::query("UPDATE nodes SET status = 'offline' WHERE id = ?")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     state
@@ -1105,7 +1105,7 @@ async fn node_loss_retries_the_task_on_a_different_node() {
     // node-a dies with the attempt in flight.
     sqlx::query("UPDATE nodes SET status = 'offline' WHERE id = ?")
         .bind(&a_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     state
@@ -1126,7 +1126,7 @@ async fn node_loss_retries_the_task_on_a_different_node() {
     let lost: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE task_id = ? AND status = 'lost'")
             .bind(&task_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
     assert_eq!(lost, 1, "the lost attempt stays for the audit trail");
@@ -1134,7 +1134,7 @@ async fn node_loss_retries_the_task_on_a_different_node() {
         "SELECT COUNT(*) FROM audit_events WHERE action = 'task.retry.auto' AND subject = ?",
     )
     .bind(&task_id)
-    .fetch_one(&state.store.pool)
+    .fetch_one(state.store.pool())
     .await
     .unwrap();
     assert_eq!(audited, 1, "the automatic retry is recorded");
@@ -1142,7 +1142,7 @@ async fn node_loss_retries_the_task_on_a_different_node() {
     // Even back online, node-a must not get the retry.
     sqlx::query("UPDATE nodes SET status = 'online' WHERE id = ?")
         .bind(&a_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     assert!(
@@ -1162,7 +1162,7 @@ async fn node_loss_retries_the_task_on_a_different_node() {
     // The avoidance marker is consumed by the assignment it steered.
     let avoid: Option<String> = sqlx::query_scalar("SELECT avoid_node_id FROM tasks WHERE id = ?")
         .bind(&task_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -1191,7 +1191,7 @@ async fn node_loss_is_terminal_when_retry_on_node_loss_is_off() {
 
     sqlx::query("UPDATE nodes SET status = 'offline' WHERE id = ?")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     state
@@ -1205,7 +1205,7 @@ async fn node_loss_is_terminal_when_retry_on_node_loss_is_off() {
     assert_eq!(tv.error_code.as_deref(), Some("node_lost"));
     let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE task_id = ?")
         .bind(&task_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(attempts, 1, "the opt-out must not spawn a second attempt");
@@ -1231,7 +1231,7 @@ async fn node_loss_retry_falls_back_to_the_only_node() {
 
     sqlx::query("UPDATE nodes SET status = 'offline' WHERE id = ?")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     state
@@ -1247,7 +1247,7 @@ async fn node_loss_retry_falls_back_to_the_only_node() {
     // Node returns; it is the only candidate, so the skip must not deadlock.
     sqlx::query("UPDATE nodes SET status = 'online' WHERE id = ?")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     let retry = poll_assign(&app, &node_id, &cred)
@@ -1276,7 +1276,7 @@ async fn eligibility_explains_the_avoided_node() {
     );
     sqlx::query("UPDATE nodes SET status = 'offline' WHERE id = ?")
         .bind(&a_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     state
@@ -1286,7 +1286,7 @@ async fn eligibility_explains_the_avoided_node() {
         .unwrap();
     sqlx::query("UPDATE nodes SET status = 'online' WHERE id = ?")
         .bind(&a_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
 
@@ -1350,7 +1350,7 @@ async fn rejected_assignment_retries_on_another_node() {
         "SELECT COUNT(*) FROM audit_events WHERE action = 'task.retry.auto' AND subject = ?",
     )
     .bind(&task_id)
-    .fetch_one(&state.store.pool)
+    .fetch_one(state.store.pool())
     .await
     .unwrap();
     assert_eq!(audited, 1);
@@ -1389,7 +1389,7 @@ async fn rejected_assignment_is_terminal_without_budget() {
     );
     let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts WHERE task_id = ?")
         .bind(&task_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(attempts, 1, "no budget means no second attempt");
@@ -1761,7 +1761,7 @@ async fn a_relay_announcement_survives_the_heartbeat_and_clears_when_it_stops() 
 
     let stored: Option<String> = sqlx::query_scalar("SELECT relay_url FROM nodes WHERE name = ?")
         .bind("relay-a")
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     assert_eq!(
@@ -1772,7 +1772,7 @@ async fn a_relay_announcement_survives_the_heartbeat_and_clears_when_it_stops() 
     let listen: Option<String> =
         sqlx::query_scalar("SELECT relay_listen FROM nodes WHERE name = ?")
             .bind("relay-a")
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
     assert_eq!(
@@ -1797,13 +1797,13 @@ async fn a_relay_announcement_survives_the_heartbeat_and_clears_when_it_stops() 
     assert_eq!(resp.status(), StatusCode::OK);
     let stored: Option<String> = sqlx::query_scalar("SELECT relay_url FROM nodes WHERE name = ?")
         .bind("relay-a")
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     let listen: Option<String> =
         sqlx::query_scalar("SELECT relay_listen FROM nodes WHERE name = ?")
             .bind("relay-a")
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
     assert_eq!(stored, None, "the announcement is gone");
@@ -1825,13 +1825,13 @@ async fn a_relay_announcement_survives_the_heartbeat_and_clears_when_it_stops() 
 
     let stored: Option<String> = sqlx::query_scalar("SELECT relay_url FROM nodes WHERE name = ?")
         .bind("relay-a")
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     let listen: Option<String> =
         sqlx::query_scalar("SELECT relay_listen FROM nodes WHERE name = ?")
             .bind("relay-a")
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
     assert_eq!(

@@ -435,7 +435,7 @@ mod tests {
             "CREATE TRIGGER block_tasks BEFORE INSERT ON tasks \
              BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END",
         )
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
 
@@ -448,7 +448,7 @@ mod tests {
         assert!(state.store.list_tasks().await.unwrap().is_empty());
 
         sqlx::raw_sql("DROP TRIGGER block_tasks")
-            .execute(&state.store.pool)
+            .execute(state.store.pool())
             .await
             .unwrap();
 

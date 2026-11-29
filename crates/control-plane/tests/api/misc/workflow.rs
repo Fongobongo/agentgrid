@@ -563,14 +563,14 @@ async fn reconcile_active_attempts_repairs_drift() {
     // Force a drift: bump the counter without a matching running attempt.
     sqlx::query("UPDATE nodes SET active_attempts = 9 WHERE id = ?")
         .bind(&node_id)
-        .execute(&state.store.pool)
+        .execute(state.store.pool())
         .await
         .unwrap();
     let fixed = state.store.reconcile_active_attempts().await.unwrap();
     assert_eq!(fixed, 1, "the drifted node was reconciled");
     let aa: i64 = sqlx::query_scalar("SELECT active_attempts FROM nodes WHERE id = ?")
         .bind(&node_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     // The one running attempt is the only live row.

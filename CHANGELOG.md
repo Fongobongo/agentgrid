@@ -13,7 +13,9 @@
   `dispatch` entry point and a shared `support` layer; router assembly moved
   into `routes::router`. The node daemon is layered into `channels`,
   `coordinator`, `domain`, `io`, `platform` and `settings`, breaking its
-  module cycle. Directories were regrouped by concern. No behavior changes.
+  module cycle. Directories were regrouped by concern. `HaRuntime` and `Store`
+  fields are private and config getters borrow instead of cloning on hot
+  paths. No behavior changes.
   See `docs/decisions/0031-deep-modules-structural-cleanup.md`.
 
 ### Added

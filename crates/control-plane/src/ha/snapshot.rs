@@ -116,7 +116,7 @@ pub async fn create(rt: &HaRuntime, store: &Store) -> Result<SnapshotManifest> {
             .context("snapshot hash task panicked")??
     };
     let manifest = SnapshotManifest {
-        cluster_id: rt.cluster_id().clone(),
+        cluster_id: rt.cluster_id().to_owned(),
         snapshot_id: id.clone(),
         epoch: rt.epoch(),
         term: rt.term(),

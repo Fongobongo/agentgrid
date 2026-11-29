@@ -30,7 +30,7 @@ use crate::AppState;
 /// (8 MiB by default) — without this override replication would start
 /// answering 413 for batches the leader itself assembled.
 fn changeset_body_limit(state: &AppState) -> axum::extract::DefaultBodyLimit {
-    let max = state.ha.config.max_changeset_bytes.min(usize::MAX as u64) as usize;
+    let max = state.ha.max_changeset_bytes().min(usize::MAX as u64) as usize;
     axum::extract::DefaultBodyLimit::max(max)
 }
 
@@ -426,7 +426,6 @@ pub async fn leader_gate(State(state): State<Arc<AppState>>, req: Request, next:
         header::HeaderName::from_static("x-agentgrid-epoch"),
         state
             .ha
-            .gate
             .epoch()
             .to_string()
             .try_into()

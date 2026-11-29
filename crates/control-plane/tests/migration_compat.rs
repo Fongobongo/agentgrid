@@ -264,7 +264,7 @@ async fn foreign_keys_enforced_after_migration_0040() {
     )
     .bind(&task.id)
     .bind(&node_id)
-    .execute(&s.pool)
+    .execute(s.pool())
     .await
     .unwrap();
 
@@ -274,7 +274,7 @@ async fn foreign_keys_enforced_after_migration_0040() {
          VALUES ('att-orphan', ?, 2, 'no-such-node', 'assigned', '2026-01-01T00:00:00Z')",
     )
     .bind(&task.id)
-    .execute(&s.pool)
+    .execute(s.pool())
     .await;
     assert!(
         res.is_err(),
@@ -286,7 +286,7 @@ async fn foreign_keys_enforced_after_migration_0040() {
         "INSERT INTO task_events (id, attempt_id, sequence, type, payload, created_at, ingest_id) \
          VALUES ('ev-orphan', 'no-such-attempt', 1, 'stdout', '{}', '2026-01-01T00:00:00Z', 1)",
     )
-    .execute(&s.pool)
+    .execute(s.pool())
     .await;
     assert!(
         res.is_err(),

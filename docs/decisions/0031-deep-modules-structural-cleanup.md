@@ -102,6 +102,13 @@ flowchart TD
 registry, store, notifier and a leadership predicate. HA demotion asks
 `AppState` to close sockets, so `ha` no longer knows the WS registry.
 
+Interface hardening: `HaRuntime` and `Store` fields are now private. Config
+accessors borrow (`node_id() -> &str`, `peers() -> &[HaPeer]`) instead of
+cloning on every heartbeat, election and artifact push. `Store::pool()` is the
+single raw-SQL seam for ops and tests. `BoxFuture` in `WritePolicy` stays: the
+store must hold `Arc<dyn WritePolicy>`, so async trait methods must be
+object-safe.
+
 ## 4. Node daemon: transport at the bottom, coordination at the top
 
 ```mermaid

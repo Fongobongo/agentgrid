@@ -224,7 +224,7 @@ async fn storage_gc_removes_orphans_and_dangling_metadata() {
     assert!(artifact_dir.join("live.txt").exists(), "live artifact kept");
     let live_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM artifacts WHERE name = 'live.txt'")
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
     assert_eq!(live_rows, 1, "live metadata untouched");
@@ -539,7 +539,7 @@ async fn resume_digest_bm25_after_failure() {
     let avoided: Option<i64> =
         sqlx::query_scalar("SELECT tokens_avoided_bytes FROM attempts WHERE id = ?")
             .bind(&a1.attempt_id)
-            .fetch_one(&state.store.pool)
+            .fetch_one(state.store.pool())
             .await
             .unwrap();
     assert!(avoided.is_some(), "tokens_avoided_bytes must be recorded");

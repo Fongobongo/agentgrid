@@ -170,7 +170,7 @@ impl PolicyFactory for HaPolicyFactory {
     fn build<'a>(&'a self, pool: &'a SqlitePool) -> BoxFuture<'a, Result<Arc<dyn WritePolicy>>> {
         Box::pin(async move {
             let repl = Replicator::new(self.runtime.clone(), pool).await?;
-            Ok(HaWritePolicy::new(self.runtime.gate.clone(), Some(repl)) as Arc<dyn WritePolicy>)
+            Ok(HaWritePolicy::new(self.runtime.gate(), Some(repl)) as Arc<dyn WritePolicy>)
         })
     }
 }
@@ -179,5 +179,5 @@ impl PolicyFactory for HaPolicyFactory {
 /// means single mode, where the store needs no policy at all.
 pub fn store_gate(rt: &HaRuntime) -> Option<Arc<dyn WritePolicy>> {
     rt.is_ha()
-        .then(|| HaWritePolicy::gate_only(rt.gate.clone()) as Arc<dyn WritePolicy>)
+        .then(|| HaWritePolicy::gate_only(rt.gate()) as Arc<dyn WritePolicy>)
 }

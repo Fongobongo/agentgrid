@@ -1223,7 +1223,7 @@ mod tests {
         let state = crate::AppState::open_temp().await.unwrap();
         // Restore the old shape: no constraint, so duplicates can exist.
         sqlx::query("DROP INDEX IF EXISTS idx_node_installs_open_intent")
-            .execute(&state.store.pool)
+            .execute(state.store.pool())
             .await
             .unwrap();
         for (id, host, name, started) in [
@@ -1257,7 +1257,10 @@ mod tests {
         // the comments in that file contain semicolons, and a split would
         // silently execute a fragment.
         let sql = include_str!("../../migrations/0101_node_installs_open_intent.sql");
-        sqlx::raw_sql(sql).execute(&state.store.pool).await.unwrap();
+        sqlx::raw_sql(sql)
+            .execute(state.store.pool())
+            .await
+            .unwrap();
 
         let rows = state.store.list_installs(50).await.unwrap();
         assert_eq!(rows.len(), 2, "one row per (host, name) must remain");

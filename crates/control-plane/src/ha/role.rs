@@ -279,13 +279,13 @@ impl HaGate {
 /// HA configuration plus the shared gate. Present in every process; in single
 /// mode it is inert.
 pub struct HaRuntime {
-    pub config: HaConfig,
-    pub gate: Arc<HaGate>,
-    pub shared: HaShared,
+    config: HaConfig,
+    gate: Arc<HaGate>,
+    shared: HaShared,
     /// Peer HTTP client. Built only in HA mode.
-    pub client: Option<reqwest::Client>,
+    client: Option<reqwest::Client>,
     /// Object-storage data plane, when `AGENTGRID_HA_REPL_BACKEND=s3`.
-    pub s3: Option<S3Client>,
+    s3: Option<S3Client>,
     /// SHA-256 of the shared JWT secret. Compared during peer handshakes so a
     /// host with a different secret cannot silently serve a split brain.
     jwt_fingerprint: Mutex<Option<String>>,
@@ -371,32 +371,32 @@ impl HaRuntime {
         &self.config
     }
 
-    pub fn node_id(&self) -> String {
-        self.config.node_id.clone()
+    pub fn node_id(&self) -> &str {
+        &self.config.node_id
     }
 
-    pub fn cluster_id(&self) -> String {
-        self.config.cluster_id.clone()
+    pub fn cluster_id(&self) -> &str {
+        &self.config.cluster_id
     }
 
-    pub fn cluster_token(&self) -> String {
-        self.config.cluster_token.clone()
+    pub fn cluster_token(&self) -> &str {
+        &self.config.cluster_token
     }
 
-    pub fn advertise_url(&self) -> String {
-        self.config.advertise_url.clone()
+    pub fn advertise_url(&self) -> &str {
+        &self.config.advertise_url
     }
 
-    pub fn peers(&self) -> Vec<HaPeer> {
-        self.config.peers.clone()
+    pub fn peers(&self) -> &[HaPeer] {
+        &self.config.peers
     }
 
-    pub fn witnesses(&self) -> Vec<HaPeer> {
-        self.config.witnesses.clone()
+    pub fn witnesses(&self) -> &[HaPeer] {
+        &self.config.witnesses
     }
 
-    pub fn witness_dir(&self) -> std::path::PathBuf {
-        self.config.witness_dir.clone()
+    pub fn witness_dir(&self) -> &std::path::Path {
+        &self.config.witness_dir
     }
 
     pub fn data_replicas(&self) -> usize {
@@ -449,6 +449,11 @@ impl HaRuntime {
 
     pub fn artifact_sync(&self) -> ArtifactSync {
         self.config.artifact_sync
+    }
+
+    /// Optional path to the JWT secret file (one-time provisioning only).
+    pub fn jwt_secret_file(&self) -> Option<&std::path::Path> {
+        self.config.jwt_secret_file.as_deref()
     }
 
     pub fn topology_role(&self) -> NodeRole {

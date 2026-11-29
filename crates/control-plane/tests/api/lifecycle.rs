@@ -218,7 +218,7 @@ async fn completion_propagates_provenance() {
     // Read the stored record directly from the store.
     let stored: String = sqlx::query_scalar("SELECT provenance FROM attempts WHERE id = ?")
         .bind(&assign.attempt_id)
-        .fetch_one(&state.store.pool)
+        .fetch_one(state.store.pool())
         .await
         .unwrap();
     let p: agentgrid_common::ProvenanceRecord = serde_json::from_str(&stored).unwrap();

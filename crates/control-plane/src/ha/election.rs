@@ -279,7 +279,7 @@ pub async fn manual_promote(state: &Arc<AppState>) -> Result<()> {
     // enough to establish freshness.
     catch_up_s3(state).await?;
     let term = rt.term() + 1;
-    rt.set_term_and_vote(term, Some(&rt.node_id()))?;
+    rt.set_term_and_vote(term, Some(rt.node_id()))?;
     if let Some(leader) = rt.leader() {
         if let Err(e) = catch_up(state, &leader).await {
             if transport::status(rt, &leader.url).await.is_ok() {
@@ -456,9 +456,9 @@ async fn election_round(state: &Arc<AppState>) -> Result<()> {
     let voters = voters_of(rt);
     let term = rt.term() + 1;
     let bid = VoteRequest {
-        cluster_id: rt.cluster_id().clone(),
+        cluster_id: rt.cluster_id().to_owned(),
         term,
-        candidate_id: rt.node_id().clone(),
+        candidate_id: rt.node_id().to_owned(),
         applied_seq: rt.applied_seq(),
         pre_vote: false,
     };
@@ -501,7 +501,7 @@ async fn election_round(state: &Arc<AppState>) -> Result<()> {
         return Ok(());
     }
 
-    rt.set_term_and_vote(term, Some(&rt.node_id()))
+    rt.set_term_and_vote(term, Some(rt.node_id()))
         .context("persist candidacy")?;
     let ballot = solicit(rt, &voters, &bid).await;
     if let Some(newer) = ballot.newer_term {
@@ -567,13 +567,11 @@ async fn solicit(rt: &HaRuntime, voters: &VoterSet, req: &VoteRequest) -> Ballot
     };
     let mut pending = FuturesUnordered::new();
     let targets: Vec<(bool, String, String)> = rt
-        .config
-        .peers
+        .peers()
         .iter()
         .map(|p| (true, p.id.clone(), p.url.clone()))
         .chain(
-            rt.config
-                .witnesses
+            rt.witnesses()
                 .iter()
                 .map(|w| (false, w.id.clone(), w.url.clone())),
         )
@@ -628,10 +626,10 @@ async fn promote(state: &Arc<AppState>, term: u64) -> Result<()> {
     let bump_seq = rt.rpo_mode() == RpoMode::Snapshot;
     let seq = state
         .store
-        .promote_epoch(epoch, term, &rt.node_id(), bump_seq)
+        .promote_epoch(epoch, term, rt.node_id(), bump_seq)
         .await?;
     rt.promote_for(epoch, rt.lease_ttl());
-    rt.set_leader(&rt.node_id(), &rt.advertise_url());
+    rt.set_leader(rt.node_id(), rt.advertise_url());
     rt.touch_leader();
     rt.set_applied_seq(seq);
     // Everything local right now is what won the election, so a data quorum has
@@ -667,11 +665,11 @@ async fn leader_loop(state: Arc<AppState>) {
             continue;
         }
         let req = HeartbeatRequest {
-            cluster_id: rt.cluster_id().clone(),
+            cluster_id: rt.cluster_id().to_owned(),
             term: rt.term(),
             epoch: rt.epoch(),
-            leader_id: rt.node_id().clone(),
-            leader_url: rt.advertise_url().clone(),
+            leader_id: rt.node_id().to_owned(),
+            leader_url: rt.advertise_url().to_owned(),
             commit_seq: rt.applied_seq(),
         };
         let voters = voters_of(rt);
@@ -686,13 +684,11 @@ async fn leader_loop(state: Arc<AppState>) {
         // never depend on which peer happens to be dead.
         let mut pending = FuturesUnordered::new();
         let targets: Vec<(bool, String, String)> = rt
-            .config
-            .peers
+            .peers()
             .iter()
             .map(|p| (true, p.id.clone(), p.url.clone()))
             .chain(
-                rt.config
-                    .witnesses
+                rt.witnesses()
                     .iter()
                     .map(|w| (false, w.id.clone(), w.url.clone())),
             )
@@ -904,8 +900,8 @@ pub async fn status_of(rt: &HaRuntime, store: Option<&Store>) -> Result<super::p
     };
     let leader = rt.leader();
     Ok(super::protocol::HaStatus {
-        node_id: rt.node_id().clone(),
-        cluster_id: rt.cluster_id().clone(),
+        node_id: rt.node_id().to_owned(),
+        cluster_id: rt.cluster_id().to_owned(),
         role: rt.role().as_str().to_string(),
         term: rt.term(),
         epoch: rt.epoch(),

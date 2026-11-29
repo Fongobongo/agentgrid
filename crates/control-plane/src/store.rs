@@ -189,7 +189,7 @@ impl StoreLimits {
 
 #[derive(Clone)]
 pub struct Store {
-    pub pool: SqlitePool,
+    pool: SqlitePool,
     /// Capacity/health thresholds, parsed once at open (hot-path env reads
     /// used to happen on every assignment and every eligibility query).
     limits: std::sync::Arc<StoreLimits>,
@@ -650,6 +650,11 @@ fn node_status_str(s: NodeStatus) -> String {
 }
 
 impl Store {
+    /// The underlying pool, for callers that need raw SQL (ops/tests).
+    pub fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     /// Begin a write transaction on this store, counting it in the
     /// per-instance [`Self::write_txn_count`] (see the field doc: exact-count
     /// test assertions need per-store isolation under parallel test runs).

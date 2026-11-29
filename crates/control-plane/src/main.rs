@@ -194,7 +194,7 @@ async fn amain() -> Result<()> {
     let artifact_root = runtime.control_plane.artifact_root;
 
     let ha = agentgrid_control_plane::ha::HaRuntime::from_env()?;
-    if ha.is_ha() && ha.config.role == NodeRole::Witness {
+    if ha.is_ha() && ha.topology_role() == NodeRole::Witness {
         // A witness keeps no database and holds no instance lock; its durable
         // vote lives in AGENTGRID_HA_WITNESS_DIR.
         return serve_witness(ha, addr).await;
