@@ -1360,3 +1360,41 @@ export async function joinCommand(r: JoinCommandRequest): Promise<JoinCommandVie
   }
   return res.json();
 }
+
+/** CP-managed adapter env entry. Values are sealed; the list only exposes a
+ * fingerprint, never the secret itself. */
+export interface AdapterEnvView {
+  id: number;
+  adapter: string;
+  key: string;
+  fingerprint: string;
+  value_len: number;
+  node_id: string | null;
+  created_at: string;
+  sealed_for: string[];
+  pending: string[];
+}
+
+export interface AdapterEnvSet {
+  adapter: string;
+  key: string;
+  value: string;
+  node_id?: string | null;
+}
+
+export async function listAdapterEnv(): Promise<AdapterEnvView[]> {
+  const r = await req("GET", "/v1/adapter-env");
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return (await r.json()).items ?? [];
+}
+
+export async function setAdapterEnv(body: AdapterEnvSet): Promise<unknown> {
+  const r = await req("PUT", "/v1/adapter-env", body);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function deleteAdapterEnv(id: number): Promise<void> {
+  const r = await req("DELETE", `/v1/adapter-env/${id}`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}

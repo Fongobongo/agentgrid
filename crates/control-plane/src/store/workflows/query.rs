@@ -15,7 +15,7 @@ impl Store {
     pub async fn get_workflow_run(&self, id: &str) -> Result<Option<WorkflowRun>> {
         let row = sqlx::query(
         "SELECT id, template_id, status, context, repository, base_commit, auto_approve_plan, github_push, github_repo, github_issue, github_create, assembly, adapter, \
-         front_adapter, front_model, brain_adapter, brain_model, watchdog_after, post_merge_review, brain_node_id, brain_acp_session_id, created_at, finished_at \
+         front_adapter, front_model, brain_adapter, brain_model, watchdog_after, post_merge_review, brain_node_id, brain_acp_session_id, monitor_interval_secs, created_at, finished_at \
          FROM workflow_runs WHERE id = ?",
     )
     .bind(id)
@@ -59,6 +59,10 @@ impl Store {
             post_merge_review: r.try_get::<i64, _>("post_merge_review").unwrap_or_default() != 0,
             brain_node_id: r.try_get("brain_node_id").ok().flatten(),
             brain_acp_session_id: r.try_get("brain_acp_session_id").ok().flatten(),
+            monitor_interval_secs: r
+                .try_get::<i64, _>("monitor_interval_secs")
+                .unwrap_or_default()
+                .max(0) as u64,
         }))
     }
 

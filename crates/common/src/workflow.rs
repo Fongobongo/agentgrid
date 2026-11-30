@@ -1065,6 +1065,11 @@ steps:
         assert!(v.contains("build a blog"));
         assert!(v.contains("APPROVE"));
         assert!(v.contains("depends_on"));
+        let m = assembly_monitor_prompt("blog", "w1", "t1", 2, 90, "writing files");
+        assert!(m.contains("blog"));
+        assert!(m.contains("w1"));
+        assert!(m.contains("OK:"));
+        assert!(m.contains("90s"));
     }
 
     #[test]
@@ -1079,6 +1084,11 @@ steps:
         );
         assert_eq!(parse_retry_verdict("looks fine"), RetryVerdict::Unclear);
         assert_eq!(parse_retry_verdict("RETRY:"), RetryVerdict::Unclear);
+        assert_eq!(
+            parse_retry_verdict("OK: still progressing"),
+            RetryVerdict::Healthy
+        );
+        assert_eq!(parse_retry_verdict("healthy: fine"), RetryVerdict::Healthy);
     }
 
     #[test]
@@ -1193,6 +1203,10 @@ pub struct WorkflowRun {
     pub brain_node_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brain_acp_session_id: Option<String>,
+    /// How often the cheap front model checks running worker steps for
+    /// stalls/problems. `0` = no proactive monitoring (failure-driven only).
+    #[serde(default)]
+    pub monitor_interval_secs: u64,
 }
 
 /// A step instance inside a run.
@@ -1238,6 +1252,12 @@ pub struct WorkflowStepRun {
     /// Number of repair rounds already produced by the post-merge verifier.
     #[serde(default)]
     pub repair_round: u32,
+    /// Set while a cheap front-model health-check task runs for this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_task_id: Option<String>,
+    /// Last time the front model was asked to check this step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_monitored_at: Option<String>,
 }
 
 /// Request body for `POST /v1/workflows` — define a template.
@@ -1342,6 +1362,9 @@ pub struct AssemblyRequest {
     /// plan that is dispatched back to workers.
     #[serde(default)]
     pub post_merge_review: bool,
+    /// Proactive front-model health checks for running workers. `0` = off.
+    #[serde(default)]
+    pub monitor_interval_secs: u64,
 }
 
 /// Default number of deterministic retries before the front model is asked
@@ -1423,6 +1446,35 @@ pub fn assembly_verifier_prompt(goal: &str) -> String {
     )
 }
 
+/// Prompt for a proactive health check of a running worker step. The front
+/// model sees only compact status (no transcripts) and returns one verdict.
+pub fn assembly_monitor_prompt(
+    goal: &str,
+    step_id: &str,
+    task_id: &str,
+    attempts: u32,
+    elapsed_secs: i64,
+    last_result: &str,
+) -> String {
+    let tail: String = last_result
+        .chars()
+        .rev()
+        .take(800)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!(
+        "You are watching one worker in an automated assembly run.\n\
+         Goal: {goal}\n\
+         Step: {step_id} (task {task_id}), attempts: {attempts}, running for {elapsed_secs}s.\n\
+         Last result tail: {tail}\n\
+         Decide whether this worker is making progress. Reply with exactly one line:\n\
+         OK: <short reason> | RETRY: <corrected full prompt> | ABORT: <reason>\n\
+         Use RETRY only when the worker is stuck or clearly off track; do not restart healthy work."
+    )
+}
+
 /// Verdict of the cheap front model when a worker exhausted its deterministic
 /// retry budget.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1431,7 +1483,9 @@ pub enum RetryVerdict {
     Retry(String),
     /// Stop: the failure is terminal.
     Abort(String),
-    /// Unparseable answer — fail closed, block for a human.
+    /// The checked step is fine; keep going.
+    Healthy,
+    /// Unparseable answer — no automatic action.
     Unclear,
 }
 
@@ -1465,6 +1519,9 @@ pub fn parse_retry_verdict(text: &str) -> RetryVerdict {
         } else {
             RetryVerdict::Abort(reason)
         };
+    }
+    if upper.starts_with("OK:") || upper.starts_with("HEALTHY:") {
+        return RetryVerdict::Healthy;
     }
     RetryVerdict::Unclear
 }

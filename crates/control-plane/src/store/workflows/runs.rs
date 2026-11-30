@@ -186,6 +186,7 @@ impl Store {
             post_merge_review: false,
             brain_node_id: None,
             brain_acp_session_id: None,
+            monitor_interval_secs: 0,
         })
     }
 
@@ -228,6 +229,9 @@ impl Store {
         }
         if req.watchdog_after > 100 {
             anyhow::bail!("watchdog_after must be <= 100");
+        }
+        if req.monitor_interval_secs > 86400 {
+            anyhow::bail!("monitor_interval_secs must be <= 86400");
         }
         let adapter = req.adapter.clone().unwrap_or_else(|| "mock".to_string());
         let front_adapter = req
@@ -294,7 +298,7 @@ impl Store {
             sqlx::query(
                 "UPDATE workflow_runs SET assembly = 1, adapter = ?, \
                  front_adapter = ?, front_model = ?, brain_adapter = ?, brain_model = ?, \
-                 watchdog_after = ?, post_merge_review = ? WHERE id = ?",
+                 watchdog_after = ?, post_merge_review = ?, monitor_interval_secs = ? WHERE id = ?",
             )
             .bind(&adapter)
             .bind(&front_adapter)
@@ -303,6 +307,7 @@ impl Store {
             .bind(req.brain_model.as_deref())
             .bind(req.watchdog_after as i64)
             .bind(if req.post_merge_review { 1i64 } else { 0 })
+            .bind(req.monitor_interval_secs as i64)
             .bind(&run.id),
         )
         .await?;
@@ -315,6 +320,7 @@ impl Store {
             brain_model: req.brain_model.clone(),
             watchdog_after: req.watchdog_after,
             post_merge_review: req.post_merge_review,
+            monitor_interval_secs: req.monitor_interval_secs,
             ..run
         })
     }
@@ -379,6 +385,7 @@ impl Store {
                 post_merge_review: false,
                 brain_node_id: None,
                 brain_acp_session_id: None,
+                monitor_interval_secs: 0,
             })
             .collect())
     }
@@ -831,7 +838,108 @@ impl Store {
                 }
             }
         }
-        let steps = self.get_workflow_run_steps(run_id).await?;
+        let mut steps = self.get_workflow_run_steps(run_id).await?;
+        // `created_at` can be identical for every step of one expansion, so
+        // SQLite's tie order is arbitrary. Process dependencies first: a
+        // downstream step must see its upstream transitions in the SAME tick.
+        let mut depth: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        loop {
+            let mut progressed = false;
+            for s in &steps {
+                if depth.contains_key(s.step_id.as_str()) {
+                    continue;
+                }
+                if s.depends_on.iter().all(|d| depth.contains_key(d.as_str())) {
+                    depth.insert(
+                        s.step_id.clone(),
+                        s.depends_on
+                            .iter()
+                            .filter_map(|d| depth.get(d.as_str()).copied())
+                            .max()
+                            .map(|d| d + 1)
+                            .unwrap_or(0),
+                    );
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        steps.sort_by_key(|s| depth.get(&s.step_id).copied().unwrap_or(usize::MAX));
+        let repo = run.repository.clone().unwrap_or_default();
+        let mut created = Vec::new();
+        // Proactive front-model monitoring. This is the scheduler for the
+        // "initial model watches the agents" loop: every `interval` seconds
+        // each long-running worker gets one cheap health-check task. It only
+        // asks about progress — the CP owns all state transitions.
+        if run.monitor_interval_secs > 0 {
+            let now = now_iso();
+            let now_unix = chrono::Utc::now().timestamp();
+            for step in &steps {
+                if step.status != WorkflowStepStatus::Running
+                    || step.role != WorkflowRole::Worker
+                    || step.monitor_task_id.is_some()
+                    || step.triage_task_id.is_some()
+                {
+                    continue;
+                }
+                let since = [
+                    step.started_at.as_deref(),
+                    step.last_monitored_at.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .filter_map(iso_to_unix)
+                .max()
+                .unwrap_or(now_unix);
+                if now_unix.saturating_sub(since) < run.monitor_interval_secs as i64 {
+                    continue;
+                }
+                let Some(task_id) = self.step_task_id(&step.id).await? else {
+                    continue;
+                };
+                let elapsed = now_unix.saturating_sub(since);
+                let last_result = match self.latest_attempt_id(&task_id).await? {
+                    Some(aid) => events::latest_result_text(&self.pool, &aid)
+                        .await?
+                        .unwrap_or_default(),
+                    None => String::new(),
+                };
+                let prompt = agentgrid_common::assembly_monitor_prompt(
+                    run.context.as_deref().unwrap_or("the original goal"),
+                    &step.step_id,
+                    &task_id,
+                    step.attempts,
+                    elapsed,
+                    &last_result,
+                );
+                let (opencode_override, adapter_env_overrides) =
+                    role_model(&run, WorkflowRole::Architect, Some(false));
+                let front_adapter = run
+                    .front_adapter
+                    .as_deref()
+                    .or(run.adapter.as_deref())
+                    .unwrap_or("mock");
+                let req = CreateTaskRequest {
+                    adapter_env_overrides,
+                    opencode_override,
+                    ..CreateTaskRequest::new(prompt, repo.clone(), front_adapter.to_string())
+                };
+                let tv = match self.create_task(&req).await {
+                    Ok(tv) => tv,
+                    Err(e) => {
+                        tracing::warn!(step = %step.step_id, "monitor task create failed: {e}");
+                        continue;
+                    }
+                };
+                if self.claim_step_monitor(&step.id, &tv.id, &now).await? {
+                    created.push(tv.id);
+                } else {
+                    let _ = self.cancel_task(&tv.id).await;
+                }
+            }
+        }
         // `mut`: a step's status changes *during* this loop (a dependency
         // flips to Succeeded inside the iteration), so later Pending steps
         // must see the fresh status, not the pre-loop snapshot — otherwise a
@@ -840,8 +948,6 @@ impl Store {
             .iter()
             .map(|s| (s.step_id.as_str(), s.status))
             .collect();
-        let repo = run.repository.clone().unwrap_or_default();
-        let mut created = Vec::new();
         for step in &steps {
             match step.status {
                 WorkflowStepStatus::Succeeded
@@ -850,6 +956,85 @@ impl Store {
                 | WorkflowStepStatus::Skipped
                 | WorkflowStepStatus::Blocked => continue,
                 WorkflowStepStatus::Running => {
+                    // Proactive monitor verdict. The front model never mutates
+                    // state itself: it only recommends retry/abort, and all
+                    // transitions stay inside this state machine.
+                    if let Some(monitor_id) = step.monitor_task_id.clone() {
+                        match self.get_task_status(&monitor_id).await? {
+                            Some(TaskStatus::Succeeded) => {
+                                let text = events::latest_result_text(&self.pool, &monitor_id)
+                                    .await?
+                                    .unwrap_or_default();
+                                match agentgrid_common::parse_retry_verdict(&text) {
+                                    agentgrid_common::RetryVerdict::Retry(corrected) => {
+                                        let claimed = self
+                                            .write_one(
+                                                sqlx::query(
+                                                    "UPDATE workflow_steps SET attempts = ? \
+                                                     WHERE id = ? AND attempts = ?",
+                                                )
+                                                .bind((step.attempts + 1) as i64)
+                                                .bind(&step.id)
+                                                .bind(step.attempts as i64),
+                                            )
+                                            .await?
+                                            .rows_affected()
+                                            > 0;
+                                        if claimed {
+                                            if let Some(current) =
+                                                self.step_task_id(&step.id).await?
+                                            {
+                                                let _ = self.cancel_task(&current).await;
+                                            }
+                                            let req = CreateTaskRequest {
+                                                requested_node_id: step.requested_node_id.clone(),
+                                                base_commit: step
+                                                    .base_commit
+                                                    .clone()
+                                                    .or_else(|| run.base_commit.clone()),
+                                                ..CreateTaskRequest::new(
+                                                    corrected,
+                                                    repo.clone(),
+                                                    step.adapter
+                                                        .clone()
+                                                        .filter(|a| !a.is_empty())
+                                                        .unwrap_or_else(|| "mock".to_string()),
+                                                )
+                                            };
+                                            let tv = self.create_task(&req).await?;
+                                            self.set_role_run_task(&step.id, &tv.id).await?;
+                                            created.push(tv.id);
+                                        }
+                                        self.clear_step_monitor(&step.id).await?;
+                                    }
+                                    agentgrid_common::RetryVerdict::Abort(reason) => {
+                                        tracing::warn!(
+                                            step = %step.step_id,
+                                            reason = %reason,
+                                            "front monitor aborted step"
+                                        );
+                                        self.clear_step_monitor(&step.id).await?;
+                                        self.set_step_status(&step.id, WorkflowStepStatus::Blocked)
+                                            .await?;
+                                        self.set_role_run_status_by_step(
+                                            &step.id,
+                                            WorkflowStepStatus::Blocked,
+                                        )
+                                        .await?;
+                                    }
+                                    agentgrid_common::RetryVerdict::Healthy
+                                    | agentgrid_common::RetryVerdict::Unclear => {
+                                        self.clear_step_monitor(&step.id).await?;
+                                    }
+                                }
+                            }
+                            Some(TaskStatus::Failed | TaskStatus::Cancelled) => {
+                                self.clear_step_monitor(&step.id).await?;
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     // Hybrid watchdog: a failed worker whose deterministic
                     // budget is spent is parked with a cheap front-model task.
                     // Its verdict decides retry (with a corrected prompt) or
@@ -897,7 +1082,11 @@ impl Store {
                                         )
                                         .await?;
                                     }
-                                    agentgrid_common::RetryVerdict::Unclear => {
+                                    agentgrid_common::RetryVerdict::Healthy
+                                    | agentgrid_common::RetryVerdict::Unclear => {
+                                        // A failure verdict must be RETRY/ABORT;
+                                        // a health answer here is a protocol
+                                        // error, so fail closed.
                                         self.clear_step_triage(&step.id).await?;
                                         self.set_step_status(&step.id, WorkflowStepStatus::Blocked)
                                             .await?;
@@ -1563,6 +1752,7 @@ mod role_model_tests {
             post_merge_review: true,
             brain_node_id: Some("node-brain".into()),
             brain_acp_session_id: Some("sess-brain".into()),
+            monitor_interval_secs: 30,
         }
     }
 

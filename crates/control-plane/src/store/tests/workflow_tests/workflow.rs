@@ -1359,3 +1359,95 @@ async fn upsert_discovered_skills_defaults_untrusted_and_preserves_operator_deci
     // Empty discovery is a cheap no-op (does not error).
     s.upsert_discovered_skills(&[]).await.unwrap();
 }
+
+#[tokio::test]
+async fn front_monitor_checks_stalled_worker_and_clears_on_ok() {
+    let s = temp_store().await;
+    let steps = vec![step("w", &[], WorkflowRole::Worker)];
+    let tpl = s
+        .create_workflow_template("mon", &steps, &None)
+        .await
+        .unwrap();
+    let run = s
+        .create_workflow_run(&tpl.id, None, Some("demo"), None)
+        .await
+        .unwrap();
+    s.write_one(
+        sqlx::query("UPDATE workflow_runs SET monitor_interval_secs = 1 WHERE id = ?")
+            .bind(&run.id),
+    )
+    .await
+    .unwrap();
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 4,
+        protocol_version: None,
+    };
+    s.register_or_touch_node(&poll).await.unwrap();
+
+    let created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(created.len(), 1);
+    let worker = s.try_assign("n1").await.unwrap().unwrap();
+    s.ack_attempt(&worker.attempt_id).await.unwrap();
+
+    // Make the step look stalled without waiting an hour.
+    s.write_one(
+        sqlx::query(
+            "UPDATE workflow_steps SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 hour') WHERE run_id = ?",
+        )
+        .bind(&run.id),
+    )
+    .await
+    .unwrap();
+    let monitor_created = s.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(monitor_created.len(), 1, "one front-model health check");
+    let monitor_task = monitor_created[0].clone();
+    let view = s.show_task(&monitor_task).await.unwrap().unwrap();
+    assert_eq!(view.adapter, "mock", "front adapter is used for monitoring");
+    assert!(view.prompt.contains("watching one worker"));
+
+    let monitor_attempt = s.try_assign("n1").await.unwrap().unwrap();
+    assert_eq!(monitor_attempt.task_id, monitor_task);
+    s.ack_attempt(&monitor_attempt.attempt_id).await.unwrap();
+    s.ingest_events(
+        &monitor_attempt.attempt_id,
+        &IngestEventsRequest {
+            events: vec![IncomingEvent {
+                sequence: 1,
+                r#type: agentgrid_common::EventType::Result,
+                payload: serde_json::json!({"text": "OK: worker is still writing files"}),
+            }],
+        },
+    )
+    .await
+    .unwrap();
+    s.complete_attempt(
+        &monitor_attempt.attempt_id,
+        &CompleteAttemptRequest {
+            exit_code: 0,
+            commit_sha: None,
+            error_code: None,
+            resolved_base_sha: None,
+            remote_head_at_start: None,
+            remote_head_at_finish: None,
+            acp_session_id: None,
+            provenance: None,
+            plan: None,
+            pending_artifacts: vec![],
+            validation_rounds: 0,
+        },
+    )
+    .await
+    .unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let steps = s.get_workflow_run_steps(&run.id).await.unwrap();
+    assert!(steps[0].monitor_task_id.is_none(), "monitor claim released");
+    assert_eq!(
+        steps[0].status,
+        WorkflowStepStatus::Running,
+        "worker untouched"
+    );
+}

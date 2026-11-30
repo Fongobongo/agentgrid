@@ -17,10 +17,15 @@ describe('buildAssemblyBody', () => {
     brainModel: '',
     watchdogAfter: 2,
     postMergeReview: false,
+    monitorInterval: 0,
   };
 
-  it('sends the goal + watchdog default by default', () => {
-    expect(buildAssemblyBody(base)).toEqual({ goal: 'build a blog', watchdog_after: 2 });
+  it('sends the goal + watchdog/monitor defaults', () => {
+    expect(buildAssemblyBody(base)).toEqual({
+      goal: 'build a blog',
+      watchdog_after: 2,
+      monitor_interval_secs: 0,
+    });
   });
 
   it('passes autopilot + publish flags through', () => {
@@ -39,6 +44,7 @@ describe('buildAssemblyBody', () => {
       brainModel: 'openai/gpt-5',
       watchdogAfter: 3,
       postMergeReview: true,
+      monitorInterval: 45,
     });
     expect(b).toEqual({
       goal: 'build a blog',
@@ -55,11 +61,16 @@ describe('buildAssemblyBody', () => {
       brain_model: 'openai/gpt-5',
       watchdog_after: 3,
       post_merge_review: true,
+      monitor_interval_secs: 45,
     });
   });
 
   it('drops blank optionals', () => {
     const b = buildAssemblyBody({ ...base, adapter: '  ', githubRepo: ' ' });
-    expect(b).toEqual({ goal: 'build a blog', watchdog_after: 2 });
+    expect(b).toEqual({
+      goal: 'build a blog',
+      watchdog_after: 2,
+      monitor_interval_secs: 0,
+    });
   });
 });

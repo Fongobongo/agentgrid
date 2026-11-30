@@ -15,6 +15,7 @@ import OpencodeProfiles from "./components/OpencodeProfiles";
 import Users from "./components/Users";
 import Learnings from "./components/Learnings";
 import Proxies from "./components/Proxies";
+import Models from "./components/Models";
 import Agents from "./components/Agents";
 import Conversations from "./components/Conversations";
 import SharedContext from "./components/SharedContext";
@@ -52,6 +53,7 @@ function parseHash(): { name: string; id?: string; unknown?: boolean } {
     "admin",
     "repos",
     "proxies",
+    "models",
     "authoring",
     "assemble",
     "new",
@@ -129,6 +131,7 @@ const NAV_GROUPS: NavGroup[] = [
       { label: "MCP", route: { name: "mcp" }, hash: "#/mcp" },
       { label: "Repos", route: { name: "repos" }, hash: "#/repos" },
       { label: "Proxies", route: { name: "proxies" }, hash: "#/proxies" },
+      { label: "Models", route: { name: "models" }, hash: "#/models" },
       { label: "Audit", route: { name: "audit" }, hash: "#/audit" },
     ],
   },
@@ -399,6 +402,7 @@ export default function App() {
           {route.name === "users" && <Users />}
           {route.name === "repos" && <Repositories />}
           {route.name === "proxies" && <Proxies />}
+          {route.name === "models" && <Models onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}
           {route.name === "admin" && <Admin />}
           {route.name === "workflow" && route.id && (
             <WorkflowDetails key={route.id} runId={route.id} />

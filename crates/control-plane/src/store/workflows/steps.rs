@@ -21,7 +21,7 @@ use uuid::Uuid;
 impl Store {
     pub async fn get_workflow_run_steps(&self, run_id: &str) -> Result<Vec<WorkflowStepRun>> {
         let rows = sqlx::query(
-        "SELECT id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable, started_at, finished_at, triage_task_id, repair_round \
+        "SELECT id, run_id, step_id, prompt, depends_on, role, adapter, requested_node_id, base_commit, retryable, max_attempts, attempts, status, created_at, expandable, started_at, finished_at, triage_task_id, repair_round, monitor_task_id, last_monitored_at \
          FROM workflow_steps WHERE run_id = ? ORDER BY created_at ASC",
     )
     .bind(run_id)
@@ -88,6 +88,8 @@ impl Store {
                     .try_get::<i64, _>("repair_round")
                     .unwrap_or_default()
                     .max(0) as u32,
+                monitor_task_id: r.try_get("monitor_task_id").ok().flatten(),
+                last_monitored_at: r.try_get("last_monitored_at").ok().flatten(),
             })
             .collect())
     }
@@ -330,6 +332,38 @@ impl Store {
         self.write_one(
             sqlx::query("UPDATE workflow_steps SET triage_task_id = ? WHERE id = ?")
                 .bind(task_id)
+                .bind(step_run_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Proactive monitor: atomically claim a step for one health check so
+    /// concurrent ticker rounds cannot spawn duplicate front-model tasks.
+    pub(crate) async fn claim_step_monitor(
+        &self,
+        step_run_id: &str,
+        task_id: &str,
+        now: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .write_one(
+                sqlx::query(
+                    "UPDATE workflow_steps SET monitor_task_id = ?, last_monitored_at = ? \
+                     WHERE id = ? AND monitor_task_id IS NULL",
+                )
+                .bind(task_id)
+                .bind(now)
+                .bind(step_run_id),
+            )
+            .await?
+            .rows_affected()
+            > 0)
+    }
+
+    pub(crate) async fn clear_step_monitor(&self, step_run_id: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query("UPDATE workflow_steps SET monitor_task_id = NULL WHERE id = ?")
                 .bind(step_run_id),
         )
         .await?;

@@ -17,6 +17,7 @@ export interface AssemblyForm {
   brainModel: string;
   watchdogAfter: number;
   postMergeReview: boolean;
+  monitorInterval: number;
 }
 
 /// Pure body builder for `POST /v1/assembly` (unit-tested; the component
@@ -37,6 +38,7 @@ export function buildAssemblyBody(f: AssemblyForm): Record<string, unknown> {
   if (f.brainModel.trim()) body.brain_model = f.brainModel.trim();
   body.watchdog_after = f.watchdogAfter;
   if (f.postMergeReview) body.post_merge_review = true;
+  body.monitor_interval_secs = f.monitorInterval;
   return body;
 }
 
@@ -61,6 +63,7 @@ export default function Assembly({
   const [brainModel, setBrainModel] = useState("");
   const [watchdogAfter, setWatchdogAfter] = useState(2);
   const [postMergeReview, setPostMergeReview] = useState(false);
+  const [monitorInterval, setMonitorInterval] = useState(0);
   const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -93,6 +96,7 @@ export default function Assembly({
           brainModel,
           watchdogAfter,
           postMergeReview,
+          monitorInterval,
         }),
       );
       onCreated(run.id);
@@ -200,6 +204,16 @@ export default function Assembly({
             />
             Smart verifier after merge (with repair loop)
           </label>
+          <label>
+            Front-model health check, seconds (0 = off)
+            <input
+              type="number"
+              min={0}
+              max={86400}
+              value={monitorInterval}
+              onChange={(e) => setMonitorInterval(Number(e.target.value) || 0)}
+            />
+          </label>
         </details>
         <details>
           <summary>GitHub publish (collector step)</summary>
@@ -240,7 +254,7 @@ export default function Assembly({
           {busy ? "Starting…" : "Assemble"}
         </button>
       </form>
-      <pre>{JSON.stringify(buildAssemblyBody({ goal, adapter, repository, autoApprove, githubPush, githubRepo, githubIssue, githubCreate, frontAdapter, frontModel, brainAdapter, brainModel, watchdogAfter, postMergeReview }), null, 2)}</pre>
+      <pre>{JSON.stringify(buildAssemblyBody({ goal, adapter, repository, autoApprove, githubPush, githubRepo, githubIssue, githubCreate, frontAdapter, frontModel, brainAdapter, brainModel, watchdogAfter, postMergeReview, monitorInterval }), null, 2)}</pre>
     </section>
   );
 }

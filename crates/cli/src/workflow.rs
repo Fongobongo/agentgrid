@@ -174,6 +174,9 @@ pub(crate) struct AssembleArgs {
     /// Add a smart post-merge verifier with a repair loop.
     #[arg(long = "post-merge-review")]
     post_merge_review: bool,
+    /// Front-model health-check interval for running workers (0 = off).
+    #[arg(long = "monitor-interval-secs", default_value_t = 0)]
+    monitor_interval_secs: u64,
     /// Print the architect prompt + ephemeral template and exit without
     /// contacting the server (validates the DAG locally).
     #[arg(long = "dry-run")]
@@ -253,6 +256,7 @@ pub(crate) async fn cmd_assemble(
         brain_model: a.brain_model,
         watchdog_after: a.watchdog_after,
         post_merge_review: a.post_merge_review,
+        monitor_interval_secs: a.monitor_interval_secs,
     };
     let resp = client
         .post(format!("{base}/v1/assembly"))
@@ -715,6 +719,7 @@ mod workflow_file_tests {
             brain_model: None,
             watchdog_after: 2,
             post_merge_review: false,
+            monitor_interval_secs: 0,
             dry_run,
         }
     }

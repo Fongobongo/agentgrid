@@ -31,7 +31,14 @@ post-merge check was not guaranteed to be the same actor that made the plan.
    carrying a machine repair plan appends repair worker steps plus a fresh
    verifier (same identity); the rejected verifier is `Skipped`, not `Failed`.
    Repair rounds are capped at 3.
-5. **Fail closed.** Unknown models, malformed plans, missing front verdicts,
+5. **Proactive monitoring.** `monitor_interval_secs` (default 0 = off) makes
+   the workflow ticker hand each long-running worker step to the cheap front
+   model once per interval. Its compact verdict is `OK:` (no action),
+   `RETRY: <corrected prompt>` (cancel the stuck worker, respawn with the
+   corrected prompt) or `ABORT:` (block). All state transitions stay in the
+   control plane; the model only recommends. Concurrent ticks use a CAS claim
+   so no step gets two health-check tasks.
+6. **Fail closed.** Unknown models, malformed plans, missing front verdicts,
    and an unavailable brain node leave the run `PlanReady`/`Blocked` for an
    operator — no silent fallback to a different model.
 
@@ -42,6 +49,9 @@ post-merge check was not guaranteed to be the same actor that made the plan.
 - Per-task env overrides widen model choice beyond opencode without weakening
   credential isolation; third-party providers ride the existing adapter env
   and profile machinery.
-- Proof: store tests for two-step templates and role config, common tests for
-  verdict parsing/env validation, `tests/e2e/run-autoassembly.sh` extended
-  with front + post-merge verifier.
+- Provider addresses/keys are managed in the new **Models** UI, backed by the
+  existing sealed `/v1/adapter-env` store; secrets are never returned to the
+  browser (only a fingerprint) and never stored in a run body.
+- Proof: store tests for two-step templates, role config and the monitor
+  claim/healthy path; common tests for verdict parsing/env validation;
+  `tests/e2e/run-autoassembly.sh` extended with front + post-merge verifier.

@@ -13,6 +13,12 @@
   model decides `RETRY:`/`ABORT:` on a failed worker. `post_merge_review`
   appends a verifier pinned to the planner's node and ACP session; its
   rejection emits a bounded repair plan dispatched back to workers.
+- **Proactive front-model monitoring and managed model providers.** Runs can
+  set `monitor_interval_secs`: every interval the workflow ticker asks the
+  cheap front model to check stalled workers; `OK:` keeps them, `RETRY:` respawns with a corrected prompt, `ABORT:` blocks. A new **Models** admin page
+  manages provider endpoints/keys through the sealed `adapter-env` store
+  (write-only values, fingerprint-only listing). CLI `--monitor-interval-secs`
+  and the Assemble form expose the setting.
   See `docs/decisions/0032-front-brain-watchdog.md`.
 
 ### Changed

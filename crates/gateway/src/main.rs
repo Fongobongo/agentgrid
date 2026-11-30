@@ -258,6 +258,7 @@ impl ControlPlane {
                 "auto_approve_plan": true,
                 "watchdog_after": 2,
                 "post_merge_review": true,
+                "monitor_interval_secs": 30,
             }))
             .send()
             .await?;
