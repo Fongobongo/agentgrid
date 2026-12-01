@@ -22,6 +22,9 @@ mod proxy_tests;
 mod adapter_env_tests;
 
 #[cfg(test)]
+mod cp_migration_tests;
+
+#[cfg(test)]
 mod mem_gate_tests;
 
 #[cfg(test)]

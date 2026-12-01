@@ -4,6 +4,14 @@
 
 ### Added
 
+- **Control-plane migration from the panel.** `#/cp-migration` lists hosts
+  already provisioned as nodes and moves the CP service + SQLite database to
+  one of them over SSH (systemd or Docker Compose). The job verifies the host
+  key, takes an online `VACUUM INTO` snapshot, copies binary/DB/artifacts,
+  health-checks the new CP, switches every node to the new URL, then stops the
+  old CP. Opt-in via `AGENTGRID_MIGRATION_ENABLED=1`, admin-only, one job at a
+  time; credentials are never stored. See `docs/decisions/0033-control-plane-migration.md`.
+
 - **Front/brain assembly with hybrid watchdog and same-actor verifier.**
   `POST /v1/assembly` now builds a two-step intake (`front` → expanding
   `arch`). Model choice is operator-owned: `front_adapter`/`front_model` and

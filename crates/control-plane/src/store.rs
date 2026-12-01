@@ -86,6 +86,8 @@ pub trait PolicyFactory: Send + Sync {
 mod adapter_env;
 #[path = "store/internal/agents.rs"]
 mod agents;
+mod cp_migrations;
+pub use cp_migrations::{CpMigration, MigrationHost, MigrationState};
 #[path = "store/internal/approvals.rs"]
 mod approvals;
 #[path = "store/internal/artifacts.rs"]
@@ -651,6 +653,17 @@ fn node_status_str(s: NodeStatus) -> String {
 
 impl Store {
     /// The underlying pool, for callers that need raw SQL (ops/tests).
+    /// Online, transactionally consistent copy of the database to `path`.
+    /// `VACUUM INTO` works while the CP is serving traffic (unlike a raw file
+    /// copy of a WAL database), so migration does not need a maintenance stop.
+    pub async fn backup_db_to(&self, path: &str) -> Result<()> {
+        sqlx::query("VACUUM INTO ?")
+            .bind(path)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
@@ -805,6 +818,16 @@ impl Store {
             .execute(&pool)
             .await
             .map_err(|e| anyhow::anyhow!("sqlite quick_check failed: {e}"))?;
+        // A job left `running` by a restart must not wedge the one-at-a-time
+        // guard forever. The old process is gone, so the migration is over —
+        // the operator has to inspect and start a new one.
+        sqlx::query(
+            "UPDATE cp_migrations SET state = 'failed', \
+             error = 'interrupted by control-plane restart', \
+             finished_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state = 'running'",
+        )
+        .execute(&pool)
+        .await?;
         // Warm the schema cookie on every pooled connection. A connection
         // opened after the migrations ran still recompiles statements against
         // migrated tables on first use, which is slow and briefly locks; a

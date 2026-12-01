@@ -16,6 +16,7 @@ import Users from "./components/Users";
 import Learnings from "./components/Learnings";
 import Proxies from "./components/Proxies";
 import Models from "./components/Models";
+import CpMigration from "./components/CpMigration";
 import Agents from "./components/Agents";
 import Conversations from "./components/Conversations";
 import SharedContext from "./components/SharedContext";
@@ -54,6 +55,7 @@ function parseHash(): { name: string; id?: string; unknown?: boolean } {
     "repos",
     "proxies",
     "models",
+    "cp-migration",
     "authoring",
     "assemble",
     "new",
@@ -139,6 +141,7 @@ const NAV_GROUPS: NavGroup[] = [
     title: "Admin",
     items: [
       { label: "Users", route: { name: "users" }, hash: "#/users" },
+      { label: "Move CP", route: { name: "cp-migration" }, hash: "#/cp-migration" },
       { label: "Admin", route: { name: "admin" }, hash: "#/admin" },
     ],
   },
@@ -403,6 +406,7 @@ export default function App() {
           {route.name === "repos" && <Repositories />}
           {route.name === "proxies" && <Proxies />}
           {route.name === "models" && <Models onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}
+          {route.name === "cp-migration" && <CpMigration onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}
           {route.name === "admin" && <Admin />}
           {route.name === "workflow" && route.id && (
             <WorkflowDetails key={route.id} runId={route.id} />

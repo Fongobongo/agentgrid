@@ -1657,6 +1657,40 @@ paths:
           in: path
           required: true
           schema: { type: string }
+  /v1/control-plane/migration/hosts:
+    get:
+      summary: Hosts eligible for control-plane migration (provisioned nodes)
+      description: Requires AGENTGRID_MIGRATION_ENABLED=1 and admin rights.
+      responses:
+        "200": { description: "Candidate hosts" }
+        "403": { description: "Migration disabled" }
+  /v1/control-plane/migration:
+    get:
+      summary: List recent control-plane migration jobs
+      responses:
+        "200": { description: "Jobs" }
+    post:
+      summary: Start a control-plane migration to a provisioned host
+      description: |
+        Copies the SQLite database and artifacts over SSH, installs the CP
+        service (compose or systemd), health-checks it, switches nodes, then
+        stops the old CP. Credentials are never stored or logged.
+      responses:
+        "201": { description: "Job started" }
+        "400": { description: "Invalid host or options" }
+        "403": { description: "Migration disabled" }
+        "409": { description: "Another migration is running" }
+  /v1/control-plane/migration/{id}:
+    get:
+      summary: Show one control-plane migration job
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200": { description: "Job" }
+        "404": { description: "No such job" }
   /v1/adapter-env:
     get:
       summary: List CP-managed adapter env entries

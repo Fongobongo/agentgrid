@@ -5,6 +5,7 @@
 //! `use crate::helpers::*;`.
 mod artifacts;
 mod auth_approvals;
+mod cp_migration;
 mod events;
 mod helpers;
 mod lifecycle;

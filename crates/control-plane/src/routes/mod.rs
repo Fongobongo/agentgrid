@@ -12,6 +12,7 @@ pub mod artifacts;
 pub mod attempts;
 #[path = "internal/conversations.rs"]
 pub mod conversations;
+pub mod cp_migration;
 pub mod events;
 #[path = "internal/join.rs"]
 pub mod join;
@@ -100,6 +101,18 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
         .route(
             "/v1/learnings/{id}",
             axum::routing::delete(learnings::delete_learning),
+        )
+        .route(
+            "/v1/control-plane/migration/hosts",
+            axum::routing::get(cp_migration::list_migration_hosts),
+        )
+        .route(
+            "/v1/control-plane/migration",
+            axum::routing::get(cp_migration::list_migrations).post(cp_migration::start_migration),
+        )
+        .route(
+            "/v1/control-plane/migration/{id}",
+            axum::routing::get(cp_migration::show_migration),
         )
         .route(
             "/v1/adapter-env",

@@ -1398,3 +1398,53 @@ export async function deleteAdapterEnv(id: number): Promise<void> {
   const r = await req("DELETE", `/v1/adapter-env/${id}`);
   if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
 }
+
+export interface MigrationHost {
+  host: string;
+  name: string;
+  node_id: string | null;
+  node_status: string | null;
+}
+
+export interface MigrationJob {
+  id: string;
+  host: string;
+  name: string;
+  mode: string;
+  server_url: string;
+  state: "running" | "succeeded" | "failed";
+  steps: string[];
+  error: string | null;
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface MigrationRequest {
+  host: string;
+  node_id?: string | null;
+  mode: "compose" | "systemd";
+  server_url: string;
+  ssh_key?: string | null;
+  ssh_password?: string | null;
+  accept_new_host_key?: boolean;
+  host_key_fingerprint?: string | null;
+  stop_old: "systemd" | "compose" | "none";
+}
+
+export async function listMigrationHosts(): Promise<MigrationHost[]> {
+  const r = await req("GET", "/v1/control-plane/migration/hosts");
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return (await r.json()).hosts ?? [];
+}
+
+export async function listMigrations(): Promise<MigrationJob[]> {
+  const r = await req("GET", "/v1/control-plane/migration");
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return (await r.json()).jobs ?? [];
+}
+
+export async function startMigration(body: MigrationRequest): Promise<MigrationJob> {
+  const r = await req("POST", "/v1/control-plane/migration", body);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}

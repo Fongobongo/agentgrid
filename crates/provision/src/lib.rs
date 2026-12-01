@@ -530,6 +530,25 @@ fn run_remote(
     Ok(())
 }
 
+/// Verify the SSH host key before any migration command runs. Same policy as
+/// node install: unknown keys are refused unless explicitly pinned/accepted.
+pub fn verify_target_host_key(t: &Target) -> Result<()> {
+    validate_target(t)?;
+    verify_host_key(t)
+}
+
+/// Run one fixed remote command. The command is built by the caller from
+/// validated constants — this is NOT a general remote-shell API.
+pub fn remote_command(t: &Target, command: &str, what: &str) -> Result<()> {
+    run_remote(t, false, &[], Some(command.to_string()), what, false)
+}
+
+/// Copy a local file to the remote host (migration uses this for the SQLite
+/// snapshot and the control-plane binary).
+pub fn copy_file_to_remote(t: &Target, local: &str, remote: &str) -> Result<()> {
+    scp_file(t, local, remote)
+}
+
 /// Copy a local file to the remote host.
 fn scp_file(t: &Target, local: &str, remote: &str) -> Result<()> {
     let (user, host, _p) = parse_host(&t.host);

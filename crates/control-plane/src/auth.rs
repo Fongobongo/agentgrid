@@ -190,6 +190,10 @@ const OPERATOR_READ_DENIED: &[&str] = &[
     // confirms a guessed key — and enumerating which credentials exist on
     // which node is itself information.
     "/v1/adapter-env",
+    // Migration hosts/jobs reveal SSH targets and public URLs — admin only.
+    "/v1/control-plane/migration",
+    "/v1/control-plane/migration/hosts",
+    "/v1/control-plane/migration/{id}",
     // Proxy URLs routinely carry `user:pass@`; the panel only needs to
     // recognise which proxy is configured.
     "/v1/proxies",
