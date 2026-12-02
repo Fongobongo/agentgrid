@@ -98,7 +98,7 @@ export default function CpMigration({ onError }: { onError?: (e: unknown) => voi
             <option value="">— choose —</option>
             {(hosts ?? []).map((h) => (
               <option key={`${h.host}/${h.name}`} value={h.host}>
-                {h.name} — {h.host}
+                {h.source === "env" ? "env host" : h.name} — {h.host}
                 {h.node_status ? ` (${h.node_status})` : ""}
               </option>
             ))}
@@ -119,6 +119,12 @@ export default function CpMigration({ onError }: { onError?: (e: unknown) => voi
             <option value="compose">Docker Compose</option>
           </select>
         </label>
+        {chosen?.source === "env" && (
+          <p className="muted">
+            This host comes from AGENTGRID_* / AG_REMOTE_* on the control plane.
+            SSH credentials below are ignored; the server uses its configured key.
+          </p>
+        )}
         <label>
           SSH private key path (empty = agent/default)
           <input value={sshKey} onChange={(e) => setSshKey(e.target.value)} />

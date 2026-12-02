@@ -1404,6 +1404,8 @@ export interface MigrationHost {
   name: string;
   node_id: string | null;
   node_status: string | null;
+  /** `node_install` or `env` (AG_REMOTE_* from the control plane's .env). */
+  source: string;
 }
 
 export interface MigrationJob {

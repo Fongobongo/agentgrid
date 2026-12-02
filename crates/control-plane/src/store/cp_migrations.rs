@@ -21,6 +21,8 @@ pub struct MigrationHost {
     pub name: String,
     pub node_id: Option<String>,
     pub node_status: Option<String>,
+    /// `node_install` (enrolled/provisioned node) or `env` (AG_REMOTE_*).
+    pub source: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,6 +84,7 @@ impl Store {
                 name: r.try_get("name").unwrap_or_default(),
                 node_id: r.try_get("node_id").ok().flatten(),
                 node_status: r.try_get("node_status").ok().flatten(),
+                source: "node_install".into(),
             })
             .collect())
     }

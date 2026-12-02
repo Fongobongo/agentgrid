@@ -56,6 +56,52 @@ fn safe_url(url: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || ":/._-".contains(c))
 }
 
+/// The second-host box from `.env` (`AG_REMOTE_HOST/PORT/USER`) is a configured
+/// SSH target too. Its key path stays server-side; the browser only sees the
+/// address and an `env` source tag.
+fn remote_env_host() -> Option<crate::store::MigrationHost> {
+    let host = std::env::var("AG_REMOTE_HOST").ok()?.trim().to_string();
+    if host.is_empty() {
+        return None;
+    }
+    let user = std::env::var("AG_REMOTE_USER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "root".into());
+    let port = std::env::var("AG_REMOTE_PORT")
+        .ok()
+        .filter(|s| !s.trim().is_empty() && s.chars().all(|c| c.is_ascii_digit()));
+    let address = match port {
+        Some(p) => format!("{user}@{host}:{p}"),
+        None => format!("{user}@{host}"),
+    };
+    Some(crate::store::MigrationHost {
+        host: address,
+        name: "remote-env".into(),
+        node_id: None,
+        node_status: Some("configured".into()),
+        source: "env".into(),
+    })
+}
+
+fn remote_env_target(address: &str) -> anyhow::Result<Target> {
+    let key = std::env::var("AG_REMOTE_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_else(|_| "/root".into());
+            format!("{home}/.ssh/id_ed25519_agentgrid_remote")
+        });
+    Ok(Target {
+        host: address.to_string(),
+        ssh_key: Some(key),
+        ssh_cert: None,
+        password: None,
+        accept_new_host_key: false,
+        host_key_fingerprint: None,
+    })
+}
+
 fn target_from(req: &MigrationRequest) -> anyhow::Result<Target> {
     Ok(Target {
         host: req.host.clone(),
@@ -79,7 +125,12 @@ pub async fn list_migration_hosts(
         ));
     }
     match state.store.list_migration_hosts().await {
-        Ok(hosts) => Ok(Json(json!({ "hosts": hosts }))),
+        Ok(mut hosts) => {
+            if let Some(h) = remote_env_host() {
+                hosts.push(h);
+            }
+            Ok(Json(json!({ "hosts": hosts })))
+        }
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -135,11 +186,14 @@ pub async fn start_migration(
             Json(json!({"error": "invalid migration options"})),
         ));
     }
-    let hosts = state
+    let mut hosts = state
         .store
         .list_migration_hosts()
         .await
         .map_err(|e| bad(e.to_string()))?;
+    if let Some(h) = remote_env_host() {
+        hosts.push(h);
+    }
     let Some(host) = hosts.iter().find(|h| h.host == req.host) else {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -165,7 +219,13 @@ pub async fn start_migration(
             Json(json!({"error": "another migration is running"})),
         ));
     }
-    let target = target_from(&req).map_err(|e| bad(e.to_string()))?;
+    let target = if host.source == "env" {
+        // Ignore browser-supplied credentials for the env host: its key is
+        // operator-configured on the control plane, never in a form field.
+        remote_env_target(&host.host).map_err(|e| bad(e.to_string()))?
+    } else {
+        target_from(&req).map_err(|e| bad(e.to_string()))?
+    };
     agentgrid_provision::validate_target(&target).map_err(|e| bad(e.to_string()))?;
 
     let id = format!("cpm-{}", Uuid::new_v4());
