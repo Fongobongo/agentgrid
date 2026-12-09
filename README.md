@@ -333,6 +333,42 @@ the release branch and tag flow is in
 [`docs/release-process.md`](docs/release-process.md).
 
 
+### Model catalog (paid / free)
+
+**Platform → Model catalog** keeps two lists of model endpoints. Each entry
+stores a provider (e.g. `openai`, `anthropic`, `openrouter`), an address/base
+URL, a write-only token and the model id. Any entry can be selected as the
+**input/front model**, the **brain/planner**, or the **default model for workers
+on nodes**; explicit front/brain options in an assembly request and explicit
+per-task model overrides still win.
+
+A daily checker (`AGENTGRID_MODEL_CHECK_INTERVAL_SECS`, default 86400; HA
+leader only) probes each enabled free entry against its provider's
+`GET {base_url}/models`. One failed check only records a reason and increments
+a counter; an entry is retired only after **three consecutive** failures
+(`probe_failures` is shown in the UI). Transport failures are recorded but
+never retire on their own. Newly seen upstream models are queued for review,
+and the UI can add
+or dismiss them. `POST /v1/model-catalog/check` runs a pass immediately and
+`GET /v1/model-catalog/check/status` shows the last run. Daily checks can be
+enabled per tier with `GET/PUT /v1/model-catalog/check/settings`
+(`check_free` defaults to true, `check_paid` to false, `probe_daily` to true).
+`POST /v1/model-catalog/probe` is a manual functional probe: it sends a tiny
+`chat/completions` request to chosen (or all enabled) models and records
+latency and redacted errors in the catalog view. Paid models are never probed
+by the daily job unless `check_paid` is explicitly enabled.
+
+CRUD and selection are served by `GET/POST /v1/model-catalog`,
+`PUT/DELETE /v1/model-catalog/{id}` and `PUT /v1/model-catalog/selection`
+(admin-only). Tokens are encrypted at rest under `AGENTGRID_JWT_SECRET` (like
+the Telegram token, with a different AAD) and never returned to the UI — only
+`token_set` and a four-character tail. When an entry is saved, its token is
+projected into the existing sealed per-node `adapter-env` channel
+(`adapter = "*"`), so nodes receive it through the normal WS/poll path; the
+model and base URL are attached to new tasks as `adapter_env_overrides` (or
+`OpencodeOverride.model` for opencode adapters). Deleting an entry clears the
+role selection and removes the delivered credential.
+
 ### Operator notifications (webhook / Telegram)
 
 Set `AGENTGRID_NOTIFY_WEBHOOK` on the control plane and terminal task states
@@ -356,6 +392,55 @@ Auth is an allowlist of chat ids (`agentgrid-gateway allow <id>` after
 `/start` shows your chat id); the allowlist file is re-read on every
 message. `AGENTGRID_TELEGRAM_API` overrides the Bot API base for
 self-hosted Bot API servers.
+
+The bot token and admin chat ids can instead be configured in the web UI
+(**Platform → Telegram**). Run the gateway with `--from-control-plane` and it
+reads them from `GET /v1/integrations/telegram/client`; the UI-facing GET only
+returns a boolean and the token's last four characters. The gateway refreshes
+the config every 30 seconds (`--config-refresh-secs`), so saving in the UI
+takes effect without a restart. This mode needs only an admin JWT — no
+`--telegram` flag, no allowlist file, and no inbound port or firewall rule.
+The token is encrypted at rest with a key derived from `AGENTGRID_JWT_SECRET`;
+if that secret is rotated, re-enter the token in the UI.
+
+The control plane can also supervise that process: **Start gateway / Stop
+gateway** on the same page call `POST /v1/integrations/telegram/start|stop`,
+and `GET .../status|logs` show the pid/start time and the child's log tail.
+`Start the gateway automatically with the control plane` makes the HA leader
+spawn it at boot. The binary defaults to `agentgrid-gateway` next to the CP
+binary; override with `AGENTGRID_GATEWAY_BIN`, `AGENTGRID_GATEWAY_LOG` and
+`AGENTGRID_GATEWAY_SERVER` if needed.
+
+Telegram voice messages are downloaded by the gateway, sent to CP and
+transcribed by a local speech-to-text model on a node; the resulting text is
+fed into the selected input model as a normal chat turn. The STT catalog is
+Handy-style: Whisper small/medium/large-v3/turbo, SenseVoice, Moonshine,
+Parakeet and `ai-sage/GigaAM-v4` (Transformers/RNN-T). In Telegram, `/stt`
+lists models, `/stt <id>` selects one for the chat, and `/stt setup` installs
+its runtime on a node. The UI has the same catalog on the Telegram page and
+allows adding any Hugging Face model id. Python venvs and HF weights live on
+the node under `AGENTGRID_STT_ROOT` (gitignored).
+
+The **Setup adapters on all nodes** action pushes the selected model's
+OpenAI/Anthropic credentials to online nodes and, when checked, installs only
+the chosen adapter's missing CLI (`dsh`, `opencode`, `claude`, `codex`, `pi`).
+Aider is intentionally excluded. In Telegram, choosing an adapter in `/new`
+triggers the same install for that adapter alone. Install commands are a fixed
+allowlist — CP never runs arbitrary remote shell. Runtime token/env files
+(`gateway.token`, `adapter-setup.env`, `agent-clis/`) are gitignored.
+
+**Project directory:** the Telegram page selects one registered project
+(repository) as the default; `/projects` lists them, `/project <name>` selects
+one for a chat, and `/project new <name>` creates a fresh local git directory
+under `AGENTGRID_PROJECT_ROOT` and registers it. New conversations for a chat
+use that project, so all its work stays in one repository.
+
+Chat models come from the model catalog: only probe-verified entries are
+offered. The web UI's **Input / front model** selection is the default for new
+Telegram chats; in the chat, `/models` lists verified entries and
+`/model <catalog-id>` binds one to your chat for subsequent `/new [repo]`
+conversations. The chosen entry's model and base URL are attached to every
+turn's task.
 
 ### GitHub write-back (push + PR + issue comment)
 

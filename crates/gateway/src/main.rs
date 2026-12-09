@@ -8,24 +8,136 @@
 //! deferred rather than faked.
 //!
 //! Auth: `/start` and `/whoami` are open to anyone (they just echo your chat
-//! id and tell you the host-side command to confirm ownership). Every other
-//! command requires your chat id to be in the allowlist — a per-line file
-//! (`AGENTGRID_GATEWAY_ADMINS_FILE`, default `~/.config/agentgrid/gateway-admins.txt`)
-//! or comma-list `AGENTGRID_GATEWAY_ADMINS`. An operator with shell access to
-//! the host running the gateway runs `agentgrid-gateway allow <chat_id>` to add
-//! a chat. The file is re-read on every message, so approval takes effect
-//! immediately without restarting the bot.
+//! id and tell you how to confirm ownership). Every other command requires
+//! your chat id to be in the allowlist. By default the allowlist is a per-line
+//! file (`AGENTGRID_GATEWAY_ADMINS_FILE`, default
+//! `~/.config/agentgrid/gateway-admins.txt`) or comma-list
+//! `AGENTGRID_GATEWAY_ADMINS`; an operator with shell access to the host
+//! running the gateway uses `agentgrid-gateway allow <chat_id>` to add a chat.
+//! With `--from-control-plane` the bot token and the admin chat ids come from
+//! the control plane instead (configured in the web UI), and are re-read
+//! periodically — no gateway restart is needed after a UI change.
 //!
 //! Commands: /help /nodes /tasks /approvals /allow <id> /deny <id>
 //!           /run <repo> <adapter> <prompt...> /show <id> /cancel <id>
-//!           /logs <id> /new <adapter> [repo] /whoami
+//!           /logs <id> /new [adapter] [repo] /models /model <catalog-id>
+//!           /projects /project [new <name>|<name>] /whoami
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::{collections::HashMap, path::PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use agentgrid_common::CreateTaskRequest;
-use anyhow::Result;
+use base64::Engine as _;
+use anyhow::{bail, Result};
+
+/// Telegram integration config served by the control plane. The UI can change
+/// it at runtime; the gateway re-reads it and updates the allowlist/token in
+/// place. `bot_token` is returned only by the `/client` endpoint (never by the
+/// UI-facing GET, which exposes a `bot_token_set` flag instead).
+#[derive(Clone, Default, serde::Deserialize)]
+struct GatewayRemoteConfig {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    bot_token: String,
+    #[serde(default)]
+    api_base: Option<String>,
+    #[serde(default)]
+    admin_chat_ids: Vec<i64>,
+    /// Set when CP cannot decrypt the stored token (e.g. JWT secret rotated).
+    #[serde(default)]
+    bot_token_unreadable: bool,
+}
+
+#[derive(Debug, Clone)]
+enum NewStep {
+    Adapter,
+    Project,
+    ProjectName,
+    GitHubUrl,
+}
+
+#[derive(Debug, Clone)]
+struct PendingNew {
+    step: NewStep,
+    adapters: Vec<String>,
+    projects: Vec<String>,
+    adapter: Option<String>,
+}
+
+/// Shared, hot-swappable gateway settings. `from_cp` selects the allowlist
+/// source: control-plane config (UI-managed) or the legacy local file/env.
+struct GatewayState {
+    cfg: RwLock<GatewayRemoteConfig>,
+    from_cp: bool,
+    /// Per-chat catalog model chosen with `/model <id>`.
+    chat_models: std::sync::Mutex<HashMap<i64, i64>>,
+    /// Interactive `/new` wizard state per chat.
+    pending_new: std::sync::Mutex<HashMap<i64, PendingNew>>,
+}
+
+impl GatewayState {
+    fn new(from_cp: bool) -> Self {
+        Self {
+            cfg: RwLock::new(GatewayRemoteConfig::default()),
+            from_cp,
+            chat_models: std::sync::Mutex::new(HashMap::new()),
+            pending_new: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+    fn apply(&self, cfg: GatewayRemoteConfig) {
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+    fn config(&self) -> GatewayRemoteConfig {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+    fn admins(&self) -> Vec<i64> {
+        if self.from_cp {
+            self.config().admin_chat_ids
+        } else {
+            load_admins()
+        }
+    }
+    fn chat_model(&self, chat_id: i64) -> Option<i64> {
+        self.chat_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&chat_id)
+            .copied()
+    }
+    fn set_chat_model(&self, chat_id: i64, catalog_id: i64) {
+        self.chat_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(chat_id, catalog_id);
+    }
+    fn clear_chat_model(&self, chat_id: i64) {
+        self.chat_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&chat_id);
+    }
+    fn pending_new(&self, chat_id: i64) -> Option<PendingNew> {
+        self.pending_new
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&chat_id)
+            .cloned()
+    }
+    fn set_pending_new(&self, chat_id: i64, pending: PendingNew) {
+        self.pending_new
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(chat_id, pending);
+    }
+    fn clear_pending_new(&self, chat_id: i64) {
+        self.pending_new
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&chat_id);
+    }
+}
 
 /// Where the persisted allowlist of admin chat ids lives. `allow` writes here,
 /// `run` reads it on every message (cheap — tiny file). Override with env.
@@ -88,6 +200,14 @@ struct RunArgs {
     /// Telegram bot token from @BotFather. Omit to disable Telegram.
     #[arg(long, env = "AGENTGRID_GATEWAY_TELEGRAM_TOKEN")]
     telegram: Option<String>,
+    /// Read the bot token, Bot API base and admin chat ids from the control
+    /// plane (set them in the web UI under Integrations -> Telegram). Changes
+    /// are picked up without restarting the gateway.
+    #[arg(long)]
+    from_control_plane: bool,
+    /// How often to re-read the control-plane config, in seconds.
+    #[arg(long, default_value_t = 30)]
+    config_refresh_secs: u64,
 }
 
 #[derive(clap::Args)]
@@ -134,19 +254,67 @@ async fn run(args: RunArgs) -> Result<()> {
             .build()?,
     );
     let ctl = ControlPlane::new(Arc::clone(&client), &args.control_plane, &args.token);
+    let state = Arc::new(GatewayState::new(args.from_control_plane));
 
-    let provider: Box<dyn ChatProvider> = if let Some(tok) = args.telegram.as_deref() {
-        Box::new(Telegram::new(tok.to_string()))
+    let provider: Box<dyn ChatProvider> = if args.from_control_plane {
+        let cfg = ctl.gateway_config().await?;
+        if !cfg.enabled {
+            bail!("Telegram integration is disabled in the control plane (enable it in the UI)");
+        }
+        if cfg.bot_token_unreadable {
+            bail!("control plane cannot decrypt the stored bot token (JWT secret changed) — re-enter it in the UI");
+        }
+        if cfg.bot_token.trim().is_empty() {
+            bail!("no Telegram bot token configured in the control plane (set it in the UI)");
+        }
+        tracing::info!(
+            "control-plane config loaded: {} admin chat id(s)",
+            cfg.admin_chat_ids.len()
+        );
+        state.apply(cfg);
+        let refresh_ctl = ctl.clone();
+        let refresh_state = Arc::clone(&state);
+        let secs = args.config_refresh_secs.max(1);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                match refresh_ctl.gateway_config().await {
+                    Ok(cfg) => {
+                        refresh_state.apply(cfg);
+                        tracing::info!("control-plane config refreshed");
+                    }
+                    Err(e) => tracing::warn!("control-plane config refresh failed: {e}"),
+                }
+            }
+        });
+        Box::new(Telegram::from_state(Arc::clone(&state)))
+    } else if let Some(tok) = args.telegram.as_deref() {
+        state.apply(GatewayRemoteConfig {
+            enabled: true,
+            bot_token: tok.to_string(),
+            api_base: std::env::var("AGENTGRID_TELEGRAM_API")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            admin_chat_ids: load_admins(),
+            bot_token_unreadable: false,
+        });
+        Box::new(Telegram::from_state(Arc::clone(&state)))
     } else {
-        tracing::warn!("no chat provider configured (only --telegram supported); nothing to do");
-        return Ok(());
+        bail!("pass --telegram <token> or --from-control-plane");
     };
     tracing::info!(
-        "gateway up: provider=telegram, control_plane={} (allowlist re-read per message)",
-        args.control_plane
+        "gateway up: provider=telegram, control_plane={}, config={}",
+        args.control_plane,
+        if args.from_control_plane {
+            "control-plane (hot reloaded)"
+        } else {
+            "local (--telegram / allowlist file)"
+        }
     );
     let conv: ConvState = Arc::new(Mutex::new(HashMap::new()));
-    provider.run(Arc::clone(&client), ctl, conv).await
+    provider
+        .run(Arc::clone(&client), ctl, conv, Arc::clone(&state))
+        .await
 }
 
 type ConvState = Arc<Mutex<HashMap<i64, String>>>;
@@ -161,7 +329,11 @@ type ConvState = Arc<Mutex<HashMap<i64, String>>>;
 struct ControlPlane {
     client: Arc<reqwest::Client>,
     base: String,
-    token: String,
+    token: Arc<RwLock<String>>,
+    /// When set, the token is re-read from this file on every request. The
+    /// control plane refreshes it periodically so a long-running gateway
+    /// never hits an expired 12 h JWT.
+    token_file: Option<PathBuf>,
 }
 
 /// Percent-encode a URL path segment. Ids used to be `format!`-ed into
@@ -187,21 +359,55 @@ impl ControlPlane {
         base: impl Into<String>,
         token: impl Into<String>,
     ) -> Self {
+        let token_file = std::env::var("AGENTGRID_GATEWAY_TOKEN_FILE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         Self {
             client,
             base: base.into(),
-            token: token.into(),
+            token: Arc::new(RwLock::new(token.into())),
+            token_file,
         }
+    }
+    fn current_token(&self) -> String {
+        if let Some(path) = &self.token_file {
+            if let Ok(s) = std::fs::read_to_string(path) {
+                let s = s.trim().to_string();
+                if !s.is_empty() {
+                    return s;
+                }
+            }
+        }
+        self.token.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
     fn get(&self, path: &str) -> reqwest::RequestBuilder {
         self.client
             .get(format!("{}{}", self.base, path))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.current_token())
     }
     fn post(&self, path: &str) -> reqwest::RequestBuilder {
         self.client
             .post(format!("{}{}", self.base, path))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.current_token())
+    }
+    fn put(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .put(format!("{}{}", self.base, path))
+            .bearer_auth(self.current_token())
+    }
+
+    /// Telegram settings configured in the web UI. `/client` is admin-only
+    /// and returns the bot token; the redacted settings GET does not.
+    async fn gateway_config(&self) -> Result<GatewayRemoteConfig> {
+        let v: serde_json::Value = self
+            .get("/v1/integrations/telegram/client")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(serde_json::from_value(v)?)
     }
 
     async fn nodes(&self) -> Result<String> {
@@ -366,10 +572,19 @@ impl ControlPlane {
         Ok(format!("{decision} {id}: {}", r.status()))
     }
 
-    async fn create_conversation(&self, adapter: &str, repository: &str) -> Result<String> {
+    async fn create_conversation(
+        &self,
+        adapter: &str,
+        repository: &str,
+        catalog_id: Option<i64>,
+    ) -> Result<String> {
         let r = self
             .post("/v1/conversations")
-            .json(&serde_json::json!({"adapter": adapter, "repository": repository}))
+            .json(&serde_json::json!({
+                "adapter": adapter,
+                "repository": repository,
+                "catalog_id": catalog_id,
+            }))
             .send()
             .await?;
         if !r.status().is_success() {
@@ -380,6 +595,211 @@ impl ControlPlane {
             .and_then(|x| x.as_str())
             .unwrap_or("?")
             .to_string())
+    }
+
+    /// Models whose functional probe succeeded — the only ones offered in chat.
+    async fn probe_ok_models(&self) -> Result<Vec<serde_json::Value>> {
+        let v: serde_json::Value = self
+            .get("/v1/model-catalog/probe-ok")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(v.get("items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn list_adapters(&self) -> Vec<String> {
+        let v: serde_json::Value = async {
+            self.get("/v1/nodes")
+                .send()
+                .await
+                .ok()?
+                .error_for_status().ok()?
+                .json().await.ok()
+        }
+        .await
+        .unwrap_or_default();
+        let mut out = Vec::new();
+        if let Some(nodes) = v.get("items").and_then(|x| x.as_array()) {
+            for node in nodes {
+                if let Some(adapters) = node.get("adapters").and_then(|a| a.as_array()) {
+                    for a in adapters.iter().filter_map(|x| x.as_str()) {
+                        if !out.iter().any(|seen| seen == a) {
+                            out.push(a.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    async fn list_repositories(&self) -> Result<Vec<serde_json::Value>> {
+        let v: serde_json::Value = self
+            .get("/v1/repositories")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(v.get("items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn project_selection(&self) -> String {
+        let v: serde_json::Value = async {
+            self.get("/v1/projects/selection")
+                .send()
+                .await
+                .ok()?
+                .json()
+                .await
+                .ok()
+        }
+        .await
+        .unwrap_or_default();
+        v.get("repository")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    async fn chat_project(&self, chat_id: i64) -> String {
+        let v: serde_json::Value = async {
+            self.get(&format!("/v1/projects/chat/{chat_id}"))
+                .send()
+                .await
+                .ok()?
+                .json()
+                .await
+                .ok()
+        }
+        .await
+        .unwrap_or_default();
+        v.get("repository")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    async fn set_chat_project(&self, chat_id: i64, repository: &str) -> Result<()> {
+        self.put(&format!("/v1/projects/chat/{chat_id}"))
+            .json(&serde_json::json!({"repository": repository}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn list_stt_models(&self) -> Vec<serde_json::Value> {
+        let v: serde_json::Value = async {
+            self.get("/v1/stt/models").send().await.ok()?.error_for_status().ok()?.json().await.ok()
+        }
+        .await
+        .unwrap_or_default();
+        v.get("items")
+            .and_then(|x| x.as_array())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn set_chat_stt(&self, chat_id: i64, model_id: i64) -> Result<()> {
+        self.put(&format!("/v1/stt/chat/{chat_id}"))
+            .json(&serde_json::json!({"model_id": model_id}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn setup_stt(&self) -> Result<String> {
+        let v: serde_json::Value = self
+            .post("/v1/stt/setup")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(v.get("model").and_then(|x| x.as_str()).unwrap_or("?").to_string())
+    }
+
+    async fn transcribe_voice(
+        &self,
+        chat_id: i64,
+        audio_b64: String,
+        filename: String,
+    ) -> Result<String> {
+        let v: serde_json::Value = self
+            .post("/v1/stt/transcribe")
+            .json(&serde_json::json!({
+                "chat_id": chat_id,
+                "audio_b64": audio_b64,
+                "filename": filename,
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(v.get("text").and_then(|x| x.as_str()).unwrap_or_default().to_string())
+    }
+
+    /// Install/configure only the adapter chosen in this chat.
+    async fn setup_adapter(&self, adapter: &str) -> Result<()> {
+        self.post("/v1/adapters/setup")
+            .json(&serde_json::json!({"adapters": [adapter], "install": true}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn add_repository(&self, name: &str, git_url: &str) -> Result<()> {
+        self.post("/v1/repositories")
+            .json(&serde_json::json!({
+                "name": name,
+                "git_url": git_url,
+                "default_branch": "main",
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn activate_model(&self, id: i64) -> Result<()> {
+        self.post(&format!("/v1/model-catalog/{id}/activate"))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn new_project(&self, name: &str) -> Result<()> {
+        self.post("/v1/projects/new")
+            .json(&serde_json::json!({"name": name}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn role_model(&self, role: &str) -> Result<Option<serde_json::Value>> {
+        let r = self
+            .get(&format!("/v1/model-catalog/role/{}", enc(role)))
+            .send()
+            .await?;
+        if r.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let v: serde_json::Value = r.error_for_status()?.json().await?;
+        Ok(Some(v))
     }
 
     async fn append_message(&self, conv_id: &str, content: &str) -> Result<String> {
@@ -434,6 +854,7 @@ impl ControlPlane {
             let arr = events.as_array().cloned().unwrap_or_default();
             let mut answer: Option<String> = None;
             let mut last_log = String::new();
+            let mut first_meaningful_log = String::new();
             for e in arr.iter() {
                 last_seq = last_seq.max(e.get("sequence").and_then(|v| v.as_i64()).unwrap_or(0));
                 let ty = e.get("type").and_then(|v| v.as_str()).unwrap_or("?");
@@ -457,13 +878,24 @@ impl ControlPlane {
                         })
                     }
                     "error" => answer = Some(format!("error: {text}")),
-                    "log" | "stdout" => last_log = text,
+                    "log" | "stdout" => {
+                        last_log = text.clone();
+                        if first_meaningful_log.is_empty()
+                            && !text.starts_with("{\"kind\"")
+                            && !text.starts_with("verification:")
+                            && !text.starts_with("adapter-opencode: safe mode")
+                        {
+                            first_meaningful_log = text;
+                        }
+                    }
                     _ => {}
                 }
             }
             if matches!(st, "succeeded" | "failed" | "cancelled") {
                 break Ok(answer.unwrap_or_else(|| {
-                    if !last_log.is_empty() {
+                    if !first_meaningful_log.is_empty() {
+                        first_meaningful_log
+                    } else if !last_log.is_empty() {
                         last_log
                     } else {
                         format!("task {task_id} {st}")
@@ -488,14 +920,305 @@ trait ChatProvider: Send + 'static {
         client: Arc<reqwest::Client>,
         ctl: ControlPlane,
         conv: ConvState,
+        state: Arc<GatewayState>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 }
 
-fn allowed(chat_id: i64) -> bool {
-    load_admins().contains(&chat_id)
+fn allowed(chat_id: i64, state: &GatewayState) -> bool {
+    state.admins().contains(&chat_id)
 }
 
-async fn dispatch(ctl: &ControlPlane, text: &str, chat_id: i64, conv: &ConvState) -> String {
+fn format_model_list(models: &[serde_json::Value]) -> String {
+    if models.is_empty() {
+        return "no probe-verified models in the catalog yet (run Check now first)".into();
+    }
+    let mut out = String::from("probe-verified models:\n");
+    for m in models.iter().take(60) {
+        out.push_str(&format!(
+            "  #{} {}/{} [{}]\n",
+            m.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+            m.get("provider").and_then(|v| v.as_str()).unwrap_or("?"),
+            m.get("model").and_then(|v| v.as_str()).unwrap_or("?"),
+            m.get("tier").and_then(|v| v.as_str()).unwrap_or("?"),
+        ));
+    }
+    out.push_str("use /model <id> to pick one for this chat, then /new [repo]");
+    out
+}
+
+/// A catalog provider name is not an adapter id. Map the common ones to the
+/// adapter that can speak their OpenAI-compatible API; everything else falls
+/// back to opencode (the generic OpenAI-compatible adapter).
+fn adapter_for_provider(provider: &str) -> String {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "anthropic" => "claude".into(),
+        "claude" | "codex" | "aider" | "pi" | "mock" | "opencode" => provider.to_lowercase(),
+        _ => "opencode".into(),
+    }
+}
+
+/// Resolve the model/adapter choice and start (or rebind) a chat conversation
+/// in a given repository. All chat work then goes to that single project.
+async fn start_chat(
+    ctl: &ControlPlane,
+    state: &GatewayState,
+    chat_id: i64,
+    conv: &ConvState,
+    repository: &str,
+    explicit_adapter: Option<String>,
+) -> Result<String> {
+    let chosen = state.chat_model(chat_id);
+    let (adapter, catalog_id) = if let Some(adapter) = explicit_adapter {
+        (adapter, chosen)
+    } else if let Some(id) = chosen {
+        let models = ctl.probe_ok_models().await.unwrap_or_default();
+        let found = models
+            .iter()
+            .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id));
+        if found.is_none() {
+            state.clear_chat_model(chat_id);
+            anyhow::bail!(
+                "chat model #{id} is no longer probe-verified; pick another with /model <id>"
+            );
+        }
+        let provider = found
+            .and_then(|m| m.get("provider").and_then(|v| v.as_str()))
+            .unwrap_or("");
+        (adapter_for_provider(provider), Some(id))
+    } else {
+        match ctl.role_model("front").await {
+            Ok(Some(m)) => {
+                // The input/front role defaults to the `dsh` (deepseek harness)
+                // adapter alias; override with AGENTGRID_GATEWAY_FRONT_ADAPTER.
+                let adapter = std::env::var("AGENTGRID_GATEWAY_FRONT_ADAPTER")
+                    .unwrap_or_else(|_| "dsh".to_string());
+                (adapter, m.get("id").and_then(|v| v.as_i64()))
+            }
+            _ => {
+                if state.from_cp {
+                    anyhow::bail!(
+                        "no probe-verified front model selected. Use /model <id> (see /models) or set Input/front model in the UI."
+                    );
+                }
+                (
+                    std::env::var("AGENTGRID_GATEWAY_CHAT_ADAPTER")
+                        .unwrap_or_else(|_| "mock".to_string()),
+                    None,
+                )
+            }
+        }
+    };
+    let id = ctl
+        .create_conversation(&adapter, repository, catalog_id)
+        .await?;
+    conv.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(chat_id, id.clone());
+    let model_note = catalog_id
+        .map(|c| format!(", catalog model #{c}"))
+        .unwrap_or_default();
+    Ok(format!(
+        "conversation {id} created (adapter={adapter}{model_note}, project='{repository}')\nsend messages, I'll route them to an agent on a node and reply."
+    ))
+}
+
+fn numbered(items: &[String]) -> String {
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| format!("  {}. {}\n", i + 1, item))
+        .collect()
+}
+
+/// Interactive `/new` wizard: a plain-text reply becomes the adapter/project
+/// choice instead of being sent to a running agent.
+async fn handle_pending_new(
+    ctl: &ControlPlane,
+    text: &str,
+    chat_id: i64,
+    conv: &ConvState,
+    state: &GatewayState,
+) -> Option<String> {
+    let pending = state.pending_new(chat_id)?;
+    let answer = text.trim();
+    let pick = |items: &[String]| -> Option<String> {
+        if let Ok(n) = answer.parse::<usize>() {
+            if n >= 1 && n <= items.len() {
+                return Some(items[n - 1].clone());
+            }
+        }
+        items
+            .iter()
+            .find(|item| item.eq_ignore_ascii_case(answer))
+            .cloned()
+    };
+    match pending.step {
+        NewStep::Adapter => {
+            let Some(adapter) = pick(&pending.adapters) else {
+                return Some(format!(
+                    "pick an adapter by number or name:\n{}",
+                    numbered(&pending.adapters)
+                ));
+            };
+            let mut projects: Vec<String> = ctl
+                .list_repositories()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|r| r.get("name").and_then(|v| v.as_str()).map(str::to_string))
+                .collect();
+            projects.push("(no project)".into());
+            projects.push("(new project)".into());
+            projects.push("(from GitHub URL)".into());
+            state.set_pending_new(
+                chat_id,
+                PendingNew {
+                    step: NewStep::Project,
+                    adapters: pending.adapters,
+                    projects: projects.clone(),
+                    adapter: Some(adapter.clone()),
+                },
+            );
+            Some(format!(
+                "adapter={adapter}. pick a project:\n{}/cancel to abort",
+                numbered(&projects)
+            ))
+        }
+        NewStep::Project => {
+            let Some(chosen) = pick(&pending.projects) else {
+                return Some(format!(
+                    "pick a project by number or name:\n{}",
+                    numbered(&pending.projects)
+                ));
+            };
+            if chosen == "(from GitHub URL)" {
+                state.set_pending_new(
+                    chat_id,
+                    PendingNew {
+                        step: NewStep::GitHubUrl,
+                        adapters: pending.adapters,
+                        projects: pending.projects,
+                        adapter: pending.adapter,
+                    },
+                );
+                return Some(
+                    "send a GitHub URL (https://github.com/owner/repo or owner/repo), or /cancel"
+                        .into(),
+                );
+            }
+            if chosen == "(new project)" {
+                state.set_pending_new(
+                    chat_id,
+                    PendingNew {
+                        step: NewStep::ProjectName,
+                        adapters: pending.adapters,
+                        projects: pending.projects,
+                        adapter: pending.adapter,
+                    },
+                );
+                return Some(
+                    "send a name for the new project (letters, digits, dash/underscore), or /cancel"
+                        .into(),
+                );
+            }
+            let repo = if chosen == "(no project)" {
+                String::new()
+            } else {
+                chosen
+            };
+            state.clear_pending_new(chat_id);
+            let adapter = pending.adapter.unwrap_or_else(|| "opencode".into());
+            let _ = ctl.setup_adapter(&adapter).await;
+            match start_chat(ctl, state, chat_id, conv, &repo, Some(adapter)).await {
+                Ok(reply) => Some(reply),
+                Err(e) => Some(format!("{e:#}")),
+            }
+        }
+        NewStep::GitHubUrl => {
+            let raw = answer.trim().trim_end_matches('/');
+            let url = if let Some(rest) = raw.strip_prefix("https://github.com/") {
+                format!("https://github.com/{rest}")
+            } else if let Some(rest) = raw.strip_prefix("http://github.com/") {
+                format!("https://github.com/{rest}")
+            } else if raw.split('/').count() == 2
+                && raw
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+            {
+                format!("https://github.com/{raw}")
+            } else {
+                return Some(
+                    "send https://github.com/owner/repo (or owner/repo), or /cancel".into(),
+                );
+            };
+            let name = url
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .trim_end_matches(".git")
+                .to_string();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                return Some("cannot derive a project name from that URL".into());
+            }
+            let registered = ctl.add_repository(&name, &url).await.is_ok()
+                || ctl
+                    .list_repositories()
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|r| r.get("name").and_then(|v| v.as_str()) == Some(&name));
+            if !registered {
+                return Some(format!("cannot register GitHub repo '{url}'"));
+            }
+            let _ = ctl.set_chat_project(chat_id, &name).await;
+            state.clear_pending_new(chat_id);
+            let adapter = pending.adapter.unwrap_or_else(|| "opencode".into());
+            let _ = ctl.setup_adapter(&adapter).await;
+            match start_chat(ctl, state, chat_id, conv, &name, Some(adapter)).await {
+                Ok(reply) => Some(format!("GitHub project '{name}' → {url}\n{reply}")),
+                Err(e) => Some(format!("GitHub project '{name}' registered, but chat start failed: {e:#}")),
+            }
+        }
+        NewStep::ProjectName => {
+            let name = answer.trim();
+            if !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            {
+                return Some("invalid project name; use letters, digits, dash/underscore".into());
+            }
+            if let Err(e) = ctl.new_project(name).await {
+                return Some(format!("create project failed: {e}"));
+            }
+            let _ = ctl.set_chat_project(chat_id, name).await;
+            state.clear_pending_new(chat_id);
+            let adapter = pending.adapter.unwrap_or_else(|| "opencode".into());
+            let _ = ctl.setup_adapter(&adapter).await;
+            match start_chat(ctl, state, chat_id, conv, name, Some(adapter)).await {
+                Ok(reply) => Some(format!("project '{name}' created.\n{reply}")),
+                Err(e) => Some(format!("project '{name}' created, but chat start failed: {e:#}")),
+            }
+        }
+    }
+}
+
+async fn dispatch(
+    ctl: &ControlPlane,
+    text: &str,
+    chat_id: i64,
+    conv: &ConvState,
+    state: &GatewayState,
+) -> String {
+    // A pending `/new` wizard consumes plain-text replies before anything else.
+    if !text.trim_start().starts_with('/') {
+        if let Some(reply) = handle_pending_new(ctl, text, chat_id, conv, state).await {
+            return reply;
+        }
+    }
     let mut parts = text.split_whitespace();
     let cmd = parts.next().unwrap_or("");
     // strip an optional leading bot mention like "/nodes@botname"
@@ -503,21 +1226,177 @@ async fn dispatch(ctl: &ControlPlane, text: &str, chat_id: i64, conv: &ConvState
     match cmd {
         "help" | "start" => HELP.to_string(),
         "new" => {
-            let adapter = parts.next().map(|s| s.to_string());
-            let repository = parts.next().map(|s| s.to_string()).unwrap_or_default();
-            match adapter {
-                Some(adapter) => match ctl.create_conversation(&adapter, &repository).await {
-                    Ok(id) => {
-                        conv.lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(chat_id, id.clone());
-                        format!("conversation {id} created (adapter={adapter}, repo='{repository}')\nsend messages, I'll route them to an agent on a node and reply.")
+            let explicit_adapter = parts.next().map(|s| s.to_string());
+            let explicit_repo = parts.next().map(|s| s.to_string());
+            if explicit_adapter.is_none() {
+                let adapters = ctl.list_adapters().await;
+                if adapters.is_empty() {
+                    return "no adapters are online on any node yet".into();
+                }
+                state.set_pending_new(
+                    chat_id,
+                    PendingNew {
+                        step: NewStep::Adapter,
+                        adapters: adapters.clone(),
+                        projects: Vec::new(),
+                        adapter: None,
+                    },
+                );
+                return format!(
+                    "pick an adapter by number or name:\n{}/cancel to abort",
+                    numbered(&adapters)
+                );
+            }
+            let repository = match explicit_repo {
+                Some(r) => r,
+                None => {
+                    let chat = ctl.chat_project(chat_id).await;
+                    if chat.is_empty() {
+                        ctl.project_selection().await
+                    } else {
+                        chat
                     }
-                    Err(e) => format!("create conversation failed: {e}"),
-                },
-                None => "usage: /new <adapter> [repository]".into(),
+                }
+            };
+            if let Some(adapter) = &explicit_adapter {
+                let _ = ctl.setup_adapter(adapter).await;
+            }
+            match start_chat(ctl, state, chat_id, conv, &repository, explicit_adapter).await {
+                Ok(reply) => reply,
+                Err(e) => format!("{e:#}"),
             }
         }
+        "stt" => match parts.next() {
+            Some(what) if what == "setup" => match ctl.setup_stt().await {
+                Ok(model) => format!("STT model '{model}' install job sent to the node"),
+                Err(e) => format!("STT setup failed: {e}"),
+            },
+            Some(id) => match id.parse::<i64>() {
+                Ok(wanted) => match ctl.set_chat_stt(chat_id, wanted).await {
+                    Ok(()) => format!("voice transcription model #{wanted} selected for this chat (/stt setup installs it on the node)"),
+                    Err(e) => format!("select STT model failed: {e}"),
+                },
+                Err(_) => "usage: /stt [id|setup|list]".into(),
+            },
+            None => {
+                let models = ctl.list_stt_models().await;
+                if models.is_empty() {
+                    "no local STT models in the catalog".into()
+                } else {
+                    let mut out = String::from("local STT models:\n");
+                    for m in models.iter().take(40) {
+                        out.push_str(&format!(
+                            "  #{} {} — {} [{}]\n",
+                            m.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                            m.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                            m.get("hf_id").and_then(|v| v.as_str()).unwrap_or("?"),
+                            m.get("engine").and_then(|v| v.as_str()).unwrap_or("?"),
+                        ));
+                    }
+                    out.push_str("/stt <id> selects; /stt setup installs on the node");
+                    out
+                }
+            }
+        },
+        "projects" => {
+            let repos = ctl.list_repositories().await.unwrap_or_default();
+            let current = ctl.chat_project(chat_id).await;
+            let global = ctl.project_selection().await;
+            if repos.is_empty() {
+                "no registered projects. Create one with /project new <name>".into()
+            } else {
+                let mut out = format!(
+                    "projects (chat: {}, global: {}):\n",
+                    if current.is_empty() { "-" } else { &current },
+                    if global.is_empty() { "-" } else { &global }
+                );
+                for r in repos.iter().take(60) {
+                    out.push_str(&format!(
+                        "  {} -> {}\n",
+                        r.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                        r.get("git_url").and_then(|v| v.as_str()).unwrap_or("")
+                    ));
+                }
+                out.push_str("/project <name> selects for this chat; /project new <name> creates one");
+                out
+            }
+        }
+        "project" => match parts.next() {
+            Some(kind) if kind == "new" => match parts.next() {
+                Some(name) => match ctl.new_project(name).await {
+                    Ok(()) => {
+                        let _ = ctl.set_chat_project(chat_id, name).await;
+                        match start_chat(ctl, state, chat_id, conv, name, None).await {
+                            Ok(reply) => format!("project '{name}' created.\n{reply}"),
+                            Err(e) => format!("project '{name}' created, but chat start failed: {e:#}"),
+                        }
+                    }
+                    Err(e) => format!("create project failed: {e}"),
+                },
+                None => "usage: /project new <name>".into(),
+            },
+            Some(name) => {
+                let repos = ctl.list_repositories().await.unwrap_or_default();
+                let known = repos
+                    .iter()
+                    .any(|r| r.get("name").and_then(|v| v.as_str()) == Some(name));
+                if !known {
+                    format!("unknown project '{name}' (see /projects)")
+                } else {
+                    match ctl.set_chat_project(chat_id, name).await {
+                        Ok(()) => match start_chat(ctl, state, chat_id, conv, name, None).await {
+                            Ok(reply) => format!("project '{name}' selected.\n{reply}"),
+                            Err(e) => format!("project '{name}' selected, but chat start failed: {e:#}"),
+                        },
+                        Err(e) => format!("set project failed: {e}"),
+                    }
+                }
+            }
+            None => {
+                let current = ctl.chat_project(chat_id).await;
+                let global = ctl.project_selection().await;
+                format!(
+                    "chat project: {}\nglobal default: {}\n/projects lists all; /project <name> selects; /project new <name> creates",
+                    if current.is_empty() { "-" } else { &current },
+                    if global.is_empty() { "-" } else { &global }
+                )
+            }
+        },
+        "models" => format_model_list(&ctl.probe_ok_models().await.unwrap_or_default()),
+        "model" => match parts.next() {
+            Some(id) => match id.parse::<i64>() {
+                Ok(wanted) => {
+                    let models = ctl.probe_ok_models().await.unwrap_or_default();
+                    let found = models
+                        .iter()
+                        .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(wanted));
+                    match found {
+                        Some(m) => {
+                            let _ = ctl.activate_model(wanted).await;
+                            state.set_chat_model(chat_id, wanted);
+                            format!(
+                                "chat model set to #{} {}/{}; /new will use it",
+                                wanted,
+                                m.get("provider").and_then(|v| v.as_str()).unwrap_or("?"),
+                                m.get("model").and_then(|v| v.as_str()).unwrap_or("?")
+                            )
+                        }
+                        None => format!("model #{wanted} is not in the probe-verified catalog (/models)"),
+                    }
+                }
+                Err(_) => "usage: /model <catalog-id> (see /models)".into(),
+            },
+            None => {
+                let current = state
+                    .chat_model(chat_id)
+                    .map(|id| format!("current chat model: #{id}\n"))
+                    .unwrap_or_default();
+                format!(
+                    "{current}{}",
+                    format_model_list(&ctl.probe_ok_models().await.unwrap_or_default())
+                )
+            }
+        },
         "nodes" => ctl.nodes().await.unwrap_or_else(|e| e.to_string()),
         "tasks" => ctl.tasks().await.unwrap_or_else(|e| e.to_string()),
         "approvals" => ctl.approvals().await.unwrap_or_else(|e| e.to_string()),
@@ -541,7 +1420,14 @@ async fn dispatch(ctl: &ControlPlane, text: &str, chat_id: i64, conv: &ConvState
         },
         "cancel" => match parts.next() {
             Some(id) => ctl.cancel(id).await.unwrap_or_else(|e| e.to_string()),
-            None => "usage: /cancel <task-id>".into(),
+            None => {
+                if state.pending_new(chat_id).is_some() {
+                    state.clear_pending_new(chat_id);
+                    "new conversation wizard cancelled".into()
+                } else {
+                    "usage: /cancel <task-id>".into()
+                }
+            }
         },
         "logs" => match parts.next() {
             Some(id) => ctl.logs(id).await.unwrap_or_else(|e| e.to_string()),
@@ -605,7 +1491,7 @@ create one with:\n  /new <adapter> [repository]\n\
     }
 }
 
-const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new <adapter> [repo]. /start and /whoami are open (they show your chat id + the host-side approval command).";
+const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /projects /project [new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. /start and /whoami are open (they show your chat id + the host-side approval command).";
 
 // ---- formatting ----
 
@@ -746,33 +1632,69 @@ fn approvals_keyboard(v: &serde_json::Value) -> serde_json::Value {
 // ---- Telegram provider (raw Bot API over reqwest, no chat crate) ----
 
 struct Telegram {
-    token: String,
+    state: Arc<GatewayState>,
     offset: std::sync::atomic::AtomicI64,
 }
 
 impl Telegram {
-    fn new(token: String) -> Self {
+    fn from_state(state: Arc<GatewayState>) -> Self {
         Self {
-            token,
+            state,
             offset: std::sync::atomic::AtomicI64::new(0),
         }
     }
-    /// Bot API base. Defaults to the public api.telegram.org; the env
-    /// override points the gateway at a local Bot API server (or the e2e
-    /// mock) without code changes.
-    fn api_base() -> String {
-        std::env::var("AGENTGRID_TELEGRAM_API")
-            .ok()
+    /// Bot API base. A control-plane config value (set in the UI) wins; the
+    /// env override is the fallback for local Bot API servers / the e2e mock.
+    fn api_base(&self) -> String {
+        self.state
+            .config()
+            .api_base
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("AGENTGRID_TELEGRAM_API")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_else(|| "https://api.telegram.org".to_string())
     }
     fn url(&self, method: &str) -> String {
-        format!("{}/bot{}/{}", Self::api_base(), self.token, method)
+        format!("{}/bot{}/{}", self.api_base(), self.state.config().bot_token, method)
     }
-    /// Redact the bot token from error text before logging: reqwest errors
-    /// include the request URL, which contains the token.
+    /// Redact the (possibly rotated) bot token from error text before logging:
+    /// reqwest errors include the request URL, which contains the token.
+    async fn voice_file(
+        &self,
+        client: &reqwest::Client,
+        file_id: &str,
+    ) -> Result<(Vec<u8>, String)> {
+        let token = self.state.config().bot_token;
+        let info: serde_json::Value = client
+            .get(format!("{}/bot{token}/getFile", self.api_base()))
+            .query(&serde_json::json!({"file_id": file_id}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let path = info
+            .get("result")
+            .and_then(|r| r.get("file_path"))
+            .and_then(|p| p.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Telegram getFile returned no file_path"))?;
+        let bytes = client
+            .get(format!("{}/file/bot{token}/{path}", self.api_base()))
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let name = path.rsplit('/').next().unwrap_or("voice.ogg").to_string();
+        Ok((bytes.to_vec(), name))
+    }
+
     fn scrub(&self, e: &impl std::fmt::Display) -> String {
-        e.to_string().replace(&self.token, "[REDACTED]")
+        e.to_string()
+            .replace(&self.state.config().bot_token, "[REDACTED]")
     }
 }
 
@@ -782,10 +1704,16 @@ impl ChatProvider for Telegram {
         client: Arc<reqwest::Client>,
         ctl: ControlPlane,
         conv: ConvState,
+        state: Arc<GatewayState>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
         let tg = self;
         Box::pin(async move {
             loop {
+                if !state.config().enabled {
+                    tracing::warn!("telegram integration disabled in control plane; idling");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
                 let offset = tg.offset.load(std::sync::atomic::Ordering::Relaxed);
                 let resp: serde_json::Value = match client
                     .post(tg.url("getUpdates"))
@@ -836,7 +1764,7 @@ impl ChatProvider for Telegram {
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
-                        if !allowed(from_chat) {
+                        if !allowed(from_chat, &state) {
                             tracing::info!("ignoring callback from {from_chat} (not in allowlist)");
                             continue;
                         }
@@ -886,11 +1814,34 @@ impl ChatProvider for Telegram {
                         .and_then(|c| c.get("id"))
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
-                    let text = msg
+                    let mut text = msg
                         .get("text")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    if text.trim().is_empty() {
+                        if let Some(voice) = msg.get("voice") {
+                            let file_id = voice
+                                .get("file_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !file_id.is_empty() && allowed(chat_id, &state) {
+                                tracing::info!("tg {chat_id}: voice message, transcribing on node");
+                                text = match tg.voice_file(&client, &file_id).await {
+                                    Ok((bytes, name)) => {
+                                        let b64 = base64::engine::general_purpose::STANDARD
+                                            .encode(&bytes);
+                                        match ctl.transcribe_voice(chat_id, b64, name).await {
+                                            Ok(t) => t,
+                                            Err(e) => format!("transcription failed: {e}"),
+                                        }
+                                    }
+                                    Err(e) => format!("voice download failed: {}", tg.scrub(&e)),
+                                };
+                            }
+                        }
+                    }
                     if text.trim().is_empty() {
                         continue;
                     }
@@ -909,13 +1860,18 @@ impl ChatProvider for Telegram {
                         .trim_start_matches('/');
                     if matches!(cmd_only, "start" | "whoami") {
                         tracing::info!("tg {chat_id}: open command {cmd_only}");
-                        let reply = format!(
-                            "your chat id is {chat_id}\n\
-to drive the gateway, run on this host:\n\
-  agentgrid-gateway allow {chat_id}\n\
-then send /nodes\n\
-(this confirms you have shell access to the host where the gateway runs)"
-                        );
+                        let how = if state.from_cp {
+                            format!(
+                                "ask an admin to add chat id {chat_id} in the control plane UI:\n\
+                                   Integrations -> Telegram -> Admin chat ids"
+                            )
+                        } else {
+                            format!(
+                                "on this host, run:\n  agentgrid-gateway allow {chat_id}\n\
+                                 (this confirms you have shell access to the gateway host)"
+                            )
+                        };
+                        let reply = format!("your chat id is {chat_id}\n{how}\nthen send /nodes");
                         let _ = client
                             .post(tg.url("sendMessage"))
                             .json(&serde_json::json!({"chat_id": chat_id, "text": reply}))
@@ -923,7 +1879,7 @@ then send /nodes\n\
                             .await;
                         continue;
                     }
-                    if !allowed(chat_id) {
+                    if !allowed(chat_id, &state) {
                         tracing::info!("ignoring chat {chat_id} (not in allowlist)");
                         continue;
                     }
@@ -946,8 +1902,9 @@ then send /nodes\n\
                         .unwrap_or("")
                         .trim_start_matches('/')
                         == "approvals";
+                    let state2 = Arc::clone(&state);
                     tokio::spawn(async move {
-                        let reply = dispatch(&ctl2, &text, chat_id, &conv2).await;
+                        let reply = dispatch(&ctl2, &text, chat_id, &conv2, &state2).await;
                         let mut body = serde_json::json!({"chat_id": chat_id, "text": reply});
                         // Attach the Allow/Deny inline keyboard to the
                         // /approvals listing (data fetched a second time —
@@ -1083,5 +2040,50 @@ mod tests {
         assert!(s.contains("c [collector] running"));
         let empty = fmt_run_summary("wfr-2", "pending", &serde_json::json!({}));
         assert!(empty.contains("(no steps yet)"));
+    }
+
+    #[test]
+    fn remote_config_tolerates_missing_fields() {
+        let cfg: GatewayRemoteConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "bot_token": "123:abc",
+            "admin_chat_ids": [42]
+        }))
+        .unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(cfg.bot_token, "123:abc");
+        assert_eq!(cfg.admin_chat_ids, vec![42]);
+        assert_eq!(cfg.api_base, None);
+    }
+
+    #[test]
+    fn cp_state_supplies_admins_and_token_hot_swap() {
+        let state = Arc::new(GatewayState::new(true));
+        state.apply(GatewayRemoteConfig {
+            enabled: true,
+            bot_token: "first:token".into(),
+            api_base: Some("https://bot.example".into()),
+            admin_chat_ids: vec![7],
+            bot_token_unreadable: false,
+        });
+        assert!(allowed(7, &state));
+        assert!(!allowed(8, &state));
+        let tg = Telegram::from_state(Arc::clone(&state));
+        assert_eq!(
+            tg.url("getUpdates"),
+            "https://bot.example/botfirst:token/getUpdates"
+        );
+        assert_eq!(tg.scrub(&"http://first:token/failed"), "http://[REDACTED]/failed");
+
+        state.apply(GatewayRemoteConfig {
+            enabled: false,
+            bot_token: "second:token".into(),
+            api_base: None,
+            admin_chat_ids: vec![9],
+            bot_token_unreadable: false,
+        });
+        assert!(allowed(9, &state));
+        assert!(!allowed(7, &state));
+        assert_eq!(tg.scrub(&"second:token failed"), "[REDACTED] failed");
     }
 }

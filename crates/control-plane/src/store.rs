@@ -104,6 +104,8 @@ mod ha;
 pub use ha::ApplyOutcome;
 mod learnings;
 mod maintenance;
+#[path = "store/internal/model_catalog.rs"]
+pub(crate) mod model_catalog;
 // Plan 6.7: pure zstd-compression decision (routes tests prove the 30%
 // floor + round-trip without touching the store internals) and the opened
 // streaming-artifact handle the download handlers consume.
@@ -116,13 +118,19 @@ mod nodes;
 pub(crate) mod opencode_profiles;
 #[path = "store/internal/profiles.rs"]
 mod profiles;
+#[path = "store/internal/projects.rs"]
+mod projects;
 #[path = "store/internal/proxies.rs"]
 mod proxies;
 mod repositories;
 mod scheduler;
 mod shared_context;
+#[path = "store/internal/stt.rs"]
+pub(crate) mod stt;
 #[path = "store/internal/skills.rs"]
 mod skills;
+#[path = "store/internal/telegram_integration.rs"]
+pub(crate) mod telegram_integration;
 mod tasks;
 mod users;
 mod workflows;

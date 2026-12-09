@@ -515,6 +515,21 @@ async fn handle_client_msg(state: &Arc<AppState>, node_id: &str, msg: NodeWsMsg)
         NodeWsMsg::Heartbeat { .. } => {
             state.assignment_notify.notify_waiters();
         }
+        NodeWsMsg::SttResult {
+            job_id,
+            text,
+            error,
+        } => {
+            if let Some(sender) = state.stt_jobs.lock().await.remove(&job_id) {
+                let answer = match error {
+                    Some(e) => Err(e),
+                    None => Ok(text),
+                };
+                let _ = sender.send(answer);
+            } else {
+                tracing::warn!(node_id, job_id = %job_id, "stt result with no waiting caller");
+            }
+        }
         // A tag this build does not know (a newer node, or a typo). Logged by
         // name rather than folded into the generic arm below, so a protocol
         // mismatch is diagnosable instead of looking like a direction error.

@@ -33,12 +33,39 @@ pub async fn create_conversation(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateConversationRequest>,
 ) -> (StatusCode, Json<Conversation>) {
+    if let Some(id) = req.catalog_id {
+        let usable = state
+            .store
+            .model_catalog_entry(id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.tier == "free" && e.enabled && e.probe_status == "ok");
+        if !usable {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(Conversation {
+                    id: String::new(),
+                    adapter: String::new(),
+                    repository: String::new(),
+                    created_at: String::new(),
+                }),
+            );
+        }
+    }
     match state
         .store
         .create_conversation(&req.adapter, &req.repository)
         .await
     {
-        Ok(c) => (StatusCode::CREATED, Json(c)),
+        Ok(c) => {
+            if let Some(id) = req.catalog_id {
+                if let Err(e) = state.store.set_conversation_catalog(&c.id, id).await {
+                    tracing::warn!("bind conversation model failed: {e}");
+                }
+            }
+            (StatusCode::CREATED, Json(c))
+        }
         Err(e) => {
             tracing::error!("create_conversation failed: {e}");
             (
@@ -123,10 +150,20 @@ pub async fn append_conversation_message(
             tracing::warn!("last_conversation_acp_session failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    let task_req = CreateTaskRequest {
+    let mut task_req = CreateTaskRequest {
         parent_acp_session_id,
         ..CreateTaskRequest::new(prompt, conv.repository.clone(), conv.adapter.clone())
     };
+    // A Telegram/UI-chosen catalog model wins over the global worker default.
+    if let Ok(Some(catalog_id)) = state.store.conversation_catalog(&id).await {
+        if let Ok(Some(entry)) = state.store.model_catalog_entry(catalog_id).await {
+            if entry.probe_status == "ok" && entry.enabled {
+                if let Err(e) = state.store.apply_catalog_entry(&entry, &mut task_req).await {
+                    tracing::warn!("apply conversation model failed: {e}");
+                }
+            }
+        }
+    }
     // Audit X-C6: persist the user turn FIRST, then create the task, then
     // link the two. The old order (create_task → append) meant a failed
     // message INSERT left a live task running on a turn that was never

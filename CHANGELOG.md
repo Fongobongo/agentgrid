@@ -4,6 +4,82 @@
 
 ### Added
 
+- **Telegram gateway configuration in the web UI.** `#/telegram` (Platform →
+  Telegram) stores the bot token, Bot API base, enable flag and admin chat ids
+  in the control plane. New admin-only endpoints `GET/PUT
+  /v1/integrations/telegram` (redacted view) and `GET
+  /v1/integrations/telegram/client` (full config for the gateway) back the
+  page. `agentgrid-gateway run --from-control-plane` reads the token and
+  allowlist from CP and re-reads them every `--config-refresh-secs` (30 by
+  default), so a UI edit takes effect without a gateway restart. The token is
+  encrypted at rest with AES-256-GCM under a key derived from
+  `AGENTGRID_JWT_SECRET` (`v1.` prefix; legacy plaintext rows stay readable
+  until the next save). Rotating the JWT secret requires re-entering the token.
+  The legacy
+  `--telegram` + `agentgrid-gateway allow <id>` flow is unchanged.
+- **UI-managed gateway process.** The Telegram page now has Start/Stop
+  buttons backed by `POST /v1/integrations/telegram/start|stop` and status/log
+  views via `GET .../status|logs`. CP spawns the sibling `agentgrid-gateway`
+  binary with `--from-control-plane` and a freshly minted admin JWT, sets
+  `PR_SET_PDEATHSIG` on Unix so the child cannot be orphaned, and can
+  autostart it at boot on the HA leader (`autostart` setting,
+  migration 0111). Paths are overridable with `AGENTGRID_GATEWAY_BIN`,
+  `AGENTGRID_GATEWAY_LOG`, `AGENTGRID_GATEWAY_SERVER`.
+- **Two-tier model catalog.** `#/model-catalog` (Platform → Model catalog)
+  stores paid and free entries with provider, address, write-only token and
+  model id. `GET/POST /v1/model-catalog`, `PUT/DELETE
+  /v1/model-catalog/{id}` and `PUT /v1/model-catalog/selection` (all admin)
+  back the page. Any entry can be chosen as the input/front model, brain, or
+  worker default; explicit per-run choices still win. Tokens are encrypted
+  at rest under the JWT secret (separate AAD from the Telegram token) and
+  projected into the sealed adapter-env channel for node delivery; the model
+  and base URL become per-task overrides in migration 0112.
+- **Free-model availability checker and daily scheduler.** Migration 0113
+  adds health columns to catalog entries plus discovery and check-run tables.
+  A daily HA-leader job (default 86400 s,
+  `AGENTGRID_MODEL_CHECK_INTERVAL_SECS`) probes each enabled free entry via
+  `GET {base_url}/models`; a successful answer missing the model retires it
+  with a reason/date, transport failures only record an error, and previously
+  unseen upstream models enter a review queue. Admin endpoints: `POST
+  /v1/model-catalog/check`, `GET /v1/model-catalog/check/status`,
+  `POST /v1/model-catalog/discovered/{id}/add`, `DELETE
+  /v1/model-catalog/discovered/{id}`, `POST /v1/model-catalog/{id}/reactivate`.
+- **Functional model probe and per-tier check toggles.** Migration 0114
+  adds `probe_status`/`probe_error`/`probe_latency_ms`/`probed_at` to catalog
+  entries and a `model_catalog_check_settings` singleton (`check_free` on by
+  default, `check_paid` off, `probe_daily` on). The daily job now honours
+  these per-tier switches; `POST /v1/model-catalog/probe` runs a manual
+  `chat/completions` smoke test with bounded concurrency (8) and records
+  results, while paid entries stay out of the daily pass unless enabled.
+- **Three-strike retirement and `dsh` front adapter.** Migration 0117 adds
+  `probe_failures`; a model is removed from the lists only after three
+  consecutive failed daily checks/probes, and a successful check resets the
+  counter. Manual `POST /probe` never retires. The front/input role now uses
+  the `dsh` adapter alias (deepseek harness, runs the opencode-compatible
+  adapter) by default, overridable with `AGENTGRID_GATEWAY_FRONT_ADAPTER`.
+- **Local speech-to-text for Telegram voice.** Migration 0118 adds an STT
+  catalog (Handy-style presets plus `ai-sage/GigaAM-v4`), global/per-chat
+  selection, and `GET/POST /v1/stt/models`, `GET/PUT /v1/stt/selection`,
+  `GET/PUT /v1/stt/chat/{chat_id}`, `POST /v1/stt/setup`,
+  `POST /v1/stt/transcribe`. Voice bytes travel gateway → CP → node over the
+  existing WS channel; the node transcribes in a private Python venv and
+  returns `SttResult`. Telegram commands: `/stt [id|setup]`. Runtime venvs and
+  weights stay on nodes and are gitignored.
+- **Catalog models for Telegram chats.** `GET /v1/model-catalog/probe-ok`
+  and `GET /v1/model-catalog/role/{role}` expose probe-verified entries and
+  the selected front model. The gateway adds `/models` and `/model <id>` and
+  binds the chosen catalog entry to `/new` conversations (stored in
+  `conversations.catalog_id`, migration 0115); each turn applies that entry's
+  model/base URL overrides. The UI's front-model selector is shown on the
+  Telegram page as the default chat model.
+- **Project selection for chat work.** Migration 0116 adds a global
+  `project_selection` and per-Telegram-chat project overrides. UI: Project
+  directory selector and new-project form on the Telegram page. API:
+  `GET/PUT /v1/projects/selection`, `GET/PUT /v1/projects/chat/{chat_id}`,
+  `POST /v1/projects/new` (creates `<AGENTGRID_PROJECT_ROOT>/<name>`, runs
+  `git init -b main`, registers the repository and selects it). Gateway
+  commands: `/projects`, `/project <name>`, `/project new <name>`; every new
+  conversation for a chat is bound to its selected repository.
 - **Control-plane migration from the panel.** `#/cp-migration` lists hosts
   already provisioned as nodes and moves the CP service + SQLite database to
   one of them over SSH (systemd or Docker Compose). The job verifies the host

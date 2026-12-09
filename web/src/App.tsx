@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ApiError, countPendingApprovals, isAuthed, logout as apiLogout, markAuthed, streamChanges } from "./api";
+import { ApiError, countPendingApprovals, logout as apiLogout, markAuthed, markUnauthed, streamChanges, whoami } from "./api";
 import Login from "./components/Login";
 import Dashboard from "./components/Dashboard";
 import Nodes from "./components/Nodes";
@@ -17,6 +17,8 @@ import Learnings from "./components/Learnings";
 import Proxies from "./components/Proxies";
 import Models from "./components/Models";
 import CpMigration from "./components/CpMigration";
+import Telegram from "./components/Telegram";
+import ModelCatalog from "./components/ModelCatalog";
 import Agents from "./components/Agents";
 import Conversations from "./components/Conversations";
 import SharedContext from "./components/SharedContext";
@@ -55,6 +57,8 @@ function parseHash(): { name: string; id?: string; unknown?: boolean } {
     "repos",
     "proxies",
     "models",
+    "telegram",
+    "model-catalog",
     "cp-migration",
     "authoring",
     "assemble",
@@ -134,6 +138,8 @@ const NAV_GROUPS: NavGroup[] = [
       { label: "Repos", route: { name: "repos" }, hash: "#/repos" },
       { label: "Proxies", route: { name: "proxies" }, hash: "#/proxies" },
       { label: "Models", route: { name: "models" }, hash: "#/models" },
+      { label: "Telegram", route: { name: "telegram" }, hash: "#/telegram" },
+      { label: "Model catalog", route: { name: "model-catalog" }, hash: "#/model-catalog" },
       { label: "Audit", route: { name: "audit" }, hash: "#/audit" },
     ],
   },
@@ -171,6 +177,8 @@ const ROUTE_TITLES: Record<string, string> = {
   admin: "Admin",
   repos: "Repos",
   proxies: "Proxies",
+  telegram: "Telegram",
+  "model-catalog": "Model catalog",
   authoring: "Workflow authoring",
   new: "New Task",
   workflows: "Workflow runs",
@@ -179,7 +187,10 @@ const ROUTE_TITLES: Record<string, string> = {
 };
 
 export default function App() {
-  const [authed, setAuthed] = useState(isAuthed());
+  // The in-memory flag resets on every reload; restore it from the HttpOnly
+  // cookie via /v1/auth/me before deciding which screen to render.
+  const [authed, setAuthed] = useState(false);
+  const [checking, setChecking] = useState(true);
   const [route, setRoute] = useState(parseHash);
   const [menuOpen, setMenuOpen] = useState(false);
   const [theme, setThemeState] = useState<Theme>(storedTheme);
@@ -189,6 +200,30 @@ export default function App() {
   useEffect(() => {
     applyTheme(theme); // keep <html data-theme> in sync on toggle
   }, [theme]);
+
+  // Restore the session on every page load. The cookie is HttpOnly, so the
+  // only safe way to know it is still valid is to ask the server. A 401 here
+  // must be handled locally: `req` skips its global 401 handler for /v1/auth/*.
+  useEffect(() => {
+    let cancelled = false;
+    whoami()
+      .then(() => {
+        if (cancelled) return;
+        markAuthed();
+        setAuthed(true);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        markUnauthed();
+        setAuthed(false);
+      })
+      .finally(() => {
+        if (!cancelled) setChecking(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Reflect the current page in document.title ("agentgrid — Nodes").
   useEffect(() => {
@@ -269,6 +304,7 @@ export default function App() {
     window.location.hash = "#/";
   };
 
+  if (checking) return <div className="content">Checking session…</div>;
   if (!authed) return <Login onAuthed={onAuthed} />;
 
   const nav = (to: string) => () => {
@@ -405,6 +441,8 @@ export default function App() {
           {route.name === "users" && <Users />}
           {route.name === "repos" && <Repositories />}
           {route.name === "proxies" && <Proxies />}
+          {route.name === "telegram" && <Telegram onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}
+          {route.name === "model-catalog" && <ModelCatalog onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}
           {route.name === "models" && <Models onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}
           {route.name === "cp-migration" && <CpMigration onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}
           {route.name === "admin" && <Admin />}

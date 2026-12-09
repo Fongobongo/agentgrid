@@ -231,6 +231,9 @@ pub async fn poll(
     };
     let adapter_env_complete = node_protocol >= 2 && adapter_env.is_ok();
     let adapter_env = adapter_env.unwrap_or_default();
+    // One-shot adapter setup jobs ride along with the next poll for nodes on
+    // the long-poll transport (WS nodes receive them directly instead).
+    let adapter_setup = state.pending_node_setup.lock().await.remove(&req.node_id);
     let out = match state.scheduler.poll(&req, max_batch).await {
         Ok((_, batch)) if !batch.is_empty() => {
             let mut resp = PollResponse {
@@ -240,6 +243,7 @@ pub async fn poll(
                 proxy_urls_complete,
                 adapter_env,
                 adapter_env_complete,
+                adapter_setup: adapter_setup.clone(),
             };
             resp.assignment = Some(resp.assignments[0].clone());
             (StatusCode::OK, Json(resp))
@@ -253,6 +257,7 @@ pub async fn poll(
                 proxy_urls_complete,
                 adapter_env,
                 adapter_env_complete,
+                adapter_setup: adapter_setup.clone(),
             }),
         ),
         Err(e) => {
@@ -266,6 +271,7 @@ pub async fn poll(
                     proxy_urls_complete,
                     adapter_env,
                     adapter_env_complete,
+                    adapter_setup,
                 }),
             )
         }

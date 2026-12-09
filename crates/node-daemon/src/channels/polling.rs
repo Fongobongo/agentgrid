@@ -123,6 +123,10 @@ pub async fn poll_loop_inner(
                         );
                     }
                 }
+                if let Some(setup) = pr.adapter_setup {
+                    let count = crate::setup_adapters::apply(setup, &cfg).await;
+                    tracing::info!(entries = count, "adapter setup from poll applied");
+                }
                 let mut batch = pr.assignments;
                 if batch.is_empty() {
                     if let Some(a) = pr.assignment {

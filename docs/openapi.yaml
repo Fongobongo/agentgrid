@@ -91,6 +91,16 @@ paths:
     post:
       summary: Invalidate the current JWT
       security: []
+  /v1/auth/me:
+    get:
+      summary: Restore the browser session from the HttpOnly cookie
+      description: |
+        Returns the authenticated username and role. Used by the web UI on
+        boot; a 401 means the cookie is absent/expired and the login form is
+        shown. No token is returned or exposed to JavaScript.
+      responses:
+        '200': { description: '{ username, role }' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/users:
     get:
       summary: List users (username + role)
@@ -1691,6 +1701,101 @@ paths:
       responses:
         "200": { description: "Job" }
         "404": { description: "No such job" }
+  /v1/stt/models:
+    get:
+      summary: Local STT model catalog (Handy-style presets + custom HF models)
+      responses:
+        '200': { description: '{ items, selection }' }
+        '403': { description: Admin only }
+    post:
+      summary: Add a custom STT model by Hugging Face id
+      responses:
+        '200': { description: Created model }
+        '400': { description: Invalid name or hf_id }
+        '409': { description: Duplicate name }
+        '403': { description: Admin only }
+  /v1/stt/models/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+    delete:
+      summary: Remove a model and clear selections pointing at it
+      responses:
+        '204': { description: Removed }
+        '403': { description: Admin only }
+  /v1/stt/selection:
+    get:
+      summary: Global STT model selection
+      responses:
+        '200': { description: '{ model_id, node_id }' }
+        '403': { description: Admin only }
+    put:
+      summary: Select the global STT model and node
+      responses:
+        '200': { description: Updated selection }
+        '400': { description: Unknown model }
+        '403': { description: Admin only }
+  /v1/stt/setup:
+    post:
+      summary: Install the selected STT model on a node
+      responses:
+        '200': { description: '{ job_id, node_id, model }' }
+        '503': { description: No online node }
+        '403': { description: Admin only }
+  /v1/stt/transcribe:
+    post:
+      summary: Transcribe a Telegram voice message on a node
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chat_id, audio_b64]
+              properties:
+                chat_id: { type: integer }
+                audio_b64: { type: string }
+                filename: { type: string }
+      responses:
+        '200': { description: '{ text }' }
+        '400': { description: No STT model selected }
+        '504': { description: Node did not answer }
+        '403': { description: Admin only }
+  /v1/stt/chat/{chat_id}:
+    parameters:
+      - name: chat_id
+        in: path
+        required: true
+        schema: { type: integer }
+    get:
+      summary: Per-chat STT model override
+      responses:
+        '200': { description: '{ model_id }' }
+        '403': { description: Admin only }
+    put:
+      summary: Select an STT model for one chat
+      responses:
+        '200': { description: Updated }
+        '400': { description: Unknown model }
+        '403': { description: Admin only }
+  /v1/adapters/setup:
+    post:
+      summary: Push catalog credentials/model ids to nodes and optionally install CLIs
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                node_id: { type: string, description: 'Omit for all online nodes' }
+                install: { type: boolean, default: false }
+      responses:
+        '200': { description: '{ job_id, targets, ws_sent, model, install }' }
+        '400': { description: No probe-verified model in the catalog }
+        '403': { description: Admin only }
   /v1/adapter-env:
     get:
       summary: List CP-managed adapter env entries
@@ -1776,6 +1881,329 @@ paths:
       responses:
         '204': { description: Removed }
         '404': { description: Not found }
+  /v1/integrations/telegram:
+    get:
+      summary: Read Telegram integration settings (redacted)
+      description: |
+        Returns the enabled flag, whether a bot token is configured (plus its
+        last four characters), the Bot API base and admin chat ids. The token
+        itself is only served by /v1/integrations/telegram/client.
+      responses:
+        '200': { description: OK }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Admin only }
+    put:
+      summary: Update Telegram integration settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                enabled: { type: boolean }
+                bot_token: { type: string, description: 'Write-only; empty clears' }
+                api_base: { type: string, description: 'Empty clears (default api.telegram.org)' }
+                admin_chat_ids: { type: array, items: { type: integer } }
+      responses:
+        '200': { description: Updated (redacted view) }
+        '400': { description: Invalid token/base/chat ids }
+        '403': { description: Admin only }
+  /v1/integrations/telegram/client:
+    get:
+      summary: Full Telegram config for the gateway
+      description: |
+        Admin-only. Returns the bot token and admin chat ids so the gateway
+        can run with --from-control-plane and pick up UI edits at runtime.
+      responses:
+        '200': { description: OK }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Admin only }
+  /v1/integrations/telegram/start:
+    post:
+      summary: Start the supervised Telegram gateway process
+      description: |
+        Admin only. Spawns the agentgrid-gateway binary next to the control
+        plane with --from-control-plane and a freshly minted admin JWT.
+      responses:
+        '200': { description: Process status }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '500': { description: Binary missing or spawn failed }
+  /v1/integrations/telegram/stop:
+    post:
+      summary: Stop the supervised Telegram gateway process
+      responses:
+        '200': { description: Process status }
+        '403': { description: Admin only }
+  /v1/integrations/telegram/status:
+    get:
+      summary: Telegram gateway process status
+      responses:
+        '200': { description: running, pid, started_at, bin, log, last_exit }
+        '403': { description: Admin only }
+  /v1/integrations/telegram/logs:
+    get:
+      summary: Tail of the gateway process log
+      parameters:
+        - name: lines
+          in: query
+          schema: { type: integer, default: 100 }
+      responses:
+        '200': { description: '{ lines: string }' }
+        '403': { description: Admin only }
+  /v1/model-catalog:
+    get:
+      summary: List model catalog entries and role selection
+      description: |
+        Two tiers (paid, free). Each entry carries provider, base URL, model
+        and a write-only token (only token_set + a tail are returned).
+      responses:
+        '200': { description: '{ items, selection }' }
+        '403': { description: Admin only }
+    post:
+      summary: Add a model catalog entry
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tier, provider, model]
+              properties:
+                tier: { type: string, enum: [paid, free] }
+                provider: { type: string, description: 'Provider name (openai, anthropic, …)' }
+                base_url: { type: string }
+                token: { type: string, description: 'Write-only provider token' }
+                model: { type: string, description: 'Model id passed to the adapter' }
+                label: { type: string }
+                enabled: { type: boolean, default: true }
+      responses:
+        '200': { description: Created entry (redacted) }
+        '400': { description: Invalid entry }
+        '403': { description: Admin only }
+  /v1/model-catalog/selection:
+    put:
+      summary: Choose catalog entries for front, brain and worker roles
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                front_id: { type: integer, nullable: true }
+                brain_id: { type: integer, nullable: true }
+                worker_id: { type: integer, nullable: true }
+      responses:
+        '200': { description: Updated selection }
+        '400': { description: Unknown or disabled entry }
+        '403': { description: Admin only }
+  /v1/projects/selection:
+    get:
+      summary: Global project (repository) selected for chat work
+      responses:
+        '200': { description: '{ repository }' }
+        '403': { description: Admin only }
+    put:
+      summary: Select or clear the global project
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                repository: { type: string, description: 'Registered repository name; empty clears' }
+      responses:
+        '200': { description: Updated selection }
+        '400': { description: Unknown repository }
+        '403': { description: Admin only }
+  /v1/projects/chat/{chat_id}:
+    parameters:
+      - name: chat_id
+        in: path
+        required: true
+        schema: { type: integer }
+    get:
+      summary: Per-chat project override
+      responses:
+        '200': { description: '{ repository }' }
+        '403': { description: Admin only }
+    put:
+      summary: Set or clear a per-chat project
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                repository: { type: string }
+      responses:
+        '200': { description: Updated selection }
+        '400': { description: Unknown repository }
+        '403': { description: Admin only }
+  /v1/projects/new:
+    post:
+      summary: Create a new local project directory and register it
+      description: |
+        Creates `<AGENTGRID_PROJECT_ROOT>/<name>`, runs `git init -b main` when
+        git is available, registers the repository and makes it the global
+        project selection.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, description: 'Safe directory/repository name' }
+                git_url: { type: string, description: 'Optional remote; defaults to the local path' }
+      responses:
+        '200': { description: Created repository view }
+        '400': { description: Invalid name }
+        '409': { description: Project already registered }
+        '403': { description: Admin only }
+  /v1/model-catalog/probe-ok:
+    get:
+      summary: Probe-verified catalog entries for chat/UI model pickers
+      responses:
+        '200': { description: '{ items: [{ id, tier, provider, model, base_url, label }] }' }
+        '403': { description: Admin only }
+  /v1/model-catalog/role/{role}:
+    get:
+      summary: Selected catalog entry for front, brain or worker
+      parameters:
+        - name: role
+          in: path
+          required: true
+          schema: { type: string, enum: [front, brain, worker] }
+      responses:
+        '200': { description: Selected entry (no token) }
+        '404': { description: No enabled, probe-verified selection }
+        '403': { description: Admin only }
+  /v1/model-catalog/check/settings:
+    get:
+      summary: Per-tier daily check settings
+      responses:
+        '200': { description: '{ check_free, check_paid, probe_daily }' }
+        '403': { description: Admin only }
+    put:
+      summary: Enable/disable daily checks for free and paid entries
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                check_free: { type: boolean, default: true }
+                check_paid: { type: boolean, default: false }
+                probe_daily: { type: boolean, default: true }
+      responses:
+        '200': { description: Updated settings }
+        '403': { description: Admin only }
+  /v1/model-catalog/probe:
+    post:
+      summary: Send a test completion to catalog models
+      description: |
+        Manual functional probe. Empty `ids` means every enabled entry.
+        Records probe_status, latency and a redacted error per entry.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ids: { type: array, items: { type: integer } }
+      responses:
+        '200': { description: '{ probed, ok, failed }' }
+        '403': { description: Admin only }
+  /v1/model-catalog/check:
+    post:
+      summary: Run the free-model availability check now
+      description: |
+        Probes each enabled free entry's provider /v1/models endpoint.
+        Missing models are retired with a reason/date; new upstream models
+        are queued for review. Runs daily on the HA leader by default
+        (AGENTGRID_MODEL_CHECK_INTERVAL_SECS, default 86400).
+      responses:
+        '200': { description: '{ checked, available, retired, discovered, failed }' }
+        '403': { description: Admin only }
+  /v1/model-catalog/check/status:
+    get:
+      summary: Last check run and discovered models
+      responses:
+        '200': { description: '{ last_run, discovered }' }
+        '403': { description: Admin only }
+  /v1/model-catalog/discovered/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+    delete:
+      summary: Dismiss a discovered model
+      responses:
+        '204': { description: Dismissed }
+        '403': { description: Admin only }
+  /v1/model-catalog/discovered/{id}/add:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+    post:
+      summary: Promote a discovered model into the free catalog
+      responses:
+        '200': { description: Created entry (redacted) }
+        '403': { description: Admin only }
+  /v1/model-catalog/{id}/activate:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+    post:
+      summary: Activate a catalog entry's credential for chat adapters
+      description: |
+        Writes the entry token into the generic sealed adapter-env key
+        (`OPENAI_API_KEY`) so opencode can use the selected model.
+      responses:
+        '200': { description: Activated entry (redacted) }
+        '400': { description: Entry not enabled or probe failed }
+        '404': { description: No such entry }
+        '403': { description: Admin only }
+  /v1/model-catalog/{id}/reactivate:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+    post:
+      summary: Undo a retirement after a model becomes available again
+      responses:
+        '200': { description: Reactivated entry (redacted) }
+        '403': { description: Admin only }
+  /v1/model-catalog/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+    put:
+      summary: Update a model catalog entry
+      responses:
+        '200': { description: Updated entry (redacted) }
+        '404': { description: No such entry }
+        '403': { description: Admin only }
+    delete:
+      summary: Delete a model catalog entry
+      responses:
+        '204': { description: Removed }
+        '404': { description: No such entry }
+        '403': { description: Admin only }
   /v1/skills/{name}/trust:
     parameters:
       - name: name

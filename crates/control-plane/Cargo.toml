@@ -25,6 +25,7 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 sha2.workspace = true
 hmac.workspace = true
+ring = "0.17"
 hex.workspace = true
 async-stream.workspace = true
 futures-core.workspace = true

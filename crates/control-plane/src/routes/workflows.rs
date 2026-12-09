@@ -145,6 +145,22 @@ pub async fn create_assembly_run(
     if req.goal.len() > state.limits.prompt {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
+    // Operator-owned catalog defaults: an explicit front/brain model in the
+    // request always wins. The catalog never silently substitutes a model.
+    let mut req = req;
+    for (role, model) in [
+        ("front", &mut req.front_model),
+        ("brain", &mut req.brain_model),
+    ] {
+        if model.is_none() {
+            *model = state
+                .store
+                .selected_model(role)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .map(|e| e.model);
+        }
+    }
     match state
         .store
         .create_assembly_run(&req, state.limits.prompt)

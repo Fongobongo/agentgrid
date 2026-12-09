@@ -98,6 +98,7 @@ dependencies = [
  "prometheus",
  "rand 0.10.3",
  "reqwest 0.12.28",
+ "ring",
  "rust-embed",
  "rustls",
  "serde",
@@ -167,6 +168,7 @@ version = "0.8.1"
 dependencies = [
  "agentgrid-common",
  "anyhow",
+ "base64 0.22.1",
  "clap",
  "reqwest 0.12.28",
  "serde",

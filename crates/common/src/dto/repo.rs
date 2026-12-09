@@ -98,6 +98,10 @@ pub struct CreateConversationRequest {
     pub adapter: String,
     #[serde(default)]
     pub repository: String,
+    /// Optional free-catalog entry chosen in the web UI or via Telegram
+    /// `/model <id>`; its model/base URL are applied to every turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

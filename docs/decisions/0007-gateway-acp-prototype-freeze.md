@@ -108,3 +108,12 @@ local build. What is still *not* claimed: this is the ACP **agent** role that
 Agentgrid implements and an external client drives; it is not a proof against
 a third-party ACP agent implementation, and the northbound contract remains
 experimental — the README is still the source of truth for that word.
+
+## Amendment (2026-12-03): CP-hosted Telegram settings
+
+The Telegram surface stays experimental, but its configuration moved into the
+control plane: the web UI stores the bot token and admin chat ids, and the
+gateway reads them with `--from-control-plane`. This does not make the gateway
+a supported deployment target — it removes the host-side allowlist file from
+the common path, not the prototype status or the unstable northbound contract.
+The legacy CLI/env flow still works and remains what the e2e tests exercise.

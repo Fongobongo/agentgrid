@@ -735,6 +735,25 @@ pub struct PollResponse {
     /// field, so the old behaviour is preserved exactly.
     #[serde(default)]
     pub adapter_env_complete: bool,
+    /// One-shot adapter setup job delivered to poll-transport nodes.
+    #[serde(default)]
+    pub adapter_setup: Option<AdapterSetupPayload>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SttModelSpec {
+    pub id: i64,
+    pub name: String,
+    pub hf_id: String,
+    pub engine: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdapterSetupPayload {
+    pub job_id: String,
+    pub adapters: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub install: bool,
 }
 
 /// One CP-managed env-var entry, sealed for the node receiving it.

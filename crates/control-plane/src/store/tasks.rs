@@ -126,8 +126,10 @@ impl Store {
     }
 
     pub async fn create_task(&self, req: &CreateTaskRequest) -> Result<TaskView> {
+        let mut req = req.clone();
+        self.apply_worker_default(&mut req).await?;
         let mut tx = self.write_txn().await?;
-        let view = Self::insert_task(req, &mut tx).await?;
+        let view = Self::insert_task(&req, &mut tx).await?;
         tx.commit().await?;
         Ok(view)
     }
@@ -148,6 +150,8 @@ impl Store {
         legacy_key: Option<&str>,
         request_hash: &str,
     ) -> Result<(Option<TaskView>, bool)> {
+        let mut req = req.clone();
+        self.apply_worker_default(&mut req).await?;
         let mut tx = self.write_txn().await?;
         let rows = sqlx::query(
             "SELECT key, task_id, request_hash FROM idempotency WHERE key = ? OR key = ?",
@@ -181,7 +185,7 @@ impl Store {
             tx.commit().await?;
             return Ok((None, false));
         }
-        let view = Self::insert_task(req, &mut tx).await?;
+        let view = Self::insert_task(&req, &mut tx).await?;
         sqlx::query(
             "INSERT INTO idempotency (key, task_id, request_hash, created_at) VALUES (?, ?, ?, ?)",
         )

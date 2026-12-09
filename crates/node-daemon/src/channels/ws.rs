@@ -476,6 +476,47 @@ async fn handle_msg(
             );
             cfg.proxies.update_from_cp(proxy_urls, proxy_urls_complete);
         }
+        Ok(NodeWsMsg::AdapterSetup {
+            job_id,
+            adapters,
+            env,
+            install,
+        }) => {
+            let count = crate::setup_adapters::apply(
+                crate::setup_adapters::from_parts(job_id, adapters, env, install),
+                cfg,
+            )
+            .await;
+            tracing::info!(entries = count, "adapter setup from control plane applied");
+        }
+        Ok(NodeWsMsg::SttSetup { job_id, model }) => {
+            let cfg = cfg.clone();
+            tokio::spawn(async move {
+                if let Err(e) = crate::stt::setup(model, &cfg).await {
+                    tracing::warn!(job_id = %job_id, error = %e, "STT setup failed");
+                }
+            });
+        }
+        Ok(NodeWsMsg::SttTranscribe {
+            job_id,
+            model,
+            audio_b64,
+            filename,
+        }) => {
+            let answer = match crate::stt::transcribe(model, audio_b64, filename, cfg).await {
+                Ok(text) => NodeWsMsg::SttResult {
+                    job_id,
+                    text,
+                    error: None,
+                },
+                Err(e) => NodeWsMsg::SttResult {
+                    job_id,
+                    text: String::new(),
+                    error: Some(e),
+                },
+            };
+            sock.send(send(&answer)?).await?;
+        }
         Ok(other) => tracing::debug!("unexpected ws message: {other:?}"),
         Err(e) => tracing::warn!("bad ws message: {e}"),
     }

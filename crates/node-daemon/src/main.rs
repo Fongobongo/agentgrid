@@ -23,6 +23,8 @@ mod domain;
 mod io;
 mod platform;
 mod settings;
+mod setup_adapters;
+mod stt;
 
 // Facade: keep the crate-relative module paths stable while the files are
 // grouped by layer on disk. Descendant modules can see these private imports.

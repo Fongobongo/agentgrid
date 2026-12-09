@@ -78,6 +78,7 @@ nohup "$BIN/agentgrid-gateway" run \
   --token "$jwt" \
   --telegram "$TOKEN" \
   >"$TMP/gw.log" 2>&1 &
+GW_PID=$!
 PIDS+=($!)
 sleep 1
 
@@ -130,4 +131,53 @@ status=$(curl -fsS "$BASE/v1/approvals/$approval_id" \
 [ "$status" = "denied" ] || { echo "FAIL: approval status=$status (expected denied)"; cat "$TMP/gw.log"; exit 1; }
 grep -q '"kind": "ack"' "$TMP/hits.jsonl" || { echo "FAIL: callback not acked"; cat "$TMP/hits.jsonl"; exit 1; }
 
-echo "OK: telegram gateway e2e (approvals listing + keyboard + deny callback)"
+# 6. Same flow with the UI-managed config: the token and admin chat ids live
+# in the control plane and the gateway picks them up with --from-control-plane.
+kill "$GW_PID"
+sleep 1
+curl -fsS -X PUT "$BASE/v1/integrations/telegram" \
+  -H "authorization: Bearer $jwt" -H 'content-type: application/json' \
+  -d "{\"enabled\":true,\"bot_token\":\"$TOKEN\",\"api_base\":\"$TG_URL\",\"admin_chat_ids\":[$CHAT_ID]}" \
+  >/dev/null
+# The settings view must never leak the token back to the UI.
+curl -fsS "$BASE/v1/integrations/telegram" -H "authorization: Bearer $jwt" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["bot_token_set"] and "bot_token" not in d, d; print("  token redacted in UI view")'
+AGENTGRID_TELEGRAM_API="$TG_URL" \
+nohup "$BIN/agentgrid-gateway" run \
+  --control-plane "$BASE" \
+  --token "$jwt" \
+  --from-control-plane \
+  --config-refresh-secs 1 \
+  >"$TMP/gw2.log" 2>&1 &
+GW2_PID=$!
+PIDS+=($!)
+sleep 2
+BEFORE=$(wc -l <"$TMP/hits.jsonl")
+enqueue cmd "/nodes"
+sleep 2
+python3 - "$TMP/hits.jsonl" "$BEFORE" <<'PY' || { cat "$TMP/hits.jsonl" "$TMP/gw2.log"; exit 1; }
+import json, sys
+hits = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8")][int(sys.argv[2]):]
+texts = [h.get("text") or "" for h in hits if h.get("kind") == "send"]
+assert any("online" in t or "no nodes" in t for t in texts), f"CP-config /nodes reply missing: {texts}"
+print("  /nodes reply delivered via --from-control-plane")
+PY
+
+# 7. CP-supervised process: start / status / logs / stop from the API.
+kill "$GW2_PID"
+sleep 1
+curl -fsS -X POST "$BASE/v1/integrations/telegram/start" \
+  -H "authorization: Bearer $jwt" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["running"] and d["pid"], d; print("  CP started gateway pid", d["pid"])'
+sleep 1
+curl -fsS "$BASE/v1/integrations/telegram/status" \
+  -H "authorization: Bearer $jwt" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["running"], d; print("  status: running")'
+curl -fsS "$BASE/v1/integrations/telegram/logs?lines=20" \
+  -H "authorization: Bearer $jwt" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert "gateway up" in d["lines"], d; print("  log tail delivered")'
+curl -fsS -X POST "$BASE/v1/integrations/telegram/stop" \
+  -H "authorization: Bearer $jwt" \
+  | python3 -c 'import json,sys; d=json.load(sys.stdin); assert not d["running"], d; print("  CP stopped gateway")'
+
+echo "OK: telegram gateway e2e (approvals listing + keyboard + deny callback + CP-hosted config + supervised process)"

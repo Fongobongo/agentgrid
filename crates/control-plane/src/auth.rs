@@ -5,7 +5,7 @@ use std::sync::Arc;
 use agentgrid_common::{LoginRequest, LoginResponse, SetupRequest};
 use axum::{
     body::Body,
-    extract::State,
+    extract::{Extension, State},
     http::{header, HeaderMap, Request, StatusCode},
     middleware::Next,
     response::Response,
@@ -131,6 +131,7 @@ pub struct AuthedUser {
 /// was registered. A route has to be declared here to be readable, so the
 /// default for a new GET is admin-only.
 const OPERATOR_READ: &[&str] = &[
+    "/v1/auth/me",
     "/v1/agents",
     "/v1/agents/{id}/actions",
     "/v1/approvals",
@@ -197,6 +198,23 @@ const OPERATOR_READ_DENIED: &[&str] = &[
     // Proxy URLs routinely carry `user:pass@`; the panel only needs to
     // recognise which proxy is configured.
     "/v1/proxies",
+    // The settings view exposes chat ids and whether a credential exists;
+    // /client additionally returns the bot token itself.
+    "/v1/integrations/telegram",
+    "/v1/integrations/telegram/client",
+    "/v1/integrations/telegram/status",
+    "/v1/integrations/telegram/logs",
+    // Catalog entries carry provider credentials (write-only) and endpoints.
+    "/v1/model-catalog",
+    "/v1/model-catalog/check/status",
+    "/v1/model-catalog/check/settings",
+    "/v1/model-catalog/probe-ok",
+    "/v1/model-catalog/role/{role}",
+    "/v1/projects/selection",
+    "/v1/projects/chat/{chat_id}",
+    "/v1/stt/models",
+    "/v1/stt/selection",
+    "/v1/stt/chat/{chat_id}",
 ];
 
 /// Match a concrete request path against a route template, where a `{name}`
@@ -650,6 +668,16 @@ pub async fn health_ready(State(state): State<Arc<AppState>>) -> StatusCode {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     }
+}
+
+/// Session probe for the browser UI. The JWT stays HttpOnly in the cookie;
+/// a successful answer tells the SPA to restore its authenticated view after
+/// a page reload instead of showing the login form unconditionally.
+pub async fn auth_me(Extension(user): Extension<AuthedUser>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "username": user.username,
+        "role": user.role,
+    }))
 }
 
 #[cfg(test)]

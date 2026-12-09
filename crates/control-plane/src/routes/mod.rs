@@ -3,6 +3,8 @@
 
 #[path = "internal/adapter_env.rs"]
 pub mod adapter_env;
+#[path = "internal/adapter_setup.rs"]
+pub mod adapter_setup;
 #[path = "internal/agents.rs"]
 pub mod agents;
 #[path = "internal/approvals.rs"]
@@ -18,15 +20,23 @@ pub mod events;
 pub mod join;
 #[path = "internal/learnings.rs"]
 pub mod learnings;
+#[path = "internal/model_catalog.rs"]
+pub mod model_catalog;
 pub mod maintenance;
 pub mod nodes;
 pub mod opencode;
 pub mod profiles;
 pub mod provision;
+#[path = "internal/projects.rs"]
+pub mod projects;
 #[path = "internal/proxies.rs"]
 pub mod proxies;
 pub mod repositories;
 pub mod shared_context;
+#[path = "internal/stt.rs"]
+pub mod stt;
+#[path = "internal/telegram_integration.rs"]
+pub mod telegram_integration;
 pub mod tasks;
 pub mod users;
 pub mod webhooks;
@@ -115,12 +125,130 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::get(cp_migration::show_migration),
         )
         .route(
+            "/v1/stt/models",
+            axum::routing::get(stt::list_models).post(stt::add_model),
+        )
+        .route(
+            "/v1/stt/models/{id}",
+            axum::routing::delete(stt::remove_model),
+        )
+        .route(
+            "/v1/stt/selection",
+            axum::routing::get(stt::get_selection).put(stt::set_selection),
+        )
+        .route(
+            "/v1/stt/setup",
+            axum::routing::post(stt::setup_model),
+        )
+        .route(
+            "/v1/stt/transcribe",
+            axum::routing::post(stt::transcribe),
+        )
+        .route(
+            "/v1/stt/chat/{chat_id}",
+            axum::routing::get(stt::get_chat_model).put(stt::set_chat_model),
+        )
+        .route(
+            "/v1/adapters/setup",
+            axum::routing::post(adapter_setup::setup_adapters),
+        )
+        .route(
             "/v1/adapter-env",
             axum::routing::get(adapter_env::list_adapter_env).put(adapter_env::set_adapter_env),
         )
         .route(
             "/v1/adapter-env/{id}",
             axum::routing::delete(adapter_env::remove_adapter_env),
+        )
+        .route(
+            "/v1/projects/selection",
+            axum::routing::get(projects::get_selection).put(projects::set_selection),
+        )
+        .route(
+            "/v1/projects/chat/{chat_id}",
+            axum::routing::get(projects::get_chat_project).put(projects::set_chat_project),
+        )
+        .route(
+            "/v1/projects/new",
+            axum::routing::post(projects::new_project),
+        )
+        .route(
+            "/v1/model-catalog",
+            axum::routing::get(model_catalog::list_catalog).post(model_catalog::create_entry),
+        )
+        .route(
+            "/v1/model-catalog/selection",
+            axum::routing::put(model_catalog::select_models),
+        )
+        .route(
+            "/v1/model-catalog/probe-ok",
+            axum::routing::get(model_catalog::probe_ok_models),
+        )
+        .route(
+            "/v1/model-catalog/role/{role}",
+            axum::routing::get(model_catalog::role_model),
+        )
+        .route(
+            "/v1/model-catalog/check/settings",
+            axum::routing::get(model_catalog::get_check_settings)
+                .put(model_catalog::update_check_settings),
+        )
+        .route(
+            "/v1/model-catalog/probe",
+            axum::routing::post(model_catalog::probe_models),
+        )
+        .route(
+            "/v1/model-catalog/check",
+            axum::routing::post(model_catalog::run_check),
+        )
+        .route(
+            "/v1/model-catalog/check/status",
+            axum::routing::get(model_catalog::check_status),
+        )
+        .route(
+            "/v1/model-catalog/discovered/{id}/add",
+            axum::routing::post(model_catalog::add_discovered),
+        )
+        .route(
+            "/v1/model-catalog/discovered/{id}",
+            axum::routing::delete(model_catalog::dismiss_discovered),
+        )
+        .route(
+            "/v1/model-catalog/{id}/activate",
+            axum::routing::post(model_catalog::activate_entry),
+        )
+        .route(
+            "/v1/model-catalog/{id}/reactivate",
+            axum::routing::post(model_catalog::reactivate_model),
+        )
+        .route(
+            "/v1/model-catalog/{id}",
+            axum::routing::put(model_catalog::update_entry).delete(model_catalog::delete_entry),
+        )
+        .route(
+            "/v1/integrations/telegram",
+            axum::routing::get(telegram_integration::get_integration)
+                .put(telegram_integration::update_integration),
+        )
+        .route(
+            "/v1/integrations/telegram/client",
+            axum::routing::get(telegram_integration::client_config),
+        )
+        .route(
+            "/v1/integrations/telegram/start",
+            axum::routing::post(telegram_integration::start_gateway),
+        )
+        .route(
+            "/v1/integrations/telegram/stop",
+            axum::routing::post(telegram_integration::stop_gateway),
+        )
+        .route(
+            "/v1/integrations/telegram/status",
+            axum::routing::get(telegram_integration::gateway_status),
+        )
+        .route(
+            "/v1/integrations/telegram/logs",
+            axum::routing::get(telegram_integration::gateway_logs),
         )
         .route(
             "/v1/proxies",
@@ -218,6 +346,12 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
         .route(
             "/v1/auth/logout",
             axum::routing::post(crate::auth::auth_logout),
+        )
+        .route(
+            // Protected like every other non-auth route: the UI probes this on
+            // boot to restore a session from the HttpOnly cookie.
+            "/v1/auth/me",
+            axum::routing::get(crate::auth::auth_me),
         )
         .route(
             "/v1/users",

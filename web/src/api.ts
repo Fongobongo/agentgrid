@@ -239,6 +239,19 @@ export function logout() {
   }).finally(() => markUnauthed());
 }
 
+/** Session probe used once on page load. The JWT stays in the HttpOnly cookie;
+ * this only asks the server whether it is still valid. */
+export interface WhoAmI {
+  username: string;
+  role: string;
+}
+
+export async function whoami(): Promise<WhoAmI> {
+  const r = await req("GET", "/v1/auth/me");
+  if (!r.ok) throw new ApiError(r.status, `GET /v1/auth/me -> ${r.status}`);
+  return r.json();
+}
+
 /**
  * Body of `POST /v1/tasks`, mirroring `CreateTaskRequest` in
  * `crates/common/src/lib.rs` and the `CreateTaskRequest` schema in
@@ -1447,6 +1460,340 @@ export async function listMigrations(): Promise<MigrationJob[]> {
 
 export async function startMigration(body: MigrationRequest): Promise<MigrationJob> {
   const r = await req("POST", "/v1/control-plane/migration", body);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+/** Telegram gateway settings. The token is write-only: after saving, the UI
+ * only learns whether one is set and its last four characters. */
+export interface TelegramIntegrationView {
+  enabled: boolean;
+  bot_token_set: boolean;
+  bot_token_tail: string;
+  api_base: string | null;
+  admin_chat_ids: number[];
+  autostart: boolean;
+  updated_at: string;
+}
+
+export interface TelegramIntegrationUpdate {
+  enabled?: boolean;
+  bot_token?: string;
+  api_base?: string;
+  admin_chat_ids?: number[];
+  autostart?: boolean;
+}
+
+export interface GatewayStatus {
+  running: boolean;
+  pid: number | null;
+  started_at: string | null;
+  bin: string;
+  log: string;
+  server: string;
+  last_exit: string | null;
+}
+
+export function getGatewayStatus(): Promise<GatewayStatus> {
+  return getJson<GatewayStatus>("/v1/integrations/telegram/status");
+}
+
+export async function startGateway(): Promise<GatewayStatus> {
+  const r = await req("POST", "/v1/integrations/telegram/start");
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function stopGateway(): Promise<GatewayStatus> {
+  const r = await req("POST", "/v1/integrations/telegram/stop");
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function getGatewayLogs(lines = 100): Promise<string> {
+  const r = await req("GET", `/v1/integrations/telegram/logs?lines=${lines}`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return (await r.json()).lines ?? "";
+}
+
+/** Two-tier (paid/free) model catalog. Tokens are write-only: after saving,
+ * the UI only sees token_set and a four-character tail. */
+export interface CatalogEntryView {
+  id: number;
+  tier: "paid" | "free";
+  provider: string;
+  base_url: string;
+  token_set: boolean;
+  token_tail: string;
+  model: string;
+  label: string;
+  enabled: boolean;
+  status: "active" | "retired" | string;
+  retired_reason: string | null;
+  retired_at: string | null;
+  last_checked_at: string | null;
+  last_check_error: string | null;
+  probe_failures: number;
+  probe_status: "untested" | "ok" | "error" | string;
+  probe_error: string | null;
+  probe_latency_ms: number | null;
+  probed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CatalogSelection {
+  front_id: number | null;
+  brain_id: number | null;
+  worker_id: number | null;
+}
+
+export interface ModelCatalogView {
+  items: CatalogEntryView[];
+  selection: CatalogSelection;
+}
+
+export interface CatalogEntryInput {
+  tier: string;
+  provider: string;
+  base_url?: string;
+  token?: string;
+  model: string;
+  label?: string;
+  enabled?: boolean;
+}
+
+export function listModelCatalog(): Promise<ModelCatalogView> {
+  return getJson<ModelCatalogView>("/v1/model-catalog");
+}
+
+export async function saveCatalogEntry(
+  body: CatalogEntryInput,
+  id?: number,
+): Promise<CatalogEntryView> {
+  const r = await req(
+    id === undefined ? "POST" : "PUT",
+    id === undefined ? "/v1/model-catalog" : `/v1/model-catalog/${id}`,
+    body,
+  );
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function deleteCatalogEntry(id: number): Promise<void> {
+  const r = await req("DELETE", `/v1/model-catalog/${id}`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
+export async function selectCatalogModels(
+  selection: CatalogSelection,
+): Promise<CatalogSelection> {
+  const r = await req("PUT", "/v1/model-catalog/selection", selection);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export interface CatalogCheckSummary {
+  checked: number;
+  available: number;
+  retired: number;
+  discovered: number;
+  failed: number;
+  probed: number;
+  probe_ok: number;
+  probe_failed: number;
+}
+
+export interface CheckSettings {
+  check_free: boolean;
+  check_paid: boolean;
+  probe_daily: boolean;
+}
+
+export function getCheckSettings(): Promise<CheckSettings> {
+  return getJson<CheckSettings>("/v1/model-catalog/check/settings");
+}
+
+export async function updateCheckSettings(
+  patch: Partial<CheckSettings>,
+): Promise<CheckSettings> {
+  const r = await req("PUT", "/v1/model-catalog/check/settings", patch);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function probeModels(ids?: number[]): Promise<ProbeSummary> {
+  const r = await req("POST", "/v1/model-catalog/probe", ids ? { ids } : {});
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export interface ProbeSummary {
+  probed: number;
+  ok: number;
+  failed: number;
+}
+
+export interface DiscoveredModelView {
+  id: number;
+  provider: string;
+  model_id: string;
+  base_url: string;
+  token_set: boolean;
+  token_tail: string;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface CatalogCheckStatus {
+  last_run: CatalogCheckSummary & {
+    started_at: string;
+    finished_at: string | null;
+  } | null;
+  discovered_total: number;
+  discovered: DiscoveredModelView[];
+}
+
+export async function runCatalogCheck(): Promise<CatalogCheckSummary> {
+  const r = await req("POST", "/v1/model-catalog/check");
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export function getCatalogCheckStatus(): Promise<CatalogCheckStatus> {
+  return getJson<CatalogCheckStatus>("/v1/model-catalog/check/status");
+}
+
+export async function addDiscoveredModel(id: number): Promise<CatalogEntryView> {
+  const r = await req("POST", `/v1/model-catalog/discovered/${id}/add`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function dismissDiscoveredModel(id: number): Promise<void> {
+  const r = await req("DELETE", `/v1/model-catalog/discovered/${id}`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
+export interface SttModel {
+  id: number;
+  name: string;
+  hf_id: string;
+  engine: string;
+  label: string;
+  size_hint: string;
+  enabled: boolean;
+}
+
+export interface SttCatalog {
+  items: SttModel[];
+  selection: { model_id: number | null; node_id: string };
+}
+
+export function listSttModels(): Promise<SttCatalog> {
+  return getJson<SttCatalog>("/v1/stt/models");
+}
+
+export async function addSttModel(body: {
+  name: string;
+  hf_id: string;
+  engine?: string;
+  label?: string;
+  size_hint?: string;
+}): Promise<SttModel> {
+  const r = await req("POST", "/v1/stt/models", body);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function removeSttModel(id: number): Promise<void> {
+  const r = await req("DELETE", `/v1/stt/models/${id}`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
+export async function selectSttModel(modelId: number): Promise<void> {
+  const r = await req("PUT", "/v1/stt/selection", {
+    model_id: modelId,
+    node_id: "",
+  });
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
+export async function setupSttModel(): Promise<{ job_id: string; model: string }> {
+  const r = await req("POST", "/v1/stt/setup");
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export interface AdapterSetupResult {
+  job_id: string;
+  targets: number;
+  ws_sent: number;
+  model: string;
+  install: boolean;
+}
+
+export async function setupAdapters(
+  install: boolean,
+  nodeId?: string,
+  adapters?: string[],
+): Promise<AdapterSetupResult> {
+  const r = await req("POST", "/v1/adapters/setup", {
+    install,
+    ...(adapters && adapters.length ? { adapters } : {}),
+    ...(nodeId ? { node_id: nodeId } : {}),
+  });
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export interface ProjectSelection {
+  repository: string;
+}
+
+export function getProjectSelection(): Promise<ProjectSelection> {
+  return getJson<ProjectSelection>("/v1/projects/selection");
+}
+
+export async function setProjectSelection(repository: string): Promise<ProjectSelection> {
+  const r = await req("PUT", "/v1/projects/selection", { repository });
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function createProject(name: string): Promise<RepositoryView> {
+  const r = await req("POST", "/v1/projects/new", { name });
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export interface RoleModel {
+  id: number;
+  tier: string;
+  provider: string;
+  model: string;
+  base_url: string;
+  label: string;
+}
+
+export function getRoleModel(role: "front" | "brain" | "worker"): Promise<RoleModel> {
+  return getJson<RoleModel>(`/v1/model-catalog/role/${role}`);
+}
+
+export async function reactivateCatalogEntry(id: number): Promise<CatalogEntryView> {
+  const r = await req("POST", `/v1/model-catalog/${id}/reactivate`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
+export async function getTelegramIntegration(): Promise<TelegramIntegrationView> {
+  return getJson<TelegramIntegrationView>("/v1/integrations/telegram");
+}
+
+export async function updateTelegramIntegration(
+  body: TelegramIntegrationUpdate,
+): Promise<TelegramIntegrationView> {
+  const r = await req("PUT", "/v1/integrations/telegram", body);
   if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
   return r.json();
 }

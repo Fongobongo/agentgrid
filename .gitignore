@@ -60,6 +60,12 @@ cp-test.db*
 *.db-shm
 *.db-wal
 *.db.lock
+# Runtime secrets / locally installed CLIs — never commit
+gateway.token
+adapter-setup.env
+credentials.env
+agent-clis/
+projects/
 
 # Local competitor research notes
 /docs/plans/competitor-features-roadmap.md

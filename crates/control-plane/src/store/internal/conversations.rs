@@ -33,6 +33,25 @@ impl Store {
         })
     }
 
+    /// Bind a catalog entry to a conversation (Telegram `/model` choice).
+    pub async fn set_conversation_catalog(&self, id: &str, catalog_id: i64) -> Result<()> {
+        self.write_one(
+            sqlx::query("UPDATE conversations SET catalog_id = ? WHERE id = ?")
+                .bind(catalog_id)
+                .bind(id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn conversation_catalog(&self, id: &str) -> Result<Option<i64>> {
+        let row = sqlx::query("SELECT catalog_id FROM conversations WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.and_then(|r| r.try_get::<Option<i64>, _>("catalog_id").ok().flatten()))
+    }
+
     pub async fn get_conversation(
         &self,
         id: &str,

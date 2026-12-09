@@ -256,6 +256,24 @@ impl Store {
         Ok(removed)
     }
 
+    /// Remove every adapter-env row for a (adapter, key) pair. Used when a
+    /// catalog entry's token is cleared, so no sealed copy of the old secret
+    /// remains on disk or in a node's environment.
+    pub async fn remove_adapter_env_by_key(&self, adapter: &str, key: &str) -> Result<u64> {
+        let ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM adapter_env WHERE adapter = ? AND key = ?",
+        )
+        .bind(adapter)
+        .bind(key)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut removed = 0u64;
+        for id in ids {
+            removed += self.remove_adapter_env(id).await?;
+        }
+        Ok(removed)
+    }
+
     /// Record (or replace) a node's public key.
     ///
     /// Returns true when the stored key changed. A **different** key means

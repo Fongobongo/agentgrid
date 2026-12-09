@@ -13,8 +13,12 @@ use auth::Claims;
 mod config;
 #[path = "internal/diff_scan.rs"]
 mod diff_scan;
+#[path = "internal/gateway_supervisor.rs"]
+mod gateway_supervisor;
 pub mod ha;
 mod middleware;
+#[path = "internal/model_check.rs"]
+mod model_check;
 #[path = "internal/net.rs"]
 mod net;
 #[path = "internal/notify.rs"]
@@ -22,6 +26,8 @@ mod notify;
 mod routes;
 #[path = "internal/scope_scan.rs"]
 mod scope_scan;
+#[path = "internal/telegram_secret.rs"]
+mod telegram_secret;
 pub mod services;
 pub mod store;
 mod tls;
@@ -114,6 +120,23 @@ pub struct AppState {
     /// Plan 0.3 2.2: connected WS nodes (ADR 0009). The pump task pushes
     /// assignments through this registry; poll-based nodes never touch it.
     pub ws_registry: std::sync::Arc<ws::WsRegistry>,
+    /// Optional supervisor for the separate `agentgrid-gateway` process.
+    pub gateway: std::sync::Arc<gateway_supervisor::GatewaySupervisor>,
+    /// One-shot adapter setup jobs waiting for poll-transport nodes.
+    /// Waiting STT transcription calls keyed by job id.
+    pub stt_jobs: std::sync::Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                tokio::sync::oneshot::Sender<std::result::Result<String, String>>,
+            >,
+        >,
+    >,
+    pub pending_node_setup: std::sync::Arc<
+        tokio::sync::Mutex<
+            std::collections::HashMap<String, agentgrid_common::AdapterSetupPayload>,
+        >,
+    >,
     /// Plan 1.2 (#22a): optional webhook invoked on terminal/operator-facing
     /// task events (completed, failed, awaiting review). Compatible with
     /// ntfy.sh / Telegram bot API / FCM legacy. Disabled when unset.
@@ -335,6 +358,18 @@ impl AppState {
         let provisioning = routes::provision::ProvisioningRuntime::from_env()
             .hydrate(store.clone())
             .await;
+        if let Err(e) = store.seed_stt_models().await {
+            tracing::warn!("STT preset seed failed: {e}");
+        }
+        // Children inherit this path and re-read the JWT file on every CP
+        // call, so an hourly refresh keeps long-running gateways authorised.
+        if std::env::var("AGENTGRID_GATEWAY_TOKEN_FILE").is_err() {
+            let path = std::path::Path::new(&db_path)
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("gateway.token");
+            std::env::set_var("AGENTGRID_GATEWAY_TOKEN_FILE", &path);
+        }
         let state = Arc::new(Self {
             store,
             ha,
@@ -356,6 +391,13 @@ impl AppState {
             event_rejections: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             event_gaps: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             ws_registry: std::sync::Arc::new(ws::WsRegistry::new()),
+            gateway: std::sync::Arc::new(gateway_supervisor::GatewaySupervisor::from_env(&db_path)),
+            pending_node_setup: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            stt_jobs: std::sync::Arc::new(tokio::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             notify_webhook,
             account_usage: std::sync::Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -372,6 +414,24 @@ impl AppState {
             state.assignment_notify.clone(),
             Arc::new(move || ha.is_leader()),
         );
+        // Autostart is a UI setting, but only the HA leader owns the process.
+        // The spawn happens after the Arc exists so the child can be given a
+        // freshly minted admin token by `start_gateway`.
+        if state.ha.is_leader()
+            && state
+                .store
+                .telegram_integration()
+                .await
+                .map(|c| c.autostart)
+                .unwrap_or(false)
+        {
+            let s = Arc::clone(&state);
+            tokio::spawn(async move {
+                if let Err(e) = s.start_gateway().await {
+                    tracing::warn!("telegram gateway autostart failed: {e}");
+                }
+            });
+        }
         Ok(state)
     }
 
@@ -460,6 +520,56 @@ impl AppState {
             &claims,
             &EncodingKey::from_secret(&self.jwt_secret),
         )?)
+    }
+
+    /// Start (or confirm running) the UI-managed gateway process. The child
+    /// receives a freshly minted admin JWT — generation included, so a
+    /// password rotation or demotion invalidates it like any other session.
+    pub(crate) async fn start_gateway(
+        &self,
+    ) -> anyhow::Result<gateway_supervisor::GatewayStatus> {
+        let Some((role, gen, _)) = self.store.user_auth_state("admin").await? else {
+            anyhow::bail!("no admin user exists to mint the gateway token");
+        };
+        if role != agentgrid_common::ROLE_ADMIN {
+            anyhow::bail!("admin user is not an admin");
+        }
+        let token = self.issue_token("admin", agentgrid_common::ROLE_ADMIN, gen)?;
+        self.write_gateway_token(&token)?;
+        self.gateway.start(&token).await
+    }
+
+    fn gateway_token_file(&self) -> std::path::PathBuf {
+        std::env::var("AGENTGRID_GATEWAY_TOKEN_FILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::path::Path::new(&self.db_path)
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new("."))
+                    .join("gateway.token")
+            })
+    }
+
+    fn write_gateway_token(&self, token: &str) -> anyhow::Result<()> {
+        let path = self.gateway_token_file();
+        std::fs::write(&path, token)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+
+    /// Refresh the token file used by a running gateway. Its JWT expires in
+    /// 12 h, so this is called hourly; the gateway re-reads the file on every
+    /// CP request and never has to be restarted for a token refresh.
+    pub(crate) async fn refresh_gateway_token(&self) -> anyhow::Result<()> {
+        let Some((_, gen, _)) = self.store.user_auth_state("admin").await? else {
+            anyhow::bail!("no admin user exists to mint the gateway token");
+        };
+        let token = self.issue_token("admin", agentgrid_common::ROLE_ADMIN, gen)?;
+        self.write_gateway_token(&token)
     }
 
     /// Validate a JWT and return the username and role, or None if
@@ -698,6 +808,59 @@ fn start_background(state: Arc<AppState>) {
                         }
                     }
                     Err(e) => tracing::warn!("opencode profile expiry sweep failed: {e}"),
+                }
+            }
+        });
+    }
+    // Free-model health check: every 24 h by default (override with
+    // AGENTGRID_MODEL_CHECK_INTERVAL_SECS). The first run is delayed so boot
+    // is not blocked on provider HTTP calls; HA leaders only.
+    {
+        let state = state.clone();
+        let secs = crate::config::env_usize("AGENTGRID_MODEL_CHECK_INTERVAL_SECS", 86_400) as u64;
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            loop {
+                if state.ha.is_leader() {
+                    let settings = state.store.check_settings().await.unwrap_or(
+                        crate::store::model_catalog::CheckSettings {
+                            check_free: true,
+                            check_paid: false,
+                            probe_daily: true,
+                        },
+                    );
+                    let options = model_check::CheckOptions {
+                        free: settings.check_free,
+                        paid: settings.check_paid,
+                        probe: settings.probe_daily,
+                    };
+                    match model_check::check_models(&state, options).await {
+                        Ok(s) => tracing::info!(
+                            checked = s.checked,
+                            available = s.available,
+                            retired = s.retired,
+                            discovered = s.discovered,
+                            failed = s.failed,
+                            "free model check complete"
+                        ),
+                        Err(e) => tracing::warn!("free model check failed: {e}"),
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(secs.max(60))).await;
+            }
+        });
+    }
+    // Hourly JWT refresh for the supervised gateway. The child re-reads the
+    // token file per request, so no restart is needed when a token expires.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                if state.ha.is_leader() {
+                    if let Err(e) = state.refresh_gateway_token().await {
+                        tracing::warn!("gateway token refresh failed: {e}");
+                    }
                 }
             }
         });

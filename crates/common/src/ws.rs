@@ -5,9 +5,11 @@
 //! messages — assignment push, ack, cancel, heartbeat; the data plane
 //! (events, completion, artifacts) stays on the HTTP endpoints.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
-use crate::{Assignment, SealedAdapterEnvEntry};
+use crate::{Assignment, SealedAdapterEnvEntry, SttModelSpec};
 
 /// JSON envelope on the node WS channel. Serialized as
 /// `{"type": "<snake_case variant>", ...}`. One enum covers both directions;
@@ -88,6 +90,33 @@ pub enum NodeWsMsg {
         /// say". `ProxyPool::update_from_cp` cannot tell those apart without
         /// it, and a removed proxy stayed in rotation forever.
         proxy_urls_complete: bool,
+    },
+    /// Install/configure agent CLIs on the node from the operator's catalog.
+    /// `env` contains only provider keys/base URLs/model ids derived from
+    /// probe-verified catalog entries; no admin JWT or bot token is sent.
+    AdapterSetup {
+        job_id: String,
+        adapters: Vec<String>,
+        env: BTreeMap<String, String>,
+        install: bool,
+    },
+    /// Install a local STT model on the node.
+    SttSetup {
+        job_id: String,
+        model: SttModelSpec,
+    },
+    /// Transcribe one voice message; the node answers with `stt_result`.
+    SttTranscribe {
+        job_id: String,
+        model: SttModelSpec,
+        audio_b64: String,
+        filename: String,
+    },
+    /// Node → CP answer for a transcription job.
+    SttResult {
+        job_id: String,
+        text: String,
+        error: Option<String>,
     },
     /// A message this build does not know: a newer control plane, or a variant
     /// added after this node was released.

@@ -1,0 +1,68 @@
+//! Project selection for chat work: one global default plus per-Telegram-chat
+//! overrides. Repository names refer to the existing `repositories` registry.
+
+use anyhow::Result;
+
+use super::Store;
+
+impl Store {
+    pub async fn project_selection(&self) -> Result<String> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT repository FROM project_selection WHERE id = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.0).unwrap_or_default())
+    }
+
+    pub async fn set_project_selection(&self, repository: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query(
+                "INSERT INTO project_selection (id, repository) VALUES (1, ?) \
+                 ON CONFLICT(id) DO UPDATE SET repository = excluded.repository",
+            )
+            .bind(repository),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn telegram_chat_project(&self, chat_id: i64) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT repository FROM telegram_chat_projects WHERE chat_id = ?",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    pub async fn set_telegram_chat_project(
+        &self,
+        chat_id: i64,
+        repository: &str,
+    ) -> Result<()> {
+        self.write_one(
+            sqlx::query(
+                "INSERT INTO telegram_chat_projects (chat_id, repository, updated_at) \
+                 VALUES (?, ?, ?) \
+                 ON CONFLICT(chat_id) DO UPDATE SET \
+                    repository = excluded.repository, updated_at = excluded.updated_at",
+            )
+            .bind(chat_id)
+            .bind(repository)
+            .bind(super::now_iso()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn repository_exists(&self, name: &str) -> Result<bool> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM repositories WHERE name = ?")
+                .bind(name)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.is_some())
+    }
+}
