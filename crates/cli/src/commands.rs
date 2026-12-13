@@ -241,6 +241,7 @@ async fn cmd_resume(client: &reqwest::Client, base: &str, a: ResumeArgs) -> Resu
     err_if_fail(resp.status(), "attempt")?;
     let att: agentgrid_common::AttemptView = resp.json().await.context("parse attempt response")?;
     let req = CreateTaskRequest {
+        role_id: None,
         parent_acp_session_id: att.parent_acp_session_id,
         ..CreateTaskRequest::new(att.prompt, "*", att.adapter)
     };
@@ -388,6 +389,7 @@ async fn cmd_issue(client: &reqwest::Client, base: &str, a: IssueArgs) -> Result
                 None
             };
             let req = CreateTaskRequest {
+                role_id: None,
                 github_push: push,
                 github_repo: full_name,
                 github_issue: Some(number),
@@ -434,6 +436,7 @@ async fn cmd_run(client: &reqwest::Client, base: &str, a: RunArgs) -> Result<()>
         let mut task_ids = Vec::new();
         for member in &models {
             let req = CreateTaskRequest {
+                role_id: None,
                 timeout_secs: a.timeout,
                 validation_command: a.validate.clone(),
                 security_profile: a.security_profile.clone(),
@@ -473,6 +476,7 @@ async fn cmd_run(client: &reqwest::Client, base: &str, a: RunArgs) -> Result<()>
         None
     };
     let req = CreateTaskRequest {
+        role_id: None,
         requested_node_id: a.node,
         timeout_secs: a.timeout,
         validation_command: a.validate,
@@ -1111,6 +1115,7 @@ async fn cmd_review(client: &reqwest::Client, base: &str, a: ReviewArgs) -> Resu
     let mut task_ids = Vec::new();
     for member in &a.models {
         let req = CreateTaskRequest {
+            role_id: None,
             consensus_group_id: Some(group.clone()),
             consensus_member: Some(member.clone()),
             consensus_mode: Some("review".into()),

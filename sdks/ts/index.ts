@@ -48,6 +48,7 @@ export interface Task {
   repository: string;
   prompt: string;
   adapter: string;
+  role_id?: number | null;
   status: TaskStatus;
   created_at: string;
   finished_at: string | null;
@@ -83,6 +84,8 @@ export interface Task {
 export interface CreateTaskInput {
   /** Adapter to run (`opencode`, `claude-code`, `mock`, ...). */
   adapter: string;
+  /** Specialized agent role; CP resolves prompt/skills/MCP/guard. */
+  role_id?: number;
   requested_node_id?: string;
   timeout_secs?: number;
   validation_command?: string;

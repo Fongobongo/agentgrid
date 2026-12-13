@@ -26,6 +26,7 @@ async fn ingest_events_reports_contiguous_prefix_and_dedup() {
         .node_id;
     let _task = s
         .create_task(&CreateTaskRequest {
+            role_id: None,
             prompt: "p".into(),
             repository: String::new(),
             adapter: "mock".into(),
@@ -152,6 +153,7 @@ async fn get_events_tail_serves_last_n_ascending() {
         .node_id;
     let task = s
         .create_task(&CreateTaskRequest {
+            role_id: None,
             prompt: "p".into(),
             repository: String::new(),
             adapter: "mock".into(),
@@ -257,6 +259,7 @@ async fn ingest_events_batch_intra_dedup_and_single_txn() {
         .node_id;
     let _task = s
         .create_task(&CreateTaskRequest {
+            role_id: None,
             prompt: "p".into(),
             repository: String::new(),
             adapter: "mock".into(),

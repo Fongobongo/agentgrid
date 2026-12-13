@@ -93,6 +93,112 @@ pub struct ConversationMessage {
     pub created_at: String,
 }
 
+/// A specialized agent role. A brain/planner step can split work into a
+/// programmer and a tester, each with its own prompt, skills, MCP subset and
+/// tool/network policy — the pattern used by Orca Ensemble, Orkas and
+/// Agency Orchestrator role files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentRole {
+    pub id: i64,
+    pub name: String,
+    pub system_prompt: String,
+    pub adapter: String,
+    #[serde(default)]
+    pub model_id: Option<i64>,
+    #[serde(default)]
+    pub pinned_skills: Vec<String>,
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
+    #[serde(default)]
+    pub guard_allow: String,
+    #[serde(default)]
+    pub guard_deny: String,
+    #[serde(default)]
+    pub network_mode: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentRoleCreate {
+    pub name: String,
+    pub system_prompt: String,
+    /// Empty means "inherit the task/step adapter" — a role should not force
+    /// every node to run a different CLI unless the operator says so.
+    #[serde(default)]
+    pub adapter: String,
+    #[serde(default)]
+    pub model_id: Option<i64>,
+    #[serde(default)]
+    pub pinned_skills: Vec<String>,
+    #[serde(default)]
+    pub mcp_server_ids: Vec<String>,
+    #[serde(default)]
+    pub guard_allow: String,
+    #[serde(default)]
+    pub guard_deny: String,
+    #[serde(default)]
+    pub network_mode: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Partial update for a specialized role. Every field is optional; only the
+/// ones present change (the audit log records which were touched).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentRolePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<Option<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_skills: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_allow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_deny: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl AgentRole {
+    /// The prompt the agent actually sees: the role's own system prompt plus
+    /// a short brief listing its pinned skills. Skills are also enforced by
+    /// the node (only these names are injected / trusted), but naming them in
+    /// the prompt helps adapters that do not expose a skill-discovery tool.
+    pub fn effective_system_prompt(&self) -> String {
+        let mut out = self.system_prompt.trim().to_string();
+        if !self.pinned_skills.is_empty() {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("## Skills available to this role\n");
+            for s in &self.pinned_skills {
+                out.push_str(&format!("- {s}\n"));
+            }
+        }
+        out
+    }
+
+    /// True when this role is allowed to change files. The node uses it in
+    /// addition to (never instead of) the workflow verifier read-only flag.
+    pub fn may_write(&self) -> bool {
+        !self.read_only
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateConversationRequest {
     pub adapter: String,

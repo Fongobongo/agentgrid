@@ -111,6 +111,7 @@ async fn create_and_assign(app: &Router, node_id: &str, cred: &str, prompt: &str
         protocol_version: None,
     };
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: prompt.into(),
         repository: "demo".into(),
         adapter: "mock".into(),

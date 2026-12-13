@@ -330,6 +330,7 @@ async fn artifact_list_returns_names_and_meta_in_order() {
     // A task with no attempts lists empty (no panic on missing latest).
     let other = s
         .create_task(&agentgrid_common::CreateTaskRequest {
+            role_id: None,
             prompt: "x".into(),
             repository: "*".into(),
             adapter: "mock".into(),

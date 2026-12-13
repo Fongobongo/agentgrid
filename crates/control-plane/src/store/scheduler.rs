@@ -41,6 +41,9 @@ struct AssignmentFields {
     max_tokens: Option<i64>,
     max_cost_cents: Option<i64>,
     workflow_role: Option<String>,
+    /// Stage 20: fully resolved specialized role, embedded so the node needs
+    /// no second request and cannot act on a different config than the planner.
+    role: Option<agentgrid_common::AgentRole>,
 }
 fn finish_assignment(
     attempt_id: String,
@@ -88,6 +91,7 @@ fn finish_assignment(
         max_tokens: f.max_tokens.map(|v| v.max(0) as u64),
         max_cost_cents: f.max_cost_cents.map(|v| v.max(0) as u64),
         workflow_role: f.workflow_role,
+        role: f.role,
     }
 }
 
@@ -103,7 +107,7 @@ impl Store {
     pub async fn unacked_assignments(&self, node_id: &str) -> Result<Vec<Assignment>> {
         let rows = sqlx::query(
             "SELECT a.id AS attempt_id, a.number, a.fencing_token, \
-                    t.id AS task_id, t.prompt, t.adapter, t.repository, t.timeout_secs, \
+                    t.id AS task_id, t.prompt, t.adapter, t.role_id, t.repository, t.timeout_secs, \
                     t.validation_command AS task_validation, t.base_commit, \
                     t.parent_acp_session_id, t.network_mode, t.group_id, \
                     t.consensus_group_id, t.consensus_member, t.opencode_override, \
@@ -131,6 +135,8 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
             let read_only = role.as_deref() == Some("verifier");
+            // Stage 20: resolve the specialized role config for this task.
+            let agent_role = self.role_for_task(&task_id).await?;
             // Stage 10: carry the owning workflow role (if any) so cluster
             // executors can select the executor/verifier side.
             let workflow_role = role.clone();
@@ -190,6 +196,7 @@ impl Store {
                     max_tokens: c.try_get::<Option<i64>, _>("max_tokens").ok().flatten(),
                     max_cost_cents: c.try_get::<Option<i64>, _>("max_cost_cents").ok().flatten(),
                     workflow_role,
+                    role: agent_role,
                 },
             ));
         }
@@ -249,7 +256,7 @@ impl Store {
         .await?;
         let avoid_exempt: i64 = i64::from(other_online == 0);
         let cands = sqlx::query(
-            "SELECT id, prompt, adapter, repository, timeout_secs, validation_command, base_commit, parent_acp_session_id, created_at, security_profile, network_mode, group_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents FROM tasks \
+            "SELECT id, prompt, adapter, role_id, repository, timeout_secs, validation_command, base_commit, parent_acp_session_id, created_at, security_profile, network_mode, group_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents FROM tasks \
              WHERE status = 'queued' AND (requested_node_id IS NULL OR requested_node_id = ?) \
                AND (avoid_node_id IS NULL OR avoid_node_id != ? OR ? = 1) \
              ORDER BY created_at ASC",
@@ -592,6 +599,9 @@ impl Store {
                 break;
             }
             let task_id: String = c.try_get("id")?;
+            // Stage 20: resolve the specialized role once per task; its full
+            // config is embedded in the assignment sent to the node.
+            let agent_role = self.role_for_task(&task_id).await?;
             let prompt: String = c.try_get("prompt")?;
             let adapter: String = c.try_get("adapter")?;
             let repository: String = c.try_get("repository")?;
@@ -725,6 +735,7 @@ impl Store {
                         // Stage 10: prefetched role_runs map — None for
                         // direct (non-workflow) tasks.
                         workflow_role,
+                        role: agent_role,
                     },
                 ),
                 created_at,

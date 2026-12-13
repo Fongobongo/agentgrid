@@ -268,6 +268,8 @@ export interface CreateTaskInput {
   prompt: string;
   repository: string;
   adapter: string;
+  /** Specialized agent role (Stage 20). CP resolves prompt/skills/MCP/guard. */
+  role_id?: number;
   requested_node_id?: string;
   timeout_secs?: number;
   validation_command?: string;
@@ -963,6 +965,69 @@ export function createAgent(body: {
 
 export function listAgentActions(agentId: string): Promise<AgentAction[]> {
   return listGet(`/v1/agents/${agentId}/actions`);
+}
+
+// ---- Specialized agent roles (Stage 20) ----
+
+export interface AgentRole {
+  id: number;
+  name: string;
+  system_prompt: string;
+  adapter: string;
+  model_id: number | null;
+  pinned_skills: string[];
+  mcp_server_ids: string[];
+  guard_allow: string;
+  guard_deny: string;
+  network_mode: string;
+  read_only: boolean;
+  enabled: boolean;
+}
+
+export interface AgentRolePatch {
+  name?: string;
+  system_prompt?: string;
+  adapter?: string;
+  model_id?: number | null;
+  pinned_skills?: string[];
+  mcp_server_ids?: string[];
+  guard_allow?: string;
+  guard_deny?: string;
+  network_mode?: string;
+  read_only?: boolean;
+  enabled?: boolean;
+}
+
+export function listAgentRoles(): Promise<AgentRole[]> {
+  return getJson("/v1/agent-roles");
+}
+
+export function createAgentRole(body: {
+  name: string;
+  system_prompt: string;
+  adapter?: string;
+  model_id?: number | null;
+  pinned_skills?: string[];
+  mcp_server_ids?: string[];
+  guard_allow?: string;
+  guard_deny?: string;
+  network_mode?: string;
+  read_only?: boolean;
+}): Promise<AgentRole> {
+  return postJson("/v1/agent-roles", body);
+}
+
+export async function updateAgentRole(
+  id: number,
+  patch: AgentRolePatch,
+): Promise<AgentRole> {
+  const r = await req("PATCH", `/v1/agent-roles/${id}`, patch);
+  await reqOk(r);
+  return r.json();
+}
+
+export async function deleteAgentRole(id: number): Promise<void> {
+  await reqOk(await req("DELETE", `/v1/agent-roles/${id}`));
 }
 
 // ---- Conversations (multi-turn chat over tasks) ----

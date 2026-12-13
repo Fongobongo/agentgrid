@@ -151,6 +151,7 @@ pub async fn append_conversation_message(
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
     let mut task_req = CreateTaskRequest {
+        role_id: None,
         parent_acp_session_id,
         ..CreateTaskRequest::new(prompt, conv.repository.clone(), conv.adapter.clone())
     };

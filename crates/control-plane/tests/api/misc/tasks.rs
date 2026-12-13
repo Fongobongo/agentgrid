@@ -13,6 +13,7 @@ async fn list_tasks_filters_by_status_repository_node() {
     // (reuse TaskView creation through the API).
     let mk = |repo: &str| {
         serde_json::to_string(&CreateTaskRequest {
+            role_id: None,
             prompt: "p".into(),
             repository: repo.into(),
             adapter: "mock".into(),
@@ -111,6 +112,7 @@ async fn list_tasks_keyset_pagination() {
     // Create 5 tasks (created_at is assigned server-side, in order).
     let mk = |prompt: &str| {
         serde_json::to_string(&CreateTaskRequest {
+            role_id: None,
             prompt: prompt.into(),
             repository: "repo".into(),
             adapter: "mock".into(),
@@ -236,6 +238,7 @@ async fn create_task_response_matches_the_stored_row() {
     let app = build_router(state);
     let token = test_token(&app).await;
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: "echo every field".into(),
         repository: "demo".into(),
         adapter: "mock".into(),
@@ -306,6 +309,7 @@ async fn approvals_keyset_pagination() {
 
     // Create a real task, then 5 approvals through the API.
     let task_req = CreateTaskRequest {
+        role_id: None,
         prompt: "page approvals".into(),
         repository: "demo".into(),
         adapter: "mock".into(),
@@ -441,6 +445,7 @@ async fn attempt_detail_and_tag_crud() {
 
     // Create + assign a task so an attempt exists.
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: "tag me please".into(),
         repository: "demo".into(),
         adapter: "mock".into(),
@@ -588,6 +593,7 @@ async fn create_task_rejects_credential_env_override() {
     let mut overrides = std::collections::BTreeMap::new();
     overrides.insert("OPENAI_API_KEY".into(), "sk-should-never-land".into());
     let body = serde_json::to_string(&CreateTaskRequest {
+        role_id: None,
         prompt: "p".into(),
         repository: "demo".into(),
         adapter: "mock".into(),

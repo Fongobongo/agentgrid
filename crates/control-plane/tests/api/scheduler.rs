@@ -5,6 +5,7 @@ async fn cancel_queued_marks_cancelled() {
     let state = AppState::open_temp().await.unwrap();
     let app = build_router(state);
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: "x".into(),
         repository: "demo".into(),
         adapter: "mock".into(),
@@ -1249,6 +1250,7 @@ async fn task_auto_retry_requeues_until_budget_exhausted() {
     let task = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            role_id: None,
             prompt: "auto-retry fixture".into(),
             repository: "demo".into(),
             adapter: "mock".into(),
@@ -1287,6 +1289,7 @@ async fn task_auto_retry_requeues_until_budget_exhausted() {
     let t1 = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            role_id: None,
             prompt: "no-retry fixture".into(),
             repository: "demo".into(),
             adapter: "mock".into(),

@@ -186,6 +186,12 @@ pub struct Assignment {
     pub repository: String,
     pub prompt: String,
     pub adapter: String,
+    /// Specialized agent role resolved by the control plane. Carries the full
+    /// config (system prompt, pinned skills, MCP subset, tool guard, network
+    /// mode) so the node needs no extra round trip and cannot drift from the
+    /// decision the planner made. `None` = a plain, unspecialized task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
     pub number: u32,
     /// Seconds before the node should forcibly kill the attempt.
     pub timeout_secs: u64,

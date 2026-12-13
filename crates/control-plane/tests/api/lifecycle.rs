@@ -238,6 +238,7 @@ async fn validation_failure_must_not_report_success() {
     let (node_id, cred) = enroll(&app, "node-v", vec!["mock".into()], vec!["*".into()]).await;
 
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: "do thing".into(),
         repository: "demo".into(),
         adapter: "mock".into(),

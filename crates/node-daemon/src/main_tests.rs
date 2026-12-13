@@ -661,6 +661,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            role: None,
             attempt_id: format!("att-{}", uuid::Uuid::new_v4()),
             fencing_token: String::new(),
             task_id: "t1".into(),
@@ -811,6 +812,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            role: None,
             attempt_id: format!("att-{}", uuid::Uuid::new_v4()),
             fencing_token: String::new(),
             task_id: "t1".into(),
@@ -975,6 +977,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            role: None,
             attempt_id: format!("att-hang-{}", uuid::Uuid::new_v4()),
             fencing_token: String::new(),
             task_id: "t1".into(),
@@ -1109,6 +1112,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            role: None,
             attempt_id: format!("att-crash-{}", uuid::Uuid::new_v4()),
             fencing_token: String::new(),
             task_id: "t1".into(),
@@ -1244,6 +1248,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            role: None,
             attempt_id: format!("att-cancel-{}", uuid::Uuid::new_v4()),
             task_id: "t1".into(),
             fencing_token: String::new(),
@@ -1451,6 +1456,7 @@ mod tests {
             .unwrap();
 
             let assignment = Assignment {
+                role: None,
                 attempt_id: format!("att-{}", uuid::Uuid::new_v4()),
                 fencing_token: String::new(),
                 task_id: "t1".into(),

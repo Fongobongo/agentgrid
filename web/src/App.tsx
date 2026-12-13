@@ -20,6 +20,7 @@ import CpMigration from "./components/CpMigration";
 import Telegram from "./components/Telegram";
 import ModelCatalog from "./components/ModelCatalog";
 import Agents from "./components/Agents";
+import AgentRoles from "./components/AgentRoles";
 import Conversations from "./components/Conversations";
 import SharedContext from "./components/SharedContext";
 import McpServers from "./components/McpServers";
@@ -49,6 +50,7 @@ function parseHash(): { name: string; id?: string; unknown?: boolean } {
     "users",
     "learnings",
     "agents",
+    "agent-roles",
     "conversations",
     "context",
     "mcp",
@@ -125,6 +127,7 @@ const NAV_GROUPS: NavGroup[] = [
     title: "Agents & Skills",
     items: [
       { label: "Agents", route: { name: "agents" }, hash: "#/agents" },
+      { label: "Roles", route: { name: "agent-roles" }, hash: "#/agent-roles" },
       { label: "Profiles", route: { name: "profiles" }, hash: "#/profiles" },
       { label: "Skills", route: { name: "skills" }, hash: "#/skills" },
       { label: "Learnings", route: { name: "learnings" }, hash: "#/learnings" },
@@ -433,6 +436,7 @@ export default function App() {
             />
           )}
           {route.name === "agents" && <Agents />}
+          {route.name === "agent-roles" && <AgentRoles />}
           {route.name === "profiles" && <AgentProfiles />}
           {route.name === "learnings" && <Learnings />}
           {route.name === "conversations" && <Conversations />}

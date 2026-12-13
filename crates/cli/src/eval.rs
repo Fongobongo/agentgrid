@@ -295,6 +295,7 @@ async fn run_case(
     timeout_secs: u64,
 ) -> Result<CaseResult> {
     let req = CreateTaskRequest {
+        role_id: None,
         base_commit: case.base_commit.clone(),
         validation_command: case.validation_command.clone(),
         ..CreateTaskRequest::new(

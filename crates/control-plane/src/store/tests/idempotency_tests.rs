@@ -41,6 +41,7 @@ async fn a_retried_key_returns_the_original_task() {
         .await
         .unwrap();
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: "do the work".into(),
         repository: "demo".into(),
         adapter: "mock".into(),

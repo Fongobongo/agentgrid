@@ -28,6 +28,15 @@ use crate::event_sink::EventSink;
 use crate::git;
 use crate::io::upload_if_exists;
 use crate::outbox;
+
+/// Parse a role's CSV guard list. Empty/whitespace entries are dropped so a
+/// blank role guard cleanly falls back to the node-wide policy.
+fn parse_guard_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
 use crate::process_supervisor;
 use crate::profiles::{
     agent_profile, check_adapter_compatibility, fetch_agent_profile, native_projection_files,
@@ -139,11 +148,19 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
     // autonomy + resource limits); fall back to env for the system prompt
     // (env sources are text-only, no autonomy/limits).
     let cp_profile = fetch_agent_profile(&client, &cfg.base(), &assignment.adapter).await;
-    let prompt_text: Option<String> = cp_profile
+    // Stage 20: a specialized role's prompt wins over the adapter profile.
+    let prompt_text: Option<String> = assignment
+        .role
         .as_ref()
-        .map(|p| p.system_prompt.clone())
+        .map(|r| r.effective_system_prompt())
         .filter(|s| !s.is_empty())
-        .or_else(|| agent_profile(&assignment.adapter));
+        .or_else(|| {
+            cp_profile
+                .as_ref()
+                .map(|p| p.system_prompt.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| agent_profile(&assignment.adapter))
+        });
     if let Some(text) = &prompt_text {
         // Plan 1.13 follow-up: inject a top-level symbol digest from a
         // `ag index --out <path>` run on the worktree into the system prompt,
@@ -921,8 +938,18 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
             // A single Arc is shared for the whole attempt; the same instance
             // enforces the policy on every tool_call line.
             std::sync::Arc::new(crate::command_guard::CommandGuard::new(
-                cfg.guard_deny.clone(),
-                cfg.guard_allow.clone(),
+                assignment
+                    .role
+                    .as_ref()
+                    .map(|r| parse_guard_list(&r.guard_deny))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| cfg.guard_deny.clone()),
+                assignment
+                    .role
+                    .as_ref()
+                    .map(|r| parse_guard_list(&r.guard_allow))
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| cfg.guard_allow.clone()),
             )),
         )
         .await

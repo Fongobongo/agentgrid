@@ -13,6 +13,9 @@ mod workflow_tests;
 mod agent_tests;
 
 #[cfg(test)]
+mod roles_tests;
+
+#[cfg(test)]
 mod verifier_ro_tests;
 
 #[cfg(test)]

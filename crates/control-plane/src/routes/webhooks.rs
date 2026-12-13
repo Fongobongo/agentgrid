@@ -160,6 +160,7 @@ pub async fn github_issue_webhook(
     // bucket (and one node cache directory).
     let repository = full_name.clone().unwrap_or(repo_name);
     let req = agentgrid_common::CreateTaskRequest {
+        role_id: None,
         // Write-back: the node pushes the agent branch, opens a PR and
         // comments on this issue after a successful finish.
         github_push: full_name.is_some(),

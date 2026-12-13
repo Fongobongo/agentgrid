@@ -230,6 +230,10 @@ pub struct CreateTaskRequest {
     pub prompt: String,
     pub repository: String,
     pub adapter: String,
+    /// Specialized agent role (programmer/tester/reviewer...). CP resolves it
+    /// into the role's system prompt, skills, MCP subset and tool policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<i64>,
     #[serde(default)]
     pub requested_node_id: Option<String>,
     /// Optional per-task timeout in seconds (server default if unset).
@@ -431,6 +435,9 @@ pub struct TaskView {
     /// For review groups: the task id whose changes.patch is judged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_of: Option<String>,
+    /// Specialized agent role attached by the planner (informational).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<i64>,
     /// Feature "opencode profiles": the per-task override attached to this
     /// task (echoed from CreateTaskRequest). Not part of scheduling
     /// semantics — informational for dashboards.

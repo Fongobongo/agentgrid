@@ -308,6 +308,7 @@ impl Store {
                 };
                 for a in due {
                     let req = agentgrid_common::CreateTaskRequest {
+                        role_id: None,
                         agent_id: Some(a.id.clone()),
                         ..agentgrid_common::CreateTaskRequest::new(a.prompt.clone(), "*", "mock")
                     };

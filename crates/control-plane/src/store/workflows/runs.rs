@@ -922,6 +922,7 @@ impl Store {
                     .or(run.adapter.as_deref())
                     .unwrap_or("mock");
                 let req = CreateTaskRequest {
+                    role_id: None,
                     adapter_env_overrides,
                     opencode_override,
                     ..CreateTaskRequest::new(prompt, repo.clone(), front_adapter.to_string())
@@ -987,6 +988,7 @@ impl Store {
                                                 let _ = self.cancel_task(&current).await;
                                             }
                                             let req = CreateTaskRequest {
+                                                role_id: None,
                                                 requested_node_id: step.requested_node_id.clone(),
                                                 base_commit: step
                                                     .base_commit
@@ -1048,6 +1050,7 @@ impl Store {
                                 match agentgrid_common::parse_retry_verdict(&text) {
                                     agentgrid_common::RetryVerdict::Retry(corrected) => {
                                         let req = CreateTaskRequest {
+                                            role_id: None,
                                             requested_node_id: step.requested_node_id.clone(),
                                             base_commit: step
                                                 .base_commit
@@ -1294,6 +1297,7 @@ impl Store {
                                     let retryable = step.retryable.unwrap_or(false);
                                     if retryable && attempts < max {
                                         let req = CreateTaskRequest {
+                                            role_id: None,
                                             requested_node_id: step.requested_node_id.clone(),
                                             base_commit: step
                                                 .base_commit
@@ -1350,6 +1354,7 @@ impl Store {
                                             .or(run.adapter.as_deref())
                                             .unwrap_or("mock");
                                         let req = CreateTaskRequest {
+                                            role_id: None,
                                             adapter_env_overrides,
                                             opencode_override,
                                             ..CreateTaskRequest::new(
@@ -1469,6 +1474,7 @@ impl Store {
                                                 u.prompt, feedback
                                             );
                                                 let req = CreateTaskRequest {
+                                                    role_id: None,
                                                     requested_node_id: u.requested_node_id.clone(),
                                                     base_commit: u
                                                         .base_commit
@@ -1600,6 +1606,11 @@ impl Store {
                         };
                         let (opencode_override, adapter_env_overrides) =
                             role_model(&run, step.role, step.expandable);
+                        // Stage 20: map the workflow role onto a specialized
+                        // node agent. A plan that emits a Worker step and a
+                        // Verifier step therefore runs a programmer and a
+                        // tester, each with its own prompt/skills/MCP/guard.
+                        let role_id = self.role_id_for_workflow_role(step.role).await?;
                         // The verifier is the same brain actor that planned the
                         // work: same node, same ACP session, same model config.
                         let requested_node_id = if step.role == WorkflowRole::Verifier {
@@ -1617,6 +1628,7 @@ impl Store {
                         let req = CreateTaskRequest {
                             requested_node_id,
                             parent_acp_session_id,
+                            role_id,
                             opencode_override,
                             adapter_env_overrides,
                             base_commit: step

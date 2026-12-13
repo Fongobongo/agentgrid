@@ -621,6 +621,7 @@ mod tests {
 
     fn ctx_test_assignment() -> agentgrid_common::Assignment {
         agentgrid_common::Assignment {
+            role: None,
             attempt_id: "att-ctx".into(),
             fencing_token: String::new(),
             task_id: "t1".into(),

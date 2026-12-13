@@ -9,6 +9,7 @@ async fn task_group_id_persists_through_create_and_assignment() {
     let s = temp_store().await;
     let task = s
         .create_task(&agentgrid_common::CreateTaskRequest {
+            role_id: None,
             prompt: "do x".into(),
             repository: "*".into(),
             adapter: "mock".into(),
@@ -229,6 +230,7 @@ async fn total_tokens_cost_sums_metric_events_fleet_wide() {
     assert_eq!(s.total_tokens_cost().await.unwrap(), (0, 0));
     let task = s
         .create_task(&CreateTaskRequest {
+            role_id: None,
             prompt: "direct".into(),
             repository: "*".into(),
             adapter: "mock".into(),

@@ -58,6 +58,7 @@ class Task(TypedDict, total=False):
     repository: str
     prompt: str
     adapter: str
+    role_id: int | None
     status: str
     created_at: str
     finished_at: str | None
@@ -164,6 +165,7 @@ class Agentgrid:
         repository: str,
         *,
         adapter: str,
+        role_id: int | None = None,
         requested_node_id: str | None = None,
         timeout_secs: int | None = None,
         validation_command: str | None = None,
@@ -207,6 +209,7 @@ class Agentgrid:
             "prompt": prompt,
             "repository": repository,
             "adapter": adapter,
+            "role_id": role_id,
             "requested_node_id": requested_node_id,
             "timeout_secs": timeout_secs,
             "validation_command": validation_command,

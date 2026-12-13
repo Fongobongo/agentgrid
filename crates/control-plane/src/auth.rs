@@ -132,6 +132,8 @@ pub struct AuthedUser {
 /// default for a new GET is admin-only.
 const OPERATOR_READ: &[&str] = &[
     "/v1/auth/me",
+    "/v1/agent-roles",
+    "/v1/agent-roles/{id}",
     "/v1/agents",
     "/v1/agents/{id}/actions",
     "/v1/approvals",

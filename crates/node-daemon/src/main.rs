@@ -109,13 +109,23 @@ async fn drive_acp_session(
             }
         },
     };
+    // Stage 20: a specialized role's prompt wins over the adapter-wide
+    // profile. The role is shipped inside the assignment, so an executor
+    // never has to guess which actor it is running as.
+    let role_profile = assignment
+        .role
+        .as_ref()
+        .map(|r| r.effective_system_prompt())
+        .filter(|s| !s.is_empty());
     // Stage 13: prefer the control-plane active profile; fall back to env.
     let cp_profile = fetch_agent_profile(client, &cfg.base(), &assignment.adapter).await;
-    let profile_text = cp_profile
-        .as_ref()
-        .map(|p| p.system_prompt.clone())
-        .filter(|s| !s.is_empty())
-        .or_else(|| agent_profile(&assignment.adapter));
+    let profile_text = role_profile.or_else(|| {
+        cp_profile
+            .as_ref()
+            .map(|p| p.system_prompt.clone())
+            .filter(|s| !s.is_empty())
+            .or_else(|| agent_profile(&assignment.adapter))
+    });
     // Audit X-N4: the env the agent MUST see even inside a container (ACP /
     // wrapper parity). The backend applies env only to the `docker` client
     // process, so without forwarding here sandboxed ACP agents lost
@@ -359,9 +369,15 @@ async fn drive_acp_session(
             rate_limited: false,
         });
     }
-    let mcp_subset = cp_profile
+    // Stage 20: the role's MCP subset overrides the adapter profile's subset.
+    // An empty subset means "all enabled servers" (the historical behaviour),
+    // so a role that wants none must list a server id that does not exist —
+    // use the role's tool guard to narrow capabilities instead.
+    let mcp_subset = assignment
+        .role
         .as_ref()
-        .map(|p| p.mcp_server_ids.clone())
+        .map(|r| r.mcp_server_ids.clone())
+        .or_else(|| cp_profile.as_ref().map(|p| p.mcp_server_ids.clone()))
         .unwrap_or_default();
     let mcp_payload = mcp_servers_payload(client, &cfg.base(), &mcp_subset).await;
     let session_id = match acp
@@ -450,6 +466,19 @@ async fn drive_acp_session(
 
     let acp3 = acp.clone();
     let mut prompt_text = assignment.prompt.clone();
+    // Stage 20: a short role brief makes the specialization unambiguous even
+    // to adapters that ignore AGENTGRID_SYSTEM_PROMPT.
+    if let Some(role) = &assignment.role {
+        prompt_text.push_str(&format!(
+            "\n\n## Active role: {}\n{}\n",
+            role.name,
+            if role.read_only {
+                "Read-only role: verify and report; do not edit source files."
+            } else {
+                "Implementation role: you may edit source files."
+            }
+        ));
+    }
     // Stage 11 (CTX): append a repo context pack. An external indexer
     // (`AGENTGRID_CTX_BIN`) serves warm cache packs without re-indexing;
     // unset/missing/failing → Noop (empty body, agent proceeds pack-less).

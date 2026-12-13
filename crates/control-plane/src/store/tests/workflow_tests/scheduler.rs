@@ -20,6 +20,7 @@ async fn scheduler_records_latency_metric() {
     let resp = s.enroll_node(&node).await.unwrap().expect("node enroll");
     let node_id = resp.node_id;
     let task = CreateTaskRequest {
+        role_id: None,
         prompt: "do".into(),
         repository: String::new(),
         adapter: "mock".into(),
@@ -87,6 +88,7 @@ async fn assign_batch_hundred_tasks_one_write_txn() {
     let node_id = s.enroll_node(&node).await.unwrap().expect("enroll").node_id;
     for i in 0..100 {
         s.create_task(&CreateTaskRequest {
+            role_id: None,
             prompt: format!("task {i}"),
             repository: String::new(),
             adapter: "mock".into(),
@@ -153,6 +155,7 @@ async fn concurrent_nodes_never_double_assign_one_task() {
         node_ids.push(s.enroll_node(&node).await.unwrap().expect("enroll").node_id);
     }
     s.create_task(&CreateTaskRequest {
+        role_id: None,
         prompt: "one task".into(),
         repository: String::new(),
         adapter: "mock".into(),

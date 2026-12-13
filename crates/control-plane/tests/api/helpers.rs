@@ -219,6 +219,7 @@ pub(crate) async fn create_task_with(
     retry_on_node_loss: Option<bool>,
 ) -> String {
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: prompt.into(),
         repository: "demo".into(),
         adapter: "mock".into(),
@@ -401,6 +402,7 @@ pub(crate) async fn create_task_only(
     node: Option<String>,
 ) -> String {
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: "x".into(),
         repository: repo.into(),
         adapter: adapter.into(),
@@ -476,6 +478,7 @@ pub(crate) async fn setup_two_nodes(
     let (node_a, cred_a) = enroll(app, "iso-a", vec!["mock".into()], vec!["*".into()]).await;
     let (node_b, cred_b) = enroll(app, "iso-b", vec!["mock".into()], vec!["*".into()]).await;
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: prompt.into(),
         repository: "demo".into(),
         adapter: "mock".into(),
@@ -594,6 +597,7 @@ pub(crate) async fn create_task(
     requested_node: Option<&str>,
 ) -> String {
     let req = CreateTaskRequest {
+        role_id: None,
         prompt: "do thing".into(),
         repository: "demo".into(),
         adapter: adapter.into(),

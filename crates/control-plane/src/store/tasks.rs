@@ -49,13 +49,14 @@ impl Store {
         let now = now_iso();
         let timeout_secs = req.timeout_secs.unwrap_or(3600) as i64;
         sqlx::query(
-            "INSERT INTO tasks (id, repository, prompt, adapter, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, repository, prompt, adapter, role_id, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&id)
         .bind(&req.repository)
         .bind(&req.prompt)
         .bind(&req.adapter)
+        .bind(req.role_id)
         .bind(&req.requested_node_id)
         .bind(&req.base_commit)
         .bind(&req.parent_acp_session_id)
@@ -88,6 +89,7 @@ impl Store {
             repository: req.repository.clone(),
             prompt: req.prompt.clone(),
             adapter: req.adapter.clone(),
+            role_id: req.role_id,
             status: TaskStatus::Queued,
             created_at: now,
             finished_at: None,
@@ -128,6 +130,9 @@ impl Store {
     pub async fn create_task(&self, req: &CreateTaskRequest) -> Result<TaskView> {
         let mut req = req.clone();
         self.apply_worker_default(&mut req).await?;
+        // Stage 20: the specialized role wins over the worker default — its
+        // adapter/model/network choice is explicit, not a fallback.
+        self.apply_role(&mut req).await?;
         let mut tx = self.write_txn().await?;
         let view = Self::insert_task(&req, &mut tx).await?;
         tx.commit().await?;
@@ -152,6 +157,7 @@ impl Store {
     ) -> Result<(Option<TaskView>, bool)> {
         let mut req = req.clone();
         self.apply_worker_default(&mut req).await?;
+        self.apply_role(&mut req).await?;
         let mut tx = self.write_txn().await?;
         let rows = sqlx::query(
             "SELECT key, task_id, request_hash FROM idempotency WHERE key = ? OR key = ?",
@@ -279,7 +285,7 @@ impl Store {
         // `node_id` filter joins the latest attempt's node via a correlated
         // subquery on `assigned_attempt_id`.
         let mut sql = String::from(
-            "SELECT id, repository, prompt, adapter, status, created_at, finished_at, assigned_attempt_id, validation_command, error_code, requested_node_id, base_commit, parent_acp_session_id, network_mode, security_profile, group_id, agent_id, \
+            "SELECT id, repository, prompt, adapter, role_id, status, created_at, finished_at, assigned_attempt_id, validation_command, error_code, requested_node_id, base_commit, parent_acp_session_id, network_mode, security_profile, group_id, agent_id, \
                     (SELECT provenance FROM attempts WHERE task_id = tasks.id ORDER BY number DESC LIMIT 1) AS attempt_provenance, \
                     consensus_group_id, consensus_member, opencode_override, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents, rework_of, max_attempts, consensus_mode, review_of \
              FROM tasks WHERE 1=1",
@@ -428,7 +434,7 @@ impl Store {
 
     pub async fn show_task(&self, id: &str) -> Result<Option<TaskView>> {
         let row = sqlx::query(
-            "SELECT id, repository, prompt, adapter, status, created_at, finished_at, assigned_attempt_id, validation_command, error_code, requested_node_id, base_commit, parent_acp_session_id, network_mode, security_profile, group_id, agent_id, \
+            "SELECT id, repository, prompt, adapter, role_id, status, created_at, finished_at, assigned_attempt_id, validation_command, error_code, requested_node_id, base_commit, parent_acp_session_id, network_mode, security_profile, group_id, agent_id, \
                     (SELECT provenance FROM attempts WHERE task_id = tasks.id ORDER BY number DESC LIMIT 1) AS attempt_provenance, \
                     consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents, rework_of, max_attempts, consensus_mode, review_of \
              FROM tasks WHERE id = ?",
@@ -574,13 +580,14 @@ pub(crate) async fn insert_task_tx(
     let now = now_iso();
     let timeout_secs = req.timeout_secs.unwrap_or(3600) as i64;
     sqlx::query(
-            "INSERT INTO tasks (id, repository, prompt, adapter, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO tasks (id, repository, prompt, adapter, role_id, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
     .bind(&id)
     .bind(&req.repository)
     .bind(&req.prompt)
     .bind(&req.adapter)
+    .bind(req.role_id)
     .bind(&req.requested_node_id)
     .bind(&req.base_commit)
     .bind(&req.parent_acp_session_id)
@@ -612,6 +619,7 @@ pub(crate) async fn insert_task_tx(
         repository: req.repository.clone(),
         prompt: req.prompt.clone(),
         adapter: req.adapter.clone(),
+        role_id: req.role_id,
         status: TaskStatus::Queued,
         created_at: now,
         finished_at: None,

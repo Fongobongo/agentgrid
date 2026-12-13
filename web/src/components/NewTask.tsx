@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 import {
+  AgentRole,
   ApiError,
   CreateTaskInput,
   createTask,
+  listAgentRoles,
   listNodes,
   listRepos,
   NodeView,
@@ -42,6 +44,8 @@ export default function NewTask({
   const [parentSessionId, setParentSessionId] = useState("");
   const [groupId, setGroupId] = useState("");
   const [agentId, setAgentId] = useState("");
+  const [roleId, setRoleId] = useState("");
+  const [roles, setRoles] = useState<AgentRole[]>([]);
   const [githubPush, setGithubPush] = useState(false);
   const [githubRepo, setGithubRepo] = useState("");
   const [githubIssue, setGithubIssue] = useState("");
@@ -61,6 +65,9 @@ export default function NewTask({
     listNodes()
       .then(setNodes)
       .catch(() => {});
+    listAgentRoles()
+      .then(setRoles)
+      .catch(() => {});
   }, []);
 
   const adapterSuggestions = Array.from(
@@ -74,6 +81,7 @@ export default function NewTask({
     repository: repository.trim(),
     prompt: prompt.trim(),
     adapter: adapter.trim(),
+    role_id: roleId.trim() ? Number(roleId) : undefined,
     validation_command: validation.trim() || undefined,
     requested_node_id: node === "auto" ? undefined : node,
     timeout_secs: timeout.trim() ? Number(timeout) : undefined,
@@ -197,6 +205,21 @@ export default function NewTask({
               <option key={a} value={a} />
             ))}
           </datalist>
+        </label>
+        <label>
+          Agent role <span className="muted">(specialization)</span>
+          <select
+            value={roleId}
+            onChange={(e) => setRoleId(e.target.value)}
+          >
+            <option value="">None (generic worker)</option>
+            {roles.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.name}
+                {r.read_only ? " (read-only)" : ""}
+              </option>
+            ))}
+          </select>
         </label>
         <label>
           Validation command{" "}

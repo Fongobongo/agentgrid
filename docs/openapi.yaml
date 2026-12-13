@@ -394,6 +394,85 @@ paths:
         in: path
         required: true
         schema: { type: string }
+  /v1/agent-roles:
+    post:
+      summary: Register a specialized agent role (Stage 20)
+      description: |
+        A role bundles a system prompt, pinned skills, an MCP server subset,
+        a command guard and a network mode. Workflow steps map to roles by
+        name: architect/programmer/reviewer/tester/integrator/collector are
+        seeded on first start. 400 on invalid name or empty prompt.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, system_prompt]
+              properties:
+                name: { type: string }
+                system_prompt: { type: string }
+                adapter: { type: string, default: opencode }
+                model_id: { type: [integer, "null"] }
+                pinned_skills: { type: array, items: { type: string } }
+                mcp_server_ids: { type: array, items: { type: string } }
+                guard_allow: { type: string, default: "" }
+                guard_deny: { type: string, default: "" }
+                network_mode: { type: string, default: "" }
+                read_only: { type: boolean, default: false }
+      responses:
+        "201":
+          description: Role created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentRole" }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    get:
+      summary: List specialized agent roles
+      responses:
+        "200":
+          description: Role catalogue
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AgentRole" }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/agent-roles/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: integer }
+    get:
+      summary: Get one agent role
+      responses:
+        "200":
+          description: Role
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentRole" }
+        '404': { description: Unknown role }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      summary: Update an agent role in place
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AgentRole" }
+      responses:
+        "200":
+          description: Updated role
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AgentRole" }
+        '404': { description: Unknown role }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    delete:
+      summary: Retire an agent role (use enabled=false to keep it off)
+      responses:
+        "204": { description: Deleted }
+        '404': { description: Unknown role }
+        '401': { $ref: '#/components/responses/Unauthorized' }
   /v1/agents:
     post:
       summary: Register an org agent (plan 2.1 #18)
@@ -2268,6 +2347,22 @@ components:
         action: { type: string }
         detail: { type: string }
         created_at: { type: string }
+    AgentRole:
+      type: object
+      description: A specialized node agent's full configuration (Stage 20).
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        system_prompt: { type: string }
+        adapter: { type: string }
+        model_id: { type: [integer, "null"] }
+        pinned_skills: { type: array, items: { type: string } }
+        mcp_server_ids: { type: array, items: { type: string } }
+        guard_allow: { type: string }
+        guard_deny: { type: string }
+        network_mode: { type: string }
+        read_only: { type: boolean }
+        enabled: { type: boolean }
     ErrorEnvelope:
       type: object
       description: Single machine-readable error body used by every structured error response.
@@ -2319,6 +2414,12 @@ components:
         adapter:
           type: string
           description: Adapter name to run (e.g. `opencode`, `claude-code`).
+        role_id:
+          type: [integer, "null"]
+          description: |
+            Specialized agent role (Stage 20). The control plane resolves its
+            system prompt, skills, MCP subset, tool guard and network mode and
+            ships the whole config on the assignment.
         requested_node_id:
           type: [string, "null"]
           description: Pin the task to one node. Absent/null => the scheduler picks any eligible node.
@@ -2435,6 +2536,7 @@ components:
         repository: { type: string }
         prompt: { type: string }
         adapter: { type: string }
+        role_id: { type: [integer, "null"] }
         status:
           type: string
           enum: [queued, assigned, running, validating, succeeded, failed, cancelled]

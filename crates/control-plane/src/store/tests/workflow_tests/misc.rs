@@ -221,6 +221,7 @@ async fn audit_records_rejected_terminal_completion() {
         .node_id;
     let _task = s
         .create_task(&CreateTaskRequest {
+            role_id: None,
             prompt: "p".into(),
             repository: String::new(),
             adapter: "mock".into(),
@@ -280,6 +281,7 @@ async fn audit_records_rejected_nonterminal_retry() {
     let s = temp_store().await;
     let task = s
         .create_task(&CreateTaskRequest {
+            role_id: None,
             prompt: "p".into(),
             repository: String::new(),
             adapter: "mock".into(),

@@ -123,6 +123,8 @@ mod projects;
 #[path = "store/internal/proxies.rs"]
 mod proxies;
 pub(crate) mod repositories;
+#[path = "store/internal/roles.rs"]
+pub(crate) mod roles;
 mod scheduler;
 mod shared_context;
 #[path = "store/internal/stt.rs"]
@@ -856,7 +858,7 @@ impl Store {
         // critical-disk watermark (statvfs on the root) is meaningful from the
         // first assignment, even before any artifact is written.
         let _ = std::fs::create_dir_all(&artifact_root);
-        Ok(Self {
+        let store = Self {
             pool,
             limits: std::sync::Arc::new(StoreLimits::from_env()),
             db_path: std::path::PathBuf::from(db_path),
@@ -889,7 +891,13 @@ impl Store {
                 maintenance::MaintenanceCircuit::default(),
             )),
             free_bytes_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
-        })
+        };
+        // Stage 20: seed the specialized-role catalogue (programmer, tester,
+        // ...) once. `OR IGNORE` keeps operator edits intact on every restart.
+        if let Err(e) = store.seed_default_roles().await {
+            tracing::warn!("could not seed default agent roles: {e}");
+        }
+        Ok(store)
     }
 
     pub async fn health_check(&self) -> bool {
@@ -1273,6 +1281,7 @@ fn row_to_task_view(r: &sqlx::sqlite::SqliteRow) -> TaskView {
         repository: r.try_get("repository").unwrap_or_default(),
         prompt: r.try_get("prompt").unwrap_or_default(),
         adapter: r.try_get("adapter").unwrap_or_default(),
+        role_id: r.try_get::<Option<i64>, _>("role_id").ok().flatten(),
         status: from_snake(&r.try_get::<String, _>("status").unwrap_or_default())
             .unwrap_or(TaskStatus::Queued),
         created_at: r.try_get("created_at").unwrap_or_default(),

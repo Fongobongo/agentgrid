@@ -32,6 +32,8 @@ pub mod projects;
 #[path = "internal/proxies.rs"]
 pub mod proxies;
 pub mod repositories;
+#[path = "internal/roles.rs"]
+pub mod roles;
 pub mod shared_context;
 #[path = "internal/stt.rs"]
 pub mod stt;
@@ -257,6 +259,16 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
         .route(
             "/v1/proxies/{id}",
             axum::routing::delete(proxies::remove_proxy),
+        )
+        .route(
+            "/v1/agent-roles",
+            axum::routing::post(roles::create_role).get(roles::list_roles),
+        )
+        .route(
+            "/v1/agent-roles/{id}",
+            axum::routing::get(roles::get_role)
+                .patch(roles::update_role)
+                .delete(roles::delete_role),
         )
         .route(
             "/v1/agents",

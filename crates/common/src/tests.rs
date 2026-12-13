@@ -92,6 +92,7 @@ fn dto_round_trip() {
         prompt: "write:hello.txt:hi".into(),
         repository: "demo".into(),
         adapter: "mock".into(),
+        role_id: None,
         requested_node_id: Some("node-1".into()),
         timeout_secs: None,
         validation_command: None,
@@ -127,6 +128,7 @@ fn dto_round_trip() {
     // Competitor-gap feature (GitHub write-back): set fields round-trip;
     // None fields are omitted from the wire form (skip_serializing_if).
     let push_req = CreateTaskRequest {
+        role_id: None,
         github_push: true,
         github_repo: Some("acme/demo".into()),
         github_issue: Some(42),
@@ -159,6 +161,7 @@ fn dto_round_trip() {
 
     let pr = PollResponse {
         assignment: Some(Assignment {
+            role: None,
             attempt_id: "a1".into(),
             fencing_token: "f1".into(),
             task_id: "t1".into(),
@@ -198,6 +201,7 @@ fn dto_round_trip() {
         proxy_urls_complete: true,
         adapter_env: vec![],
         adapter_env_complete: true,
+        adapter_setup: None,
     };
     assert_eq!(round_trip(&pr), pr);
     // Batch field round-trips and tolerates absence (N/N-1 compat).
