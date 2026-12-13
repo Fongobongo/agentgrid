@@ -6,6 +6,15 @@ use anyhow::Result;
 use sqlx::Row;
 use uuid::Uuid;
 
+#[derive(Debug, Default)]
+pub struct RepositoryPatch {
+    pub name: Option<String>,
+    pub git_url: Option<String>,
+    pub default_branch: Option<String>,
+    /// `Some` also allows clearing the command with `Some(String::new())`.
+    pub validation_command: Option<String>,
+}
+
 impl Store {
     // ----- repositories (Stage 2.5) -----
 
@@ -43,6 +52,58 @@ impl Store {
             created_at: now,
             requirements: req.requirements.clone(),
         })
+    }
+
+    pub async fn update_repository(
+        &self,
+        id: &str,
+        patch: RepositoryPatch,
+    ) -> Result<Option<agentgrid_common::RepositoryView>> {
+        // A failed UPDATE must not look like "no such repository" — 404 is
+        // decided by the caller after reading the row, not by SQL ambiguity.
+        self.write_one(
+            sqlx::query(
+                "UPDATE repositories SET name = COALESCE(?, name), \
+                 git_url = COALESCE(?, git_url), \
+                 default_branch = COALESCE(?, default_branch), \
+                 validation_command = CASE WHEN ? = 1 THEN ? ELSE validation_command END \
+                 WHERE id = ?",
+            )
+            .bind(patch.name.as_ref())
+            .bind(patch.git_url.as_ref())
+            .bind(patch.default_branch.as_ref())
+            .bind(i64::from(patch.validation_command.is_some()))
+            .bind(patch.validation_command.as_ref())
+            .bind(id),
+        )
+        .await?;
+        self.get_repository(id).await
+    }
+
+    pub async fn get_repository(
+        &self,
+        id: &str,
+    ) -> Result<Option<agentgrid_common::RepositoryView>> {
+        let row = sqlx::query(
+            "SELECT id, name, git_url, default_branch, validation_command, created_at, requirements \
+             FROM repositories WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| agentgrid_common::RepositoryView {
+            id: r.try_get("id").unwrap_or_default(),
+            name: r.try_get("name").unwrap_or_default(),
+            git_url: r.try_get("git_url").unwrap_or_default(),
+            default_branch: r.try_get("default_branch").unwrap_or_default(),
+            validation_command: r.try_get("validation_command").ok().flatten(),
+            created_at: r.try_get("created_at").unwrap_or_default(),
+            requirements: r
+                .try_get::<Option<String>, _>("requirements")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        }))
     }
 
     pub async fn count_attempts(&self) -> Result<i64> {

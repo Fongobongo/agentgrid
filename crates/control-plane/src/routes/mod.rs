@@ -503,6 +503,10 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::post(repositories::create_repository)
                 .get(repositories::list_repositories),
         )
+        .route(
+            "/v1/repositories/{id}",
+            axum::routing::patch(repositories::update_repository),
+        )
         .route("/v1/node/enroll", axum::routing::post(nodes::enroll))
         // Pull-based join: the new host fetches the script, the installer and
         // the daemon from the control plane it is joining (ADR 0027 covers the

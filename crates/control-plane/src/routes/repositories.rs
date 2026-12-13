@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use agentgrid_common::{CreateRepositoryRequest, ListResponse, RepositoryView};
 use axum::{
-    extract::{Extension, Query, State},
+    extract::{Extension, Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -114,4 +114,49 @@ pub async fn list_repositories(
             Err(StatusCode::SERVICE_UNAVAILABLE)
         }
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct UpdateRepositoryRequest {
+    pub name: Option<String>,
+    pub git_url: Option<String>,
+    pub default_branch: Option<String>,
+    pub validation_command: Option<String>,
+}
+
+/// Fix a repository registration (e.g. `default_branch: main` → `master`)
+/// without deleting and re-adding it, which would strand task history.
+pub async fn update_repository(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateRepositoryRequest>,
+) -> Result<Json<RepositoryView>, StatusCode> {
+    if auth.role != agentgrid_common::ROLE_ADMIN {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if let Some(branch) = req.default_branch.as_deref() {
+        if branch.is_empty()
+            || branch.len() > 128
+            || !branch.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let patch = crate::store::repositories::RepositoryPatch {
+        name: req.name.filter(|s| !s.trim().is_empty()),
+        git_url: req.git_url.filter(|s| !s.trim().is_empty()),
+        default_branch: req.default_branch.filter(|s| !s.trim().is_empty()),
+        validation_command: req.validation_command,
+    };
+    state
+        .store
+        .update_repository(&id, patch)
+        .await
+        .map_err(|e| {
+            tracing::error!("update_repository failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
 }

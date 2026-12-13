@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { createRepository, listRepos, RepoRequirements, RepositoryView } from "../api";
+import { createRepository, listRepos, updateRepository, RepoRequirements, RepositoryView } from "../api";
 import { ErrorBox, Loading, fmtTime } from "./util";
 
 // Plan 6.9: compact one-line summary of structured requirements
@@ -22,6 +22,7 @@ export default function Repositories() {
   const [branch, setBranch] = useState("main");
   const [validation, setValidation] = useState("");
   const [busy, setBusy] = useState(false);
+  const [branchEdits, setBranchEdits] = useState<Record<string, string>>({});
 
   const refresh = () => listRepos().then(setRepos).catch(setError);
 
@@ -43,6 +44,19 @@ export default function Repositories() {
       setName("");
       setGitUrl("");
       setValidation("");
+      await refresh();
+    } catch (err) {
+      setError(err as Error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveBranch = async (r: RepositoryView) => {
+    setError(null);
+    setBusy(true);
+    try {
+      await updateRepository(r.id, { default_branch: branchEdits[r.id] });
       await refresh();
     } catch (err) {
       setError(err as Error);
@@ -76,7 +90,19 @@ export default function Repositories() {
                   <td>
                     <code>{r.git_url}</code>
                   </td>
-                  <td>{r.default_branch}</td>
+                  <td>
+                    <input
+                      value={branchEdits[r.id] ?? r.default_branch}
+                      onChange={(e) =>
+                        setBranchEdits({ ...branchEdits, [r.id]: e.target.value })
+                      }
+                      style={{ width: 100 }}
+                      placeholder="master"
+                    />{" "}
+                    <button type="button" disabled={busy} onClick={() => saveBranch(r)}>
+                      Save
+                    </button>
+                  </td>
                   <td>{r.validation_command ?? "—"}</td>
                   <td>{formatRequirements(r.requirements)}</td>
                   <td>{fmtTime(r.created_at)}</td>

@@ -1780,6 +1780,30 @@ paths:
         '200': { description: Updated }
         '400': { description: Unknown model }
         '403': { description: Admin only }
+  /v1/repositories/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      summary: Update a repository registration (default_branch, git_url, name, validation)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                git_url: { type: string }
+                default_branch: { type: string, description: 'Actual branch on the remote, e.g. master' }
+                validation_command: { type: string, nullable: true }
+      responses:
+        '200': { description: Updated repository }
+        '400': { description: Invalid branch name }
+        '404': { description: No such repository }
+        '403': { description: Admin only }
   /v1/adapters/setup:
     post:
       summary: Push catalog credentials/model ids to nodes and optionally install CLIs

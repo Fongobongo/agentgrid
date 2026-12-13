@@ -122,7 +122,7 @@ mod profiles;
 mod projects;
 #[path = "store/internal/proxies.rs"]
 mod proxies;
-mod repositories;
+pub(crate) mod repositories;
 mod scheduler;
 mod shared_context;
 #[path = "store/internal/stt.rs"]

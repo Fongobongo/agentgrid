@@ -1142,6 +1142,20 @@ export function createRepository(body: {
   return postJson("/v1/repositories", body);
 }
 
+export async function updateRepository(
+  id: string,
+  patch: {
+    name?: string;
+    git_url?: string;
+    default_branch?: string;
+    validation_command?: string | null;
+  },
+): Promise<RepositoryView> {
+  const r = await req("PATCH", `/v1/repositories/${encodeURIComponent(id)}`, patch);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+  return r.json();
+}
+
 // ---- Egress proxies (CP-managed pool, ADR 0012) ----
 
 export interface ProxyView {

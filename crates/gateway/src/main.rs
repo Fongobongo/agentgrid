@@ -64,6 +64,7 @@ struct PendingNew {
     adapters: Vec<String>,
     projects: Vec<String>,
     adapter: Option<String>,
+    page: usize,
 }
 
 /// Shared, hot-swappable gateway settings. `from_cp` selects the allowlist
@@ -130,6 +131,15 @@ impl GatewayState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(chat_id, pending);
+    }
+    fn set_pending_page(&self, chat_id: i64, page: usize) {
+        let mut guard = self
+            .pending_new
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = guard.get_mut(&chat_id) {
+            pending.page = page;
+        }
     }
     fn clear_pending_new(&self, chat_id: i64) {
         self.pending_new
@@ -1030,6 +1040,61 @@ fn numbered(items: &[String]) -> String {
         .collect()
 }
 
+/// Inline keyboard for the current `/new` wizard step. Options are split into
+/// pages (8 per screen, two buttons per row) so a long project list still fits
+/// a phone display; `nw:pg:<n>` switches pages.
+const CHOICES_PER_PAGE: usize = 8;
+
+fn pending_keyboard(pending: &PendingNew) -> Option<serde_json::Value> {
+    let (options, kind) = match pending.step {
+        NewStep::Adapter => (&pending.adapters, "a"),
+        NewStep::Project => (&pending.projects, "p"),
+        _ => return None,
+    };
+    if options.is_empty() {
+        return None;
+    }
+    let pages = options.len().div_ceil(CHOICES_PER_PAGE);
+    let page = pending.page.min(pages - 1);
+    let mut buttons: Vec<serde_json::Value> = options
+        .iter()
+        .enumerate()
+        .skip(page * CHOICES_PER_PAGE)
+        .take(CHOICES_PER_PAGE)
+        .map(|(i, option)| {
+            let label: String = option.chars().take(28).collect();
+            serde_json::json!({
+                "text": format!("{}: {}", i + 1, label),
+                "callback_data": format!("nw:{kind}:{i}"),
+            })
+        })
+        .collect();
+    let rows: Vec<serde_json::Value> = buttons
+        .drain(..)
+        .collect::<Vec<_>>()
+        .chunks(2)
+        .map(|pair| serde_json::json!(pair))
+        .collect();
+    let mut rows = rows;
+    if pages > 1 {
+        let mut nav = Vec::new();
+        if page > 0 {
+            nav.push(serde_json::json!({
+                "text": "◀ Prev",
+                "callback_data": format!("nw:pg:{}", page - 1),
+            }));
+        }
+        if page + 1 < pages {
+            nav.push(serde_json::json!({
+                "text": "Next ▶",
+                "callback_data": format!("nw:pg:{}", page + 1),
+            }));
+        }
+        rows.push(serde_json::json!(nav));
+    }
+    Some(serde_json::json!({"inline_keyboard": rows}))
+}
+
 /// Interactive `/new` wizard: a plain-text reply becomes the adapter/project
 /// choice instead of being sent to a running agent.
 async fn handle_pending_new(
@@ -1077,6 +1142,7 @@ async fn handle_pending_new(
                     adapters: pending.adapters,
                     projects: projects.clone(),
                     adapter: Some(adapter.clone()),
+                    page: 0,
                 },
             );
             Some(format!(
@@ -1099,6 +1165,7 @@ async fn handle_pending_new(
                         adapters: pending.adapters,
                         projects: pending.projects,
                         adapter: pending.adapter,
+                        page: 0,
                     },
                 );
                 return Some(
@@ -1114,6 +1181,7 @@ async fn handle_pending_new(
                         adapters: pending.adapters,
                         projects: pending.projects,
                         adapter: pending.adapter,
+                        page: 0,
                     },
                 );
                 return Some(
@@ -1206,6 +1274,43 @@ async fn handle_pending_new(
     }
 }
 
+/// Turn an inline-keyboard tap (`nw:<kind>:<value>`) into the same wizard
+/// step the text path uses, and return the next prompt with its keyboard.
+async fn handle_choice(
+    ctl: &ControlPlane,
+    data: &str,
+    chat_id: i64,
+    conv: &ConvState,
+    state: &GatewayState,
+) -> Option<(String, Option<serde_json::Value>)> {
+    let rest = data.strip_prefix("nw:")?;
+    let mut parts = rest.split(':');
+    let kind = parts.next()?;
+    let value = parts.next()?;
+    let pending = state.pending_new(chat_id)?;
+    match kind {
+        "pg" => {
+            state.set_pending_page(chat_id, value.parse::<usize>().unwrap_or(0));
+            let updated = state.pending_new(chat_id)?;
+            Some(("choose an option:".into(), pending_keyboard(&updated)))
+        }
+        "a" | "p" => {
+            let list = if kind == "a" {
+                &pending.adapters
+            } else {
+                &pending.projects
+            };
+            let option = list.get(value.parse::<usize>().ok()?)?.clone();
+            let reply = handle_pending_new(ctl, &option, chat_id, conv, state).await?;
+            let keyboard = state
+                .pending_new(chat_id)
+                .and_then(|p| pending_keyboard(&p));
+            Some((reply, keyboard))
+        }
+        _ => None,
+    }
+}
+
 async fn dispatch(
     ctl: &ControlPlane,
     text: &str,
@@ -1240,6 +1345,7 @@ async fn dispatch(
                         adapters: adapters.clone(),
                         projects: Vec::new(),
                         adapter: None,
+                        page: 0,
                     },
                 );
                 return format!(
@@ -1768,6 +1874,34 @@ impl ChatProvider for Telegram {
                             tracing::info!("ignoring callback from {from_chat} (not in allowlist)");
                             continue;
                         }
+                        if data.starts_with("nw:") {
+                            let ctl3 = ctl.clone();
+                            let state3 = Arc::clone(&state);
+                            let conv3 = Arc::clone(&conv);
+                            let client3 = Arc::clone(&client);
+                            let ack_url = tg.url("answerCallbackQuery");
+                            let send_url = tg.url("sendMessage");
+                            tokio::spawn(async move {
+                                let outcome =
+                                    handle_choice(&ctl3, &data, from_chat, &conv3, &state3).await;
+                                let _ = client3
+                                    .post(&ack_url)
+                                    .json(&serde_json::json!({"callback_query_id": cb_id}))
+                                    .send()
+                                    .await;
+                                if let Some((reply, keyboard)) = outcome {
+                                    let mut body = serde_json::json!({
+                                        "chat_id": from_chat,
+                                        "text": reply,
+                                    });
+                                    if let Some(kb) = keyboard {
+                                        body["reply_markup"] = kb;
+                                    }
+                                    let _ = client3.post(&send_url).json(&body).send().await;
+                                }
+                            });
+                            continue;
+                        }
                         let ctl2 = ctl.clone();
                         let client2 = Arc::clone(&client);
                         let answer_url = tg.url("answerCallbackQuery");
@@ -1906,6 +2040,13 @@ impl ChatProvider for Telegram {
                     tokio::spawn(async move {
                         let reply = dispatch(&ctl2, &text, chat_id, &conv2, &state2).await;
                         let mut body = serde_json::json!({"chat_id": chat_id, "text": reply});
+                        // A pending /new wizard gets tappable choices instead
+                        // of forcing the operator to type a number.
+                        if let Some(pending) = state2.pending_new(chat_id) {
+                            if let Some(kb) = pending_keyboard(&pending) {
+                                body["reply_markup"] = kb;
+                            }
+                        }
                         // Attach the Allow/Deny inline keyboard to the
                         // /approvals listing (data fetched a second time —
                         // cheap, and keeps dispatch signature-free).
