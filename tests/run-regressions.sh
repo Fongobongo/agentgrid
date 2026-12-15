@@ -32,6 +32,7 @@ echo "== scope-creep does not flag 'checksums.sh' =="
 run test --locked -p agentgrid-control-plane --lib scope_scan
 echo "== gateway: audit notes / voice errors / wizard pagination / answer survives empty poll =="
 run test --locked -p agentgrid-gateway
+run test --locked -p agentgrid-gateway answer_survives_a_final_empty_event_page
 echo "== node: GigaAM installs torch =="
 run test --locked -p agentgrid-node-daemon gigaam_runtime
 echo "== DTO/SDK/OpenAPI contract parity =="
