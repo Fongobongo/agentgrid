@@ -363,6 +363,41 @@ fn enc(seg: &str) -> String {
     out
 }
 
+/// Answer accumulated across polling iterations. `after_sequence` means each
+/// poll returns only NEW events; keeping only the last page used to drop the
+/// agent's answer when the final poll had no new events and produced the
+/// generic `task … succeeded` reply instead.
+#[derive(Default)]
+struct AnswerState {
+    answer: Option<String>,
+    first_log: Option<String>,
+    last_log: Option<String>,
+}
+
+impl AnswerState {
+    fn add(&mut self, events: &[serde_json::Value]) {
+        let (answer, first, last) = ControlPlane::scan_task_events(events);
+        if answer.is_some() {
+            self.answer = answer;
+        }
+        if self.first_log.is_none() {
+            self.first_log = first;
+        }
+        if last.is_some() {
+            self.last_log = last;
+        }
+    }
+
+    fn best(&self, task_id: &str, status: &str) -> String {
+        self.answer.clone().unwrap_or_else(|| {
+            self.first_log
+                .clone()
+                .or_else(|| self.last_log.clone())
+                .unwrap_or_else(|| format!("task {task_id} {status}"))
+        })
+    }
+}
+
 impl ControlPlane {
     fn new(
         client: Arc<reqwest::Client>,
@@ -922,6 +957,7 @@ impl ControlPlane {
         // events response used to desync the skip counter (events skipped or
         // double-counted).
         let mut last_seq: i64 = 0;
+        let mut acc = AnswerState::default();
         loop {
             let status = self
                 .get(&format!("/v1/tasks/{}", enc(task_id)))
@@ -949,18 +985,15 @@ impl ControlPlane {
             for e in arr.iter() {
                 last_seq = last_seq.max(e.get("sequence").and_then(|v| v.as_i64()).unwrap_or(0));
             }
-            let (answer, first_log, last_log) = Self::scan_task_events(&arr);
+            acc.add(&arr);
             if matches!(st, "succeeded" | "failed" | "cancelled") {
-                break Ok(answer.unwrap_or_else(|| {
-                    first_log
-                        .or(last_log)
-                        .unwrap_or_else(|| format!("task {task_id} {st}"))
-                }));
+                break Ok(acc.best(task_id, &st));
             }
             if std::time::Instant::now() > deadline {
-                break Ok(
-                    answer.unwrap_or_else(|| format!("task {task_id} still {st} (timed out)"))
-                );
+                break Ok(acc
+                    .answer
+                    .clone()
+                    .unwrap_or_else(|| format!("task {task_id} still {st} (timed out)")));
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -2144,6 +2177,34 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn answer_survives_a_final_empty_event_page() {
+        // Live failure: poll 1 saw the agent's stdout and advanced the
+        // `after_sequence` cursor; poll 2 saw status=succeeded with no new
+        // events, so the answer was lost and Telegram got
+        // "task <id> succeeded" instead of the agent's reply.
+        let mut acc = AnswerState::default();
+        acc.add(&[serde_json::json!({
+            "type": "stdout",
+            "payload": {"text": "Связь есть — я на связи."}
+        })]);
+        acc.add(&[]); // final poll, cursor past the last event
+        assert_eq!(
+            acc.best("t-1", "succeeded"),
+            "Связь есть — я на связи."
+        );
+
+        let mut acc2 = AnswerState::default();
+        acc2.add(&[serde_json::json!({
+            "type": "stdout", "payload": {"text": "working"}
+        })]);
+        acc2.add(&[serde_json::json!({
+            "type": "result", "payload": {"text": "done"}
+        })]);
+        acc2.add(&[]);
+        assert_eq!(acc2.best("t-2", "succeeded"), "done");
+    }
 
     #[test]
     fn voice_errors_are_not_dispatched_as_user_prompts() {

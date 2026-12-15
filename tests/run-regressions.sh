@@ -30,7 +30,7 @@ echo "== no false silent-success note when HEAD did not move =="
 run test --locked -p agentgrid-control-plane --test api verification_note_flags
 echo "== scope-creep does not flag 'checksums.sh' =="
 run test --locked -p agentgrid-control-plane --lib scope_scan
-echo "== gateway: audit notes / voice errors / wizard pagination =="
+echo "== gateway: audit notes / voice errors / wizard pagination / answer survives empty poll =="
 run test --locked -p agentgrid-gateway
 echo "== node: GigaAM installs torch =="
 run test --locked -p agentgrid-node-daemon gigaam_runtime
