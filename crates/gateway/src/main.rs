@@ -812,6 +812,58 @@ impl ControlPlane {
         Ok(Some(v))
     }
 
+    /// Whether a stdout line is node/CP plumbing, not something the user
+    /// asked the agent. Verification notes are audit-only (they never change
+    /// an outcome) and must never masquerade as an agent's chat reply.
+    fn is_internal_log(text: &str) -> bool {
+        text.starts_with("{\"kind\"")
+            || text.starts_with("verification:")
+            || text.starts_with("adapter-opencode: safe mode")
+    }
+
+    /// Scan an event page into `(answer, first meaningful log, last meaningful
+    /// log)`. A `result`/`error` event is authoritative; otherwise the agent's
+    /// own stdout is the reply. Internal plumbing is filtered from *both*
+    /// log positions — using the raw last line used to surface the final
+    /// verification note instead of the agent's answer.
+    fn scan_task_events(events: &[serde_json::Value]) -> (Option<String>, Option<String>, Option<String>) {
+        let mut answer: Option<String> = None;
+        let mut first_log: Option<String> = None;
+        let mut last_log: Option<String> = None;
+        for e in events {
+            let ty = e.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+            let payload = e.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+            let text = payload
+                .as_str()
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    payload
+                        .get("text")
+                        .and_then(|t| t.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| payload.to_string());
+            match ty {
+                "result" => {
+                    answer = Some(if text.is_empty() || text == "null" {
+                        format!("done ({})", payload)
+                    } else {
+                        text
+                    })
+                }
+                "error" => answer = Some(format!("error: {text}")),
+                "log" | "stdout" if !Self::is_internal_log(&text) => {
+                    if first_log.is_none() {
+                        first_log = Some(text.clone());
+                    }
+                    last_log = Some(text);
+                }
+                _ => {}
+            }
+        }
+        (answer, first_log, last_log)
+    }
+
     async fn append_message(&self, conv_id: &str, content: &str) -> Result<String> {
         let r = self
             .post(&format!("/v1/conversations/{}/messages", enc(conv_id)))
@@ -862,54 +914,15 @@ impl ControlPlane {
                 .await
                 .unwrap_or(serde_json::Value::Array(vec![]));
             let arr = events.as_array().cloned().unwrap_or_default();
-            let mut answer: Option<String> = None;
-            let mut last_log = String::new();
-            let mut first_meaningful_log = String::new();
             for e in arr.iter() {
                 last_seq = last_seq.max(e.get("sequence").and_then(|v| v.as_i64()).unwrap_or(0));
-                let ty = e.get("type").and_then(|v| v.as_str()).unwrap_or("?");
-                let payload = e.get("payload").cloned().unwrap_or(serde_json::Value::Null);
-                let text = payload
-                    .as_str()
-                    .map(|s| s.to_string())
-                    .or_else(|| {
-                        payload
-                            .get("text")
-                            .and_then(|t| t.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .unwrap_or_else(|| payload.to_string());
-                match ty {
-                    "result" => {
-                        answer = Some(if text.is_empty() || text == "null" {
-                            format!("done ({})", payload)
-                        } else {
-                            text
-                        })
-                    }
-                    "error" => answer = Some(format!("error: {text}")),
-                    "log" | "stdout" => {
-                        last_log = text.clone();
-                        if first_meaningful_log.is_empty()
-                            && !text.starts_with("{\"kind\"")
-                            && !text.starts_with("verification:")
-                            && !text.starts_with("adapter-opencode: safe mode")
-                        {
-                            first_meaningful_log = text;
-                        }
-                    }
-                    _ => {}
-                }
             }
+            let (answer, first_log, last_log) = Self::scan_task_events(&arr);
             if matches!(st, "succeeded" | "failed" | "cancelled") {
                 break Ok(answer.unwrap_or_else(|| {
-                    if !first_meaningful_log.is_empty() {
-                        first_meaningful_log
-                    } else if !last_log.is_empty() {
-                        last_log
-                    } else {
-                        format!("task {task_id} {st}")
-                    }
+                    first_log
+                        .or(last_log)
+                        .unwrap_or_else(|| format!("task {task_id} {st}"))
                 }));
             }
             if std::time::Instant::now() > deadline {
@@ -2072,6 +2085,32 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_reply_ignores_verification_and_plumbing_stdout() {
+        // The live failure: a no-op "Hi" turn produced a verification note as
+        // the LAST stdout event; the agent's real answer was earlier. The
+        // note must never become the chat reply.
+        let events = vec![
+            serde_json::json!({"type":"stdout","payload":{"text":"Hello! How can I help you today?"}}),
+            serde_json::json!({"type":"stdout","payload":{"text":"{\"kind\":\"resource_usage\"}"}}),
+            serde_json::json!({"type":"stdout","payload":{"text":"verification: attempt produced a commit but no adapter result event (silent success — diff exists without a claimed finish)"}}),
+        ];
+        let (answer, first, last) = ControlPlane::scan_task_events(&events);
+        assert!(answer.is_none());
+        assert_eq!(first.as_deref(), Some("Hello! How can I help you today?"));
+        assert_eq!(last.as_deref(), Some("Hello! How can I help you today?"));
+    }
+
+    #[test]
+    fn chat_reply_prefers_result_event_over_stdout() {
+        let events = vec![
+            serde_json::json!({"type":"stdout","payload":{"text":"working"}}),
+            serde_json::json!({"type":"result","payload":{"text":"done"}}),
+        ];
+        let (answer, _, _) = ControlPlane::scan_task_events(&events);
+        assert_eq!(answer.as_deref(), Some("done"));
+    }
 
     #[test]
     fn fmt_nodes_marks_low_disk() {

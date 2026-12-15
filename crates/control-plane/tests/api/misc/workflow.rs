@@ -548,6 +548,42 @@ async fn verification_note_flags_silent_success_and_claim_without_commit() {
             .any(|e| e.payload.to_string().contains("verification_note")),
         "a consistent success (commit + result) must not get a verification note"
     );
+
+    // Case 4: a no-op turn reports the worktree HEAD as `commit_sha`, but it
+    // equals the base HEAD — no diff was produced, so no note. This is the
+    // false positive that leaked into Telegram chat as an "agent reply".
+    let task4 = state
+        .store
+        .create_task(&agentgrid_common::CreateTaskRequest {
+            role_id: None,
+            prompt: "verification fixture 4".into(),
+            repository: "demo".into(),
+            adapter: "mock".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let d = state.store.try_assign(&node_id).await.unwrap().unwrap();
+    state.store.ack_attempt(&d.attempt_id).await.unwrap();
+    let mut req4 = complete_req();
+    req4.commit_sha = Some("base-head".into());
+    req4.remote_head_at_start = Some("base-head".into());
+    state
+        .store
+        .complete_attempt(&d.attempt_id, &req4)
+        .await
+        .unwrap();
+    let events4 = state
+        .store
+        .get_events(&task4.id, None, 0, Some(100), None)
+        .await
+        .unwrap();
+    assert!(
+        !events4
+            .iter()
+            .any(|e| e.payload.to_string().contains("verification_note")),
+        "an unchanged HEAD is not a produced commit — no verification note"
+    );
 }
 /// Hardening P1 item 22: the denormalized `active_attempts` counter can drift
 /// from the authoritative attempt rows after a crash/partial write.

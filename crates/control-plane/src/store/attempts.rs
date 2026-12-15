@@ -155,7 +155,20 @@ impl Store {
         // The note is inserted directly inside this write txn (the ingest path
         // rejects events for terminal attempts), indexed by the events_fts
         // triggers, visible in the event log and `GET /v1/search/events`.
-        if task_target == TaskStatus::Succeeded && req.commit_sha.is_some() {
+        // A `commit_sha` on a completed attempt is the worktree HEAD, not
+        // proof the agent committed anything: a no-op turn (e.g. a chat
+        // "Hi") reports the base HEAD and would otherwise trip a false
+        // silent-success note. Only flag when the finished SHA actually
+        // moved away from the base the attempt started from.
+        let base_sha = req
+            .resolved_base_sha
+            .as_deref()
+            .or(req.remote_head_at_start.as_deref());
+        let produced_new_commit = req
+            .commit_sha
+            .as_deref()
+            .is_some_and(|sha| Some(sha) != base_sha);
+        if task_target == TaskStatus::Succeeded && produced_new_commit {
             let result_events: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM task_events WHERE attempt_id = ? AND type = 'result'",
             )
