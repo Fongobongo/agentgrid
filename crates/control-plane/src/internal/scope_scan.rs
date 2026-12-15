@@ -76,7 +76,10 @@ pub fn scan_events(prompt: &str, events: &[(EventType, String)]) -> Vec<ScopeFin
         }
         for line in payload_lines(payload) {
             let l = line.to_lowercase();
-            if !HASH_CMDS.iter().any(|c| l.contains(c)) {
+            // Whole-command matching: a naive `contains("cksum")` flags any
+            // file named `checksums.sh` or a README describing "checksum
+            // flags" — pure noise that previously leaked into chat replies.
+            if !HASH_CMDS.iter().any(|c| contains_command(&l, c)) {
                 continue;
             }
             if MASS_MARKERS.iter().any(|m| l.contains(m)) {
@@ -100,6 +103,23 @@ pub fn scan_events(prompt: &str, events: &[(EventType, String)]) -> Vec<ScopeFin
         });
     }
     out
+}
+
+/// True when `cmd` appears as a standalone token in `line`. Matches the
+/// command name, not a substring of an unrelated word: `cksum` must not match
+/// `checksums.sh`, and `shasum` must not match `shasummary`.
+fn contains_command(line: &str, cmd: &str) -> bool {
+    let bytes = line.as_bytes();
+    let needle = cmd.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let boundary = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    (0..=bytes.len() - needle.len()).any(|i| {
+        bytes[i..i + needle.len()] == *needle
+            && (i == 0 || !boundary(bytes[i - 1]))
+            && (i + needle.len() == bytes.len() || !boundary(bytes[i + needle.len()]))
+    })
 }
 
 /// Sample line + occurrence count.
@@ -195,6 +215,21 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].kind, "unrequested_hash");
         assert!(f[0].detail.contains("md5sum"));
+    }
+
+    #[test]
+    fn filenames_and_docs_about_checksums_are_not_hash_commands() {
+        // Regression: `ls -la` output listing `generate-checksums.sh` and a
+        // README line about "checksum flags" were flagged as unrequested
+        // hashing because `cksum` substring-matched "checksums".
+        let events = vec![
+            ev(true, r#"{"name":"shell","result":"-rwxrwxr-x 1 fong fong 847 generate-checksums.sh"}"#),
+            ev(
+                false,
+                r#"{"text":"README: audit-only guards, unrequested-hash scope-creep flags"}"#,
+            ),
+        ];
+        assert_eq!(scan_events("do you see the project?", &events), vec![]);
     }
 
     #[test]

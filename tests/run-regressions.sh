@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Regression suite: every bug fixed in the dialogue history, in one command.
+# Works with `cargo` on PATH, or falls back to the local rust docker setup.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET_DIR="${AG_TARGET_DIR:-$HOME/ag-target}"
+REGISTRY="${CARGO_HOME:-$HOME/cargo-registry}"
+
+run() {
+  if command -v cargo >/dev/null 2>&1; then
+    (cd "$ROOT" && cargo "$@")
+  else
+    local cmd="cargo $*"
+    sg docker -c "docker run --rm --dns 1.1.1.1 \
+      -v $ROOT:/work -v $TARGET_DIR:/target \
+      -v $REGISTRY:/usr/local/cargo/registry \
+      -v ${CARGO_GIT_DIR:-$HOME/cargo-git}:/usr/local/cargo/git \
+      -e CARGO_TARGET_DIR=/target -w /work rust:1.99.1 sh -c '$cmd'"
+  fi
+}
+
+echo "== repository PATCH (main -> master, no re-register) =="
+run test --locked -p agentgrid-control-plane --test api repos::repository_patch
+echo "== task role_id survives GET + list =="
+run test --locked -p agentgrid-control-plane --test api task_role_id_round_trips
+echo "== specialized roles (seed, workflow mapping, config on assignment) =="
+run test --locked -p agentgrid-control-plane --lib roles_tests
+echo "== no false silent-success note when HEAD did not move =="
+run test --locked -p agentgrid-control-plane --test api verification_note_flags
+echo "== scope-creep does not flag 'checksums.sh' =="
+run test --locked -p agentgrid-control-plane --lib scope_scan
+echo "== gateway: audit notes / voice errors / wizard pagination =="
+run test --locked -p agentgrid-gateway
+echo "== node: GigaAM installs torch =="
+run test --locked -p agentgrid-node-daemon gigaam_runtime
+echo "== DTO/SDK/OpenAPI contract parity =="
+run test --locked -p agentgrid-control-plane --test contract
+echo "ALL REGRESSIONS PASSED"

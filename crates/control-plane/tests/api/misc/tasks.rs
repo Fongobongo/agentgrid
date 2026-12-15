@@ -630,3 +630,51 @@ async fn create_task_rejects_credential_env_override() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
+
+/// Regression: `POST /v1/tasks` echoed `role_id` from the create response but
+/// the next `GET /v1/tasks/{id}` and `GET /v1/tasks` read it back as `null`
+/// because their explicit SELECT lists omitted the column. The dashboard and
+/// Telegram could not see which specialized agent ran a task.
+#[tokio::test]
+async fn task_role_id_round_trips_through_get_and_list() {
+    let state = AppState::open_temp().await.unwrap();
+    let app = build_router(state);
+    let token = test_token(&app).await;
+    let body = serde_json::json!({
+        "prompt": "implement",
+        "repository": "demo",
+        "adapter": "mock",
+        "role_id": 2,
+    });
+    let created = app
+        .clone()
+        .oneshot(post_auth("/v1/tasks", body.to_string(), &token))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let body = to_bytes(created.into_body(), usize::MAX).await.unwrap();
+    let tv: TaskView = serde_json::from_slice(&body).unwrap();
+    assert_eq!(tv.role_id, Some(2));
+
+    let shown = app
+        .clone()
+        .oneshot(get_auth(&format!("/v1/tasks/{}", tv.id), &token))
+        .await
+        .unwrap();
+    let body = to_bytes(shown.into_body(), usize::MAX).await.unwrap();
+    let shown: TaskView = serde_json::from_slice(&body).unwrap();
+    assert_eq!(shown.role_id, Some(2), "GET must echo the persisted role");
+
+    let listed = app
+        .clone()
+        .oneshot(get_auth("/v1/tasks", &token))
+        .await
+        .unwrap();
+    let body = to_bytes(listed.into_body(), usize::MAX).await.unwrap();
+    let list: ListResponse<TaskView> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        list.items.iter().find(|t| t.id == tv.id).unwrap().role_id,
+        Some(2),
+        "list must echo the persisted role"
+    );
+}

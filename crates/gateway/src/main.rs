@@ -812,6 +812,28 @@ impl ControlPlane {
         Ok(Some(v))
     }
 
+    /// Internal audit/plumbing event kinds emitted by CP and node. They are
+    /// searchable in the event log, never something the user asked the agent
+    /// to talk about, and must not become a chat reply.
+    fn is_internal_kind(kind: &str) -> bool {
+        matches!(
+            kind,
+            "scope_creep"
+                | "verification_note"
+                | "unrequested_hash"
+                | "mass_hash"
+                | "resource_usage"
+        )
+    }
+
+    /// Voice/STT failures are local error notices already sent to the chat.
+    /// They must never be dispatched as a user prompt: doing so made the
+    /// agent "answer" a 500 from the transcription service.
+    fn is_local_voice_error(text: &str) -> bool {
+        text.starts_with("transcription failed:")
+            || text.starts_with("voice download failed:")
+    }
+
     /// Whether a stdout line is node/CP plumbing, not something the user
     /// asked the agent. Verification notes are audit-only (they never change
     /// an outcome) and must never masquerade as an agent's chat reply.
@@ -833,6 +855,16 @@ impl ControlPlane {
         for e in events {
             let ty = e.get("type").and_then(|v| v.as_str()).unwrap_or("?");
             let payload = e.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+            // Audit notes ride as stdout with a JSON `kind`. The `text` field
+            // inside them is plain prose, so a text-only prefix filter misses
+            // them — drop the whole event by its declared kind first.
+            if payload
+                .get("kind")
+                .and_then(|k| k.as_str())
+                .is_some_and(Self::is_internal_kind)
+            {
+                continue;
+            }
             let text = payload
                 .as_str()
                 .map(|s| s.to_string())
@@ -1975,21 +2007,48 @@ impl ChatProvider for Telegram {
                                 .to_string();
                             if !file_id.is_empty() && allowed(chat_id, &state) {
                                 tracing::info!("tg {chat_id}: voice message, transcribing on node");
-                                text = match tg.voice_file(&client, &file_id).await {
+                                // A failed transcription is an error to the
+                                // user, NOT a user prompt: feeding the error
+                                // string to the agent made it "answer" a
+                                // question nobody asked.
+                                match tg.voice_file(&client, &file_id).await {
                                     Ok((bytes, name)) => {
                                         let b64 = base64::engine::general_purpose::STANDARD
                                             .encode(&bytes);
                                         match ctl.transcribe_voice(chat_id, b64, name).await {
-                                            Ok(t) => t,
-                                            Err(e) => format!("transcription failed: {e}"),
+                                            Ok(t) => text = t,
+                                            Err(e) => {
+                                                let err = format!("transcription failed: {e}");
+                                                tracing::warn!("tg {chat_id}: {err}");
+                                                let _ = client
+                                                    .post(tg.url("sendMessage"))
+                                                    .json(&serde_json::json!({"chat_id": chat_id, "text": err}))
+                                                    .send()
+                                                    .await;
+                                                continue;
+                                            }
                                         }
                                     }
-                                    Err(e) => format!("voice download failed: {}", tg.scrub(&e)),
+                                    Err(e) => {
+                                        let err = format!("voice download failed: {}", tg.scrub(&e));
+                                        tracing::warn!("tg {chat_id}: {err}");
+                                        let _ = client
+                                            .post(tg.url("sendMessage"))
+                                            .json(&serde_json::json!({"chat_id": chat_id, "text": err}))
+                                            .send()
+                                            .await;
+                                        continue;
+                                    }
                                 };
                             }
                         }
                     }
                     if text.trim().is_empty() {
+                        continue;
+                    }
+                    if ControlPlane::is_local_voice_error(&text) {
+                        // A transcription/download failure was already
+                        // reported to the user; it is not their prompt.
                         continue;
                     }
                     // Non-slash text is a chat message for the active
@@ -2087,6 +2146,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn voice_errors_are_not_dispatched_as_user_prompts() {
+        assert!(ControlPlane::is_local_voice_error(
+            "transcription failed: HTTP status server error (500 Internal Server Error) for url (http://127.0.0.1:7800/v1/stt/transcribe)"
+        ));
+        assert!(ControlPlane::is_local_voice_error(
+            "voice download failed: timeout"
+        ));
+        assert!(!ControlPlane::is_local_voice_error("Привет"));
+        assert!(!ControlPlane::is_local_voice_error("/new dsh agentgrid"));
+    }
+
+    #[test]
+    fn new_wizard_keyboard_paginates_and_clamps() {
+        // Regression: a long project list used to be a wall of numbered text
+        // the operator had to type. Buttons must fit a phone screen, carry
+        // `nw:a:`/`nw:p:` ids, and `nw:pg:` must switch pages.
+        let pending = PendingNew {
+            step: NewStep::Adapter,
+            adapters: (1..=10).map(|i| format!("adapter-{i}")).collect(),
+            projects: vec![],
+            adapter: None,
+            page: 0,
+        };
+        let kb = pending_keyboard(&pending).expect("keyboard on page 0");
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 5, "8 buttons in 2-wide rows + nav row");
+        let first = rows[0][0]["callback_data"].as_str().unwrap();
+        let last_option = rows[3][1]["callback_data"].as_str().unwrap();
+        assert_eq!(first, "nw:a:0");
+        assert_eq!(last_option, "nw:a:7");
+        let nav = rows[4].as_array().unwrap();
+        assert_eq!(nav.len(), 1, "no Prev on the first page");
+        assert_eq!(nav[0]["callback_data"], "nw:pg:1");
+
+        let page1 = PendingNew { page: 1, ..pending.clone() };
+        let kb = pending_keyboard(&page1).unwrap();
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "2 options + nav on the last page");
+        assert_eq!(rows[0][0]["callback_data"], "nw:a:8");
+        let nav = rows[1].as_array().unwrap();
+        assert_eq!(nav.len(), 1, "no Next on the last page");
+        assert_eq!(nav[0]["callback_data"], "nw:pg:0");
+
+        let clamped = PendingNew { page: 99, ..pending.clone() };
+        let kb = pending_keyboard(&clamped).unwrap();
+        let rows = kb["inline_keyboard"].as_array().unwrap();
+        assert_eq!(rows[0][0]["callback_data"], "nw:a:8", "page must clamp");
+    }
+
+    #[test]
+    fn new_wizard_keyboard_uses_project_prefix_and_skips_empty_steps() {
+        let projects = PendingNew {
+            step: NewStep::Project,
+            adapters: vec!["a".into()],
+            projects: vec!["one".into(), "two".into()],
+            adapter: Some("a".into()),
+            page: 0,
+        };
+        let kb = pending_keyboard(&projects).unwrap();
+        assert_eq!(
+            kb["inline_keyboard"][0][0]["callback_data"],
+            "nw:p:0"
+        );
+        let empty = PendingNew {
+            step: NewStep::Project,
+            adapters: vec![],
+            projects: vec![],
+            adapter: None,
+            page: 0,
+        };
+        assert!(pending_keyboard(&empty).is_none());
+        assert!(pending_keyboard(&PendingNew {
+            step: NewStep::ProjectName,
+            ..empty.clone()
+        })
+        .is_none());
+    }
+
+    #[test]
     fn chat_reply_ignores_verification_and_plumbing_stdout() {
         // The live failure: a no-op "Hi" turn produced a verification note as
         // the LAST stdout event; the agent's real answer was earlier. The
@@ -2100,6 +2238,22 @@ mod tests {
         assert!(answer.is_none());
         assert_eq!(first.as_deref(), Some("Hello! How can I help you today?"));
         assert_eq!(last.as_deref(), Some("Hello! How can I help you today?"));
+    }
+
+    #[test]
+    fn chat_reply_ignores_scope_creep_audit_notes() {
+        // The live failure: a scope-creep finding arrived as stdout with a
+        // JSON `{"kind":"scope_creep","text":"[unrequested_hash] ..."}`. The
+        // extracted `text` is plain prose, so the prefix filter alone missed
+        // it and Telegram delivered the audit note instead of the answer.
+        let events = vec![
+            serde_json::json!({"type":"stdout","payload":{"text":"Да, вижу проект."}}),
+            serde_json::json!({"type":"stdout","payload":{"kind":"scope_creep","text":"[unrequested_hash] `-rwxrwxr-x generate-checksums.sh`"}}),
+        ];
+        let (answer, first, last) = ControlPlane::scan_task_events(&events);
+        assert!(answer.is_none());
+        assert_eq!(first.as_deref(), Some("Да, вижу проект."));
+        assert_eq!(last.as_deref(), Some("Да, вижу проект."));
     }
 
     #[test]

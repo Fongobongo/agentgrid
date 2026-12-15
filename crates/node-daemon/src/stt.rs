@@ -26,6 +26,25 @@ fn model_dir(cfg: &Config, model: &SttModelSpec) -> PathBuf {
 const WHISPER_SCRIPT: &str = include_str!("../../../scripts/stt_faster_whisper.py");
 const GIGAAM_SCRIPT: &str = include_str!("../../../scripts/stt_gigaam.py");
 
+/// GigaAM-v4 runs through `AutoModel.from_pretrained(..., trust_remote_code)`
+/// and therefore needs PyTorch, even though an ONNX runtime is installed too.
+/// Omitting `torch` made every voice turn fail with HTTP 500.
+const GIGAAM_PIP_PACKAGES: &[&str] = &[
+    "numpy",
+    "transformers<5",
+    "torch",
+    "torchaudio",
+    "soundfile",
+    "accelerate",
+    "imageio-ffmpeg",
+    "onnx",
+    "onnxruntime",
+    "hydra-core",
+    "omegaconf",
+    "sentencepiece",
+    "tqdm",
+];
+
 fn run(cmd: &mut Command) -> bool {
     match cmd.status() {
         Ok(s) => s.success(),
@@ -58,10 +77,13 @@ pub async fn setup(model: SttModelSpec, cfg: &Config) -> Result<(), String> {
                 GIGAAM_SCRIPT,
             )
             .map_err(|e| e.to_string())?;
-            pip(&[
-                "install", "-q", "numpy", "transformers<5", "onnx", "onnxruntime",
-                "hydra-core", "omegaconf", "sentencepiece", "tqdm",
-            ])
+            // GigaAM-v4 is a Transformers model with custom code — it needs
+            // PyTorch even though an ONNX runtime is also installed. Without
+            // torch, AutoModel.from_pretrained fails and every voice turn
+            // returns HTTP 500.
+            let mut args = vec!["install", "-q"];
+            args.extend_from_slice(GIGAAM_PIP_PACKAGES);
+            pip(&args)
         } else {
             std::fs::write(
                 dir.join("stt.py"),
@@ -116,4 +138,31 @@ pub async fn transcribe(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gigaam_runtime_installs_pytorch() {
+        // Regression: GigaAM-v4's `AutoModel.from_pretrained` failed with
+        // "None of PyTorch, TensorFlow, or Flax have been found" because the
+        // setup only installed transformers/onnx. Every voice turn got 500.
+        assert!(
+            GIGAAM_PIP_PACKAGES.contains(&"torch"),
+            "GigaAM needs torch: {GIGAAM_PIP_PACKAGES:?}"
+        );
+        assert!(GIGAAM_PIP_PACKAGES
+            .iter()
+            .any(|p| p.starts_with("transformers")));
+        // GigaAM's custom model code imports these at load time; without
+        // them transcription still returned 500 even with torch installed.
+        for pkg in ["torchaudio", "soundfile", "accelerate", "imageio-ffmpeg"] {
+            assert!(
+                GIGAAM_PIP_PACKAGES.contains(&pkg),
+                "GigaAM needs {pkg}: {GIGAAM_PIP_PACKAGES:?}"
+            );
+        }
+    }
 }
