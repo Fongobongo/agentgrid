@@ -376,6 +376,18 @@ struct AnswerState {
 
 /// Only announce a long-running agent after it has been quiet for a few
 /// seconds: quick turns must stay one message, long ones get an interim note.
+/// How long the gateway waits before giving up on a task. The old fixed
+/// 300 s cap made Telegram say "still running (timed out)" while the task
+/// itself kept working for 16 minutes and eventually succeeded. Never give
+/// up before the task's own timeout (plus a small margin); keep a hard cap so
+/// a wedged task cannot hold a chat thread forever.
+fn wait_deadline(task_timeout_secs: Option<i64>) -> Duration {
+    let task = task_timeout_secs
+        .unwrap_or(3600)
+        .clamp(1, 7200) as u64;
+    Duration::from_secs(task.saturating_add(60).clamp(300, 7260))
+}
+
 fn should_send_progress(elapsed: Duration, terminal: bool, already_sent: bool, has_text: bool) -> bool {
     has_text && !terminal && !already_sent && elapsed >= Duration::from_secs(5)
 }
@@ -978,7 +990,7 @@ impl ControlPlane {
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
     ) -> Result<String> {
         let started = std::time::Instant::now();
-        let deadline = started + Duration::from_secs(300);
+        let mut deadline: Option<std::time::Instant> = None;
         // Audit X-G2: resume by sequence cursor instead of re-reading the
         // whole event list and skipping positionally — a trimmed or windowed
         // events response used to desync the skip counter (events skipped or
@@ -999,6 +1011,14 @@ impl ControlPlane {
                 .and_then(|v| v.get("status"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            // Set the wait bound from the task's own timeout, not a fixed
+            // 300 s: long agents must not be declared timed out mid-run.
+            if deadline.is_none() && !st.is_empty() {
+                let task_timeout = status
+                    .as_ref()
+                    .and_then(|v| v.get("timeout_secs").and_then(|x| x.as_i64()));
+                deadline = Some(started + wait_deadline(task_timeout));
+            }
             let events = self
                 .get(&format!(
                     "/v1/tasks/{}/events?after_sequence={last_seq}",
@@ -1034,11 +1054,13 @@ impl ControlPlane {
             if terminal {
                 break Ok(acc.best(task_id, &st));
             }
-            if std::time::Instant::now() > deadline {
-                break Ok(acc
-                    .answer
-                    .clone()
-                    .unwrap_or_else(|| format!("task {task_id} still {st} (timed out)")));
+            if deadline.is_some_and(|d| std::time::Instant::now() > d) {
+                break Ok(acc.answer.clone().unwrap_or_else(|| {
+                    format!(
+                        "task {task_id} still {st} after the wait window; \
+                         use /show {task_id} for progress"
+                    )
+                }));
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -2245,6 +2267,18 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_bound_follows_the_task_timeout_not_a_fixed_five_minutes() {
+        // Live failure: task timeout_secs=3600, but the gateway gave up after
+        // 300 s and chat got "still running (timed out)" while the task went
+        // on to succeed 16 minutes later.
+        assert_eq!(wait_deadline(Some(3600)), Duration::from_secs(3660));
+        assert_eq!(wait_deadline(Some(60)), Duration::from_secs(300));
+        assert_eq!(wait_deadline(None), Duration::from_secs(3660));
+        assert_eq!(wait_deadline(Some(100000)), Duration::from_secs(7260));
+        assert!(wait_deadline(Some(3600)) > Duration::from_secs(300));
+    }
 
     #[test]
     fn model_reply_says_whether_the_live_chat_switched() {

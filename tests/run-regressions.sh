@@ -38,6 +38,7 @@ run test --locked -p agentgrid-gateway
 run test --locked -p agentgrid-gateway answer_survives_a_final_empty_event_page
 run test --locked -p agentgrid-gateway final_stdout_beats_earlier_progress_commentary
 run test --locked -p agentgrid-gateway progress_notice_only_for_long_nonterminal_runs
+run test --locked -p agentgrid-gateway wait_bound_follows_the_task_timeout_not_a_fixed_five_minutes
 echo "== node: GigaAM installs torch =="
 run test --locked -p agentgrid-node-daemon gigaam_runtime
 echo "== DTO/SDK/OpenAPI contract parity =="
