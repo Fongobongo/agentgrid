@@ -899,6 +899,7 @@ impl ControlPlane {
                 | "unrequested_hash"
                 | "mass_hash"
                 | "resource_usage"
+                | "model_fallback"
         )
     }
 
@@ -2523,6 +2524,18 @@ mod tests {
         assert!(answer.is_none());
         assert_eq!(first.as_deref(), Some("Hello! How can I help you today?"));
         assert_eq!(last.as_deref(), Some("Hello! How can I help you today?"));
+    }
+
+    #[test]
+    fn chat_reply_ignores_model_fallback_audit_notes() {
+        let events = vec![
+            serde_json::json!({"type":"stdout","payload":{"text":"Ответ агента"}}),
+            serde_json::json!({"type":"stdout","payload":{"kind":"model_fallback","text":"model fallback for retry: model-b"}}),
+        ];
+        let (answer, first, last) = ControlPlane::scan_task_events(&events);
+        assert!(answer.is_none());
+        assert_eq!(first.as_deref(), Some("Ответ агента"));
+        assert_eq!(last.as_deref(), Some("Ответ агента"));
     }
 
     #[test]

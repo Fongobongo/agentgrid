@@ -25,6 +25,9 @@ run test --locked -p agentgrid-control-plane --test api repos::repository_patch
 echo "== /model applies to the live conversation (not only future /new) =="
 run test --locked -p agentgrid-control-plane --lib conversation_model_tests
 run test --locked -p agentgrid-gateway model_reply_says_whether_the_live_chat_switched
+echo "== per-role fallback chains rotate a failed task to the next model =="
+run test --locked -p agentgrid-control-plane --lib fallback_tests
+run test --locked -p agentgrid-gateway chat_reply_ignores_model_fallback_audit_notes
 echo "== task timeout is configurable, not hardcoded =="
 run test --locked -p agentgrid-control-plane --lib timeout_tests
 echo "== task role_id survives GET + list =="

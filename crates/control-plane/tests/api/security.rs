@@ -115,6 +115,7 @@ async fn oversized_prompt_returns_413() {
     let app = build_router(state);
     // Default prompt limit is 64 KiB; send ~200 KiB.
     let req = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "x".repeat(200 * 1024),
         repository: "demo".into(),
@@ -165,6 +166,7 @@ async fn malformed_github_refs_return_400() {
     let app = build_router(state);
     let token = test_token(&app).await;
     let base = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "x".into(),
         repository: "demo".into(),
@@ -451,6 +453,7 @@ async fn artifact_get_rejects_traversal_name() {
     let (_, cred) = enroll(&app, "node-art", vec![], vec![]).await;
     // Seed a task + attempt so latest_attempt_id resolves.
     let create = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "p".into(),
         repository: "".into(),

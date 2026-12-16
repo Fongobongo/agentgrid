@@ -112,6 +112,7 @@ async fn migrations_serve_legacy_happy_path() {
     // 4. Create a legacy task (no repo, no validation, plain-dir).
     let task = s
         .create_task(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "do thing".into(),
             repository: "*".into(),
@@ -229,6 +230,7 @@ async fn foreign_keys_enforced_after_migration_0040() {
     let node_id = resp.node_id;
     let task = s
         .create_task(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "x".into(),
             repository: "*".into(),

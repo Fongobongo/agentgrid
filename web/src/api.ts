@@ -270,6 +270,8 @@ export interface CreateTaskInput {
   adapter: string;
   /** Specialized agent role (Stage 20). CP resolves prompt/skills/MCP/guard. */
   role_id?: number;
+  /** Per-role model fallback chain. */
+  fallback_role?: string;
   requested_node_id?: string;
   timeout_secs?: number;
   validation_command?: string;
@@ -1661,6 +1663,30 @@ export async function saveCatalogEntry(
 
 export async function deleteCatalogEntry(id: number): Promise<void> {
   const r = await req("DELETE", `/v1/model-catalog/${id}`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
+export function listModelFallbacks(): Promise<{
+  roles: Record<string, number[]>;
+}> {
+  return getJson("/v1/model-catalog/fallbacks");
+}
+
+export async function saveModelFallbacks(
+  role: string,
+  modelIds: number[],
+): Promise<void> {
+  const r = await req("PUT", `/v1/model-catalog/fallbacks/${encodeURIComponent(role)}`, {
+    model_ids: modelIds,
+  });
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
+export async function deleteModelFallbacks(role: string): Promise<void> {
+  const r = await req(
+    "DELETE",
+    `/v1/model-catalog/fallbacks/${encodeURIComponent(role)}`,
+  );
   if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
 }
 

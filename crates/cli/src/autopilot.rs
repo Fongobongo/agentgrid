@@ -104,6 +104,7 @@ pub async fn run_autopilot(
         }
         let prompt = iteration_prompt(o.objective, n, &iterations);
         let req = CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             validation_command: o.validate.map(|s| s.to_string()),
             ..CreateTaskRequest::new(

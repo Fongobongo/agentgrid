@@ -12,6 +12,7 @@ async fn user_auth_setup_login_and_protects_endpoints() {
         .oneshot(post_json(
             "/v1/tasks",
             serde_json::to_string(&CreateTaskRequest {
+                fallback_role: None,
                 role_id: None,
                 prompt: "x".into(),
                 repository: "demo".into(),
@@ -97,6 +98,7 @@ async fn user_auth_setup_login_and_protects_endpoints() {
         .oneshot(post_json(
             "/v1/tasks",
             serde_json::to_string(&CreateTaskRequest {
+                fallback_role: None,
                 role_id: None,
                 prompt: "x".into(),
                 repository: "demo".into(),
@@ -143,6 +145,7 @@ async fn user_auth_setup_login_and_protects_endpoints() {
         .oneshot(post_json(
             "/v1/tasks",
             serde_json::to_string(&CreateTaskRequest {
+                fallback_role: None,
                 role_id: None,
                 prompt: "x".into(),
                 repository: "demo".into(),
@@ -233,6 +236,7 @@ async fn login_sets_cookie_and_cookie_auths() {
                 .header(axum::http::header::COOKIE, cookie_val)
                 .body(Body::from(
                     serde_json::to_string(&CreateTaskRequest {
+                        fallback_role: None,
                         role_id: None,
                         prompt: "x".into(),
                         repository: "demo".into(),
@@ -350,6 +354,7 @@ async fn approval_create_and_get_by_id_drives_permission_flow() {
 
     // Create a real task so the approvals FK (migration 0043) accepts the row.
     let task_req = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "approve me".into(),
         repository: "demo".into(),

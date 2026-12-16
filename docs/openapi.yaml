@@ -2106,6 +2106,38 @@ paths:
         '200': { description: Created entry (redacted) }
         '400': { description: Invalid entry }
         '403': { description: Admin only }
+  /v1/model-catalog/fallbacks:
+    get:
+      summary: List per-role model fallback chains
+      description: |
+        An ordered chain per role (front, brain, worker, or a specialized
+        agent role name). When a task fails with retry budget left, the CP
+        moves it to the next model in its role's chain before re-queueing.
+      responses:
+        "200": { description: Role chains }
+  /v1/model-catalog/fallbacks/{role}:
+    parameters:
+      - name: role
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      summary: Set one role's ordered fallback chain
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model_ids]
+              properties:
+                model_ids: { type: array, items: { type: integer } }
+      responses:
+        "200": { description: Chain saved }
+        "400": { description: Unknown, disabled or unprobed model }
+    delete:
+      summary: Clear one role's fallback chain
+      responses:
+        "204": { description: Cleared }
   /v1/model-catalog/selection:
     put:
       summary: Choose catalog entries for front, brain and worker roles
@@ -2442,6 +2474,11 @@ components:
             Specialized agent role (Stage 20). The control plane resolves its
             system prompt, skills, MCP subset, tool guard and network mode and
             ships the whole config on the assignment.
+        fallback_role:
+          type: [string, "null"]
+          description: |
+            Which per-role model fallback chain this task uses. Defaults to the
+            specialized role's name or `worker`; chat turns use `front`.
         requested_node_id:
           type: [string, "null"]
           description: Pin the task to one node. Absent/null => the scheduler picks any eligible node.

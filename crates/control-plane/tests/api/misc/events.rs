@@ -73,6 +73,7 @@ async fn search_finds_task_by_prompt_word() {
 
     // Create a task with a distinctive prompt.
     let req = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "fix the login bug on the dashboard".into(),
         repository: "demo".into(),
@@ -163,6 +164,7 @@ async fn search_events_finds_event_by_payload_word() {
     let task = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "event search fixture".into(),
             repository: "demo".into(),

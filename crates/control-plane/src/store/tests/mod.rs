@@ -22,6 +22,9 @@ mod conversation_model_tests;
 mod timeout_tests;
 
 #[cfg(test)]
+mod fallback_tests;
+
+#[cfg(test)]
 mod verifier_ro_tests;
 
 #[cfg(test)]

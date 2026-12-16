@@ -146,6 +146,7 @@ const OPERATOR_READ: &[&str] = &[
     "/v1/conversations/{id}",
     "/v1/conversations/{id}/messages",
     "/v1/mcp-servers",
+    "/v1/model-catalog/fallbacks",
     "/v1/node-installs",
     "/v1/node-installs/{id}",
     "/v1/nodes",

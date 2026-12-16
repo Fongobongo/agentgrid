@@ -54,6 +54,7 @@ async fn node(s: &Store, adapter: &str) -> String {
 
 fn plain_task(adapter: &str, role_id: Option<i64>) -> CreateTaskRequest {
     CreateTaskRequest {
+        fallback_role: None,
         prompt: "implement the change".into(),
         repository: "demo".into(),
         adapter: adapter.into(),

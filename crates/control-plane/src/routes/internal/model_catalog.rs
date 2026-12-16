@@ -13,6 +13,9 @@
 //!   GET    /v1/model-catalog/check/settings       — per-tier daily check toggles
 //!   PUT    /v1/model-catalog/check/settings       — update them
 //!   POST   /v1/model-catalog/probe               — manual inference probe
+//!   GET    /v1/model-catalog/fallbacks            — per-role fallback chains
+//!   PUT    /v1/model-catalog/fallbacks/{role}     — set one role's chain
+//!   DELETE /v1/model-catalog/fallbacks/{role}     — clear one role's chain
 //!
 //! Provider tokens are write-only: the list view exposes only `token_set` and
 //! a tail, and they are encrypted at rest under the CP JWT secret.
@@ -32,6 +35,57 @@ use crate::{
     store::model_catalog::{CatalogEntry, CatalogEntryPatch, CatalogSelection, CheckSettingsPatch},
     AppState,
 };
+
+#[derive(Debug, Deserialize)]
+pub struct FallbackRequest {
+    pub model_ids: Vec<i64>,
+}
+
+/// `GET /v1/model-catalog/fallbacks` — every configured per-role chain.
+pub async fn list_fallbacks(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let roles = state
+        .store
+        .all_role_fallbacks()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "roles": roles })))
+}
+
+/// `PUT /v1/model-catalog/fallbacks/{role}` — ordered models to try when the
+/// role's current model fails. Applies to every agent running under the role.
+pub async fn set_fallbacks(
+    State(state): State<Arc<AppState>>,
+    Extension(_auth): Extension<AuthedUser>,
+    Path(role): Path<String>,
+    Json(req): Json<FallbackRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    state
+        .store
+        .set_role_fallbacks(&role, &req.model_ids)
+        .await
+        .map_err(|e| {
+            tracing::warn!("set_role_fallbacks failed: {e}");
+            StatusCode::BAD_REQUEST
+        })?;
+    Ok(Json(serde_json::json!({"role": role, "model_ids": req.model_ids})))
+}
+
+/// `DELETE /v1/model-catalog/fallbacks/{role}` — remove a role's chain.
+pub async fn delete_fallbacks(
+    State(state): State<Arc<AppState>>,
+    Extension(_auth): Extension<AuthedUser>,
+    Path(role): Path<String>,
+) -> StatusCode {
+    match state.store.clear_role_fallbacks(&role).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(e) => {
+            tracing::warn!("clear_role_fallbacks failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct SelectionRequest {

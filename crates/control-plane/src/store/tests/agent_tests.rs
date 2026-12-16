@@ -42,6 +42,7 @@ async fn agent_budget_hard_stop_rejects_exhausted() {
         .unwrap();
 
     let base = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "x".into(),
         repository: "*".into(),
@@ -108,6 +109,7 @@ async fn agent_budget_hard_stop_is_atomic_under_concurrency() {
         .await
         .unwrap();
     let base = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "x".into(),
         repository: "*".into(),
@@ -159,6 +161,7 @@ async fn proptest_agent_budget_race_never_overspends() {
                 .await
                 .unwrap();
             let req = CreateTaskRequest {
+                fallback_role: None,
                 role_id: None,
                 prompt: "x".into(),
                 repository: "*".into(),
@@ -220,6 +223,7 @@ async fn agent_heartbeat_due_and_fire_creates_task() {
     assert_eq!(due.len(), 1, "fresh agent with interval is due");
 
     let req = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: agent.prompt.clone(),
         repository: "*".into(),

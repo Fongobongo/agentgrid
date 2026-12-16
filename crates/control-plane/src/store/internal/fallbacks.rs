@@ -1,0 +1,174 @@
+//! Per-role model fallback chains (Stage 21). A chain belongs to a role —
+//! `front`, `brain`, `worker`, or a specialized role name — so every agent
+//! running under it gets the same failover policy. The CP rotates to the next
+//! entry when a task with remaining retry budget fails.
+
+use super::{now_iso, Store};
+use super::model_catalog::CatalogEntry;
+use anyhow::Result;
+use sqlx::Row;
+use std::collections::BTreeMap;
+
+fn decode(v: &str) -> Vec<i64> {
+    serde_json::from_str::<Vec<i64>>(v).unwrap_or_default()
+}
+
+impl Store {
+    /// Replace a role's ordered chain. Unknown, disabled or unprobed entries
+    /// are rejected so a fallback cannot make a failing agent worse.
+    pub async fn set_role_fallbacks(&self, role: &str, ids: &[i64]) -> Result<()> {
+        let role = role.trim().to_lowercase();
+        if role.is_empty() || role.len() > 64 {
+            anyhow::bail!("role must be 1..64 characters");
+        }
+        let mut unique = Vec::new();
+        for id in ids {
+            let entry = self
+                .model_catalog_entry(*id)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("unknown catalog model {id}"))?;
+            if !entry.enabled || entry.probe_status != "ok" {
+                anyhow::bail!("model {id} is not enabled and probe-verified");
+            }
+            if !unique.contains(id) {
+                unique.push(*id);
+            }
+        }
+        let now = now_iso();
+        self.write_one(
+            sqlx::query(
+                "INSERT INTO role_model_fallbacks (role, model_ids_json, created_at) \
+                 VALUES (?, ?, ?) ON CONFLICT(role) DO UPDATE SET \
+                 model_ids_json = excluded.model_ids_json",
+            )
+            .bind(&role)
+            .bind(serde_json::to_string(&unique)?)
+            .bind(&now),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_role_fallbacks(&self, role: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query("DELETE FROM role_model_fallbacks WHERE role = ?")
+                .bind(role.trim().to_lowercase()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn role_fallbacks(&self, role: &str) -> Result<Vec<i64>> {
+        let row = sqlx::query("SELECT model_ids_json FROM role_model_fallbacks WHERE role = ?")
+            .bind(role.trim().to_lowercase())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row
+            .and_then(|r| r.try_get::<String, _>("model_ids_json").ok())
+            .as_deref()
+            .map(decode)
+            .unwrap_or_default())
+    }
+
+    pub async fn all_role_fallbacks(&self) -> Result<BTreeMap<String, Vec<i64>>> {
+        let rows = sqlx::query("SELECT role, model_ids_json FROM role_model_fallbacks ORDER BY role")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let role: String = r.try_get("role")?;
+            let ids: String = r.try_get("model_ids_json")?;
+            out.insert(role, decode(&ids));
+        }
+        Ok(out)
+    }
+
+    /// Before an auto-retry, move the task to the next model in its role's
+    /// chain. Returns a short description for the audit note when it did.
+    pub async fn rotate_task_model(
+        &self,
+        task_id: &str,
+        tx: &mut sqlx::SqliteConnection,
+    ) -> Result<Option<String>> {
+        let row = sqlx::query(
+            "SELECT fallback_role, adapter, prompt, repository, opencode_override, \
+                    adapter_env_overrides FROM tasks WHERE id = ?",
+        )
+        .bind(task_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let role: Option<String> = row.try_get("fallback_role")?;
+        let Some(role) = role else {
+            return Ok(None);
+        };
+        let adapter: String = row.try_get("adapter")?;
+        let prompt: String = row.try_get("prompt")?;
+        let repository: String = row.try_get("repository")?;
+        let mut override_json: Option<String> = row.try_get("opencode_override")?;
+        let mut env_json: String = row
+            .try_get::<String, _>("adapter_env_overrides")
+            .unwrap_or_else(|_| "{}".into());
+
+        let mut req = agentgrid_common::CreateTaskRequest::new(prompt, repository, adapter);
+        req.opencode_override = override_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<agentgrid_common::OpencodeOverride>(s).ok());
+        req.adapter_env_overrides = serde_json::from_str(&env_json).unwrap_or_default();
+
+        let current = req
+            .opencode_override
+            .as_ref()
+            .and_then(|o| o.model.as_deref())
+            .or_else(|| {
+                req.adapter_env_overrides
+                    .iter()
+                    .find(|(k, _)| k.contains("MODEL"))
+                    .map(|(_, v)| v.as_str())
+            });
+        let Some(entry) = self.next_fallback(&role, current).await? else {
+            return Ok(None);
+        };
+        // Clear the failed model so apply_catalog_entry can replace it.
+        req.adapter_env_overrides
+            .retain(|k, _| !k.contains("MODEL"));
+        if let Some(o) = req.opencode_override.as_mut() {
+            o.model = None;
+        }
+        self.apply_catalog_entry(&entry, &mut req).await?;
+        override_json = req
+            .opencode_override
+            .as_ref()
+            .map(|o| serde_json::to_string(o).unwrap_or_default());
+        env_json = serde_json::to_string(&req.adapter_env_overrides)?;
+        sqlx::query(
+            "UPDATE tasks SET opencode_override = ?, adapter_env_overrides = ? WHERE id = ?",
+        )
+        .bind(override_json)
+        .bind(&env_json)
+        .bind(task_id)
+        .execute(&mut *tx)
+        .await?;
+        Ok(Some(format!("{} ({})", entry.label, entry.model)))
+    }
+
+    /// First chain entry whose model differs from the one that just failed.
+    /// Used by `complete_attempt` before it re-queues a task.
+    pub async fn next_fallback(
+        &self,
+        role: &str,
+        current_model: Option<&str>,
+    ) -> Result<Option<CatalogEntry>> {
+        for id in self.role_fallbacks(role).await? {
+            let Some(entry) = self.model_catalog_entry(id).await? else {
+                continue;
+            };
+            if !entry.enabled || entry.probe_status != "ok" {
+                continue;
+            }
+            if Some(entry.model.as_str()) != current_model {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
+    }
+}

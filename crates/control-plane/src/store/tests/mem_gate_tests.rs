@@ -83,6 +83,7 @@ fn hb(mem_mb: u64) -> HeartbeatRequest {
 async fn low_host_memory_blocks_assignment() {
     let (s, node_id) = fresh().await;
     s.create_task(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         repository: "r".into(),
         prompt: "p".into(),
@@ -111,6 +112,7 @@ async fn low_host_memory_blocks_assignment() {
 async fn low_host_disk_blocks_assignment() {
     let (s, node_id) = fresh().await;
     s.create_task(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         repository: "r".into(),
         prompt: "p".into(),
@@ -139,6 +141,7 @@ async fn low_host_disk_blocks_assignment() {
 async fn unknown_host_memory_still_admits() {
     let (s, node_id) = fresh().await;
     s.create_task(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         repository: "r".into(),
         prompt: "p".into(),
@@ -164,6 +167,7 @@ async fn unknown_host_memory_still_admits() {
 async fn reserved_free_memory_gates_assignment() {
     let (s, node_id) = fresh().await;
     s.create_task(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         repository: "r".into(),
         prompt: "p".into(),
@@ -219,6 +223,7 @@ async fn repo_memory_floor_gates_assignment() {
     .unwrap();
     let task_id = s
         .create_task(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             repository: "big".into(),
             prompt: "p".into(),
@@ -262,6 +267,7 @@ async fn repo_memory_floor_gates_assignment() {
 async fn high_load_per_cpu_blocks_assignment() {
     let (s, node_id) = fresh().await;
     s.create_task(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         repository: "r".into(),
         prompt: "p".into(),
@@ -308,6 +314,7 @@ async fn eligibility_reports_resource_pressure_reasons() {
     let (s, node_id) = fresh().await;
     let task_id = s
         .create_task(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             repository: "r".into(),
             prompt: "p".into(),

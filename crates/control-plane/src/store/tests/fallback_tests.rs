@@ -1,0 +1,112 @@
+//! Regression: per-role fallback chains must actually move a failed task to
+//! the next model before the auto-retry re-queues it.
+
+use super::*;
+
+use agentgrid_common::{CompleteAttemptRequest, CreateTaskRequest};
+
+async fn catalog(s: &Store, model: &str) -> i64 {
+    let id = s
+        .upsert_model_catalog(
+            None,
+            crate::store::model_catalog::CatalogEntryPatch {
+                tier: Some("free".into()),
+                provider: Some("test".into()),
+                base_url: None,
+                token: None,
+                model: Some(model.into()),
+                label: Some(model.into()),
+                enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE model_catalog SET probe_status = 'ok' WHERE id = ?")
+        .bind(id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn failed_task_rotates_to_next_model_in_its_role_chain() {
+    std::env::set_var("AGENTGRID_DISK_CRITICAL_MB", "0");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("ag-fallback-{nanos}.db"));
+    let _ = std::fs::remove_file(&path);
+    let s = Store::open(path.to_str().unwrap()).await.unwrap();
+
+    let primary = catalog(&s, "model-a:free").await;
+    let secondary = catalog(&s, "model-b:free").await;
+    s.set_role_fallbacks("worker", &[secondary]).await.unwrap();
+    assert_eq!(s.role_fallbacks("worker").await.unwrap(), vec![secondary]);
+
+    let (token, _) = s.create_enrollment_token().await.unwrap();
+    let node_id = s
+        .enroll_node(&agentgrid_common::EnrollRequest {
+            token,
+            name: "fallback-node".into(),
+            adapters: vec!["opencode".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 2,
+            agent_version: "test".into(),
+            protocol_version: None,
+            permission_interception: "wrapper".into(),
+            public_key: None,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .node_id;
+
+    let mut req = CreateTaskRequest::new("do work", "demo", "opencode");
+    req.fallback_role = Some("worker".into());
+    req.opencode_override = Some(agentgrid_common::OpencodeOverride {
+        model: Some("model-a:free".into()),
+        ..Default::default()
+    });
+    let task = s.create_task(&req).await.unwrap();
+    assert_eq!(task.max_attempts, 2, "a configured chain buys one retry");
+
+    let attempt = s.try_assign(&node_id).await.unwrap().unwrap();
+    s.ack_attempt(&attempt.attempt_id).await.unwrap();
+    s.complete_attempt(
+        &attempt.attempt_id,
+        &CompleteAttemptRequest {
+            exit_code: 1,
+            error_code: Some("agent_failed".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let row = sqlx::query(
+        "SELECT status, opencode_override, adapter_env_overrides FROM tasks WHERE id = ?",
+    )
+    .bind(&task.id)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.try_get::<String, _>("status").unwrap(), "queued");
+    let override_json: String = row.try_get("opencode_override").unwrap();
+    assert!(
+        override_json.contains("model-b:free"),
+        "retry must use the next model: {override_json}"
+    );
+    let notes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events WHERE attempt_id = ? \
+         AND json_extract(payload, '$.kind') = 'model_fallback'",
+    )
+    .bind(attempt.attempt_id)
+    .fetch_one(&s.pool)
+    .await
+    .unwrap();
+    assert_eq!(notes, 1, "the model switch must be visible in the audit trail");
+
+    let _ = primary;
+}

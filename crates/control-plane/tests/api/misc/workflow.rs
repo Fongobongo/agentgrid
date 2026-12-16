@@ -422,6 +422,7 @@ async fn verification_note_flags_silent_success_and_claim_without_commit() {
     let task = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "verification fixture".into(),
             repository: "demo".into(),
@@ -461,6 +462,7 @@ async fn verification_note_flags_silent_success_and_claim_without_commit() {
     let task2 = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "verification fixture 2".into(),
             repository: "demo".into(),
@@ -506,6 +508,7 @@ async fn verification_note_flags_silent_success_and_claim_without_commit() {
     let task3 = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "verification fixture 3".into(),
             repository: "demo".into(),
@@ -555,6 +558,7 @@ async fn verification_note_flags_silent_success_and_claim_without_commit() {
     let task4 = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "verification fixture 4".into(),
             repository: "demo".into(),

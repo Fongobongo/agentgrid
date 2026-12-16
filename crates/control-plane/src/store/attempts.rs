@@ -176,9 +176,10 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?;
             if result_events == 0 {
-                insert_verification_note(
+                insert_note(
                     &mut tx,
                     attempt_id,
+                    "verification_note",
                     "verification: attempt produced a commit but no adapter result event \
                      (silent success — diff exists without a claimed finish)",
                 )
@@ -347,6 +348,18 @@ impl Store {
         // assigned_attempt_id so the invariant "terminal task has no active
         // attempt" / "assigned_attempt_id points at the same task" holds.
         if auto_retry_prompt.is_some() {
+            // Stage 21: move to the next model in this task's role chain
+            // before re-queueing, so a failed provider/quota does not doom
+            // every attempt to the same model.
+            if let Some(next) = self.rotate_task_model(&task_id, &mut tx).await? {
+                insert_note(
+                    &mut tx,
+                    attempt_id,
+                    "model_fallback",
+                    &format!("model fallback for retry: {next}"),
+                )
+                .await?;
+            }
             sqlx::query(
                 "UPDATE tasks SET status = 'queued', finished_at = NULL, error_code = NULL, assigned_attempt_id = NULL WHERE id = ?",
             )
@@ -1355,9 +1368,10 @@ impl Store {
 /// reads as the final line of the attempt's event stream; the events_fts
 /// triggers index it like any other event (searchable via
 /// `GET /v1/search/events`).
-async fn insert_verification_note(
+async fn insert_note(
     tx: &mut sqlx::SqliteConnection,
     attempt_id: &str,
+    kind: &str,
     text: &str,
 ) -> Result<()> {
     let seq: i64 = sqlx::query_scalar(
@@ -1384,7 +1398,7 @@ async fn insert_verification_note(
     .bind(attempt_id)
     .bind(seq)
     .bind(serde_json::to_string(&serde_json::json!({
-        "kind": "verification_note",
+        "kind": kind,
         "text": text,
     }))?)
     .bind(now_iso())

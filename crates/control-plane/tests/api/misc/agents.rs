@@ -34,6 +34,7 @@ async fn agent_api_budget_stop_and_trail() {
 
     // Attributed task passes.
     let task_req = serde_json::to_string(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "do work".into(),
         repository: "*".into(),
@@ -228,6 +229,7 @@ async fn consensus_disagreement_creates_human_review_approval() {
         let id = state
             .store
             .create_task(&agentgrid_common::CreateTaskRequest {
+                fallback_role: None,
                 role_id: None,
                 prompt: "fix the bug".into(),
                 repository: "demo".into(),
@@ -358,6 +360,7 @@ async fn completion_persists_validation_rounds() {
     state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "convergence fixture".into(),
             repository: "demo".into(),
@@ -393,6 +396,7 @@ async fn completion_persists_validation_rounds() {
     state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "convergence fixture 2".into(),
             repository: "demo".into(),
@@ -441,6 +445,7 @@ async fn review_consensus_verdicts_gate_patch_review() {
     let target = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "target".into(),
             repository: "demo".into(),
@@ -470,6 +475,7 @@ async fn review_consensus_verdicts_gate_patch_review() {
         let t = state
             .store
             .create_task(&agentgrid_common::CreateTaskRequest {
+                fallback_role: None,
                 role_id: None,
                 prompt: "review the diff".into(),
                 repository: "demo".into(),
@@ -606,6 +612,7 @@ async fn review_consensus_reject_keeps_human_gate() {
     let target = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "target".into(),
             repository: "demo".into(),
@@ -634,6 +641,7 @@ async fn review_consensus_reject_keeps_human_gate() {
         let t = state
             .store
             .create_task(&agentgrid_common::CreateTaskRequest {
+                fallback_role: None,
                 role_id: None,
                 prompt: "review the diff".into(),
                 repository: "demo".into(),
@@ -725,6 +733,7 @@ async fn scope_creep_guard_event_and_false_positives() {
     let task = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "tidy up the module".into(),
             repository: "demo".into(),
@@ -782,6 +791,7 @@ async fn scope_creep_guard_event_and_false_positives() {
     let task2 = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "verify the sha256 checksum of the artifact".into(),
             repository: "demo".into(),
@@ -835,6 +845,7 @@ async fn scope_creep_guard_event_and_false_positives() {
     let task3 = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "run the tests".into(),
             repository: "demo".into(),

@@ -987,6 +987,7 @@ async fn node_drain_blocks_new_assignments_until_undrained() {
     // Helper: create a queued task through the API.
     async fn create_queued(app: &Router, prompt: &str) {
         let mk = serde_json::to_string(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: prompt.into(),
             repository: "demo".into(),

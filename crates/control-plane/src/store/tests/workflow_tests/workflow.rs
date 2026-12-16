@@ -821,6 +821,7 @@ async fn github_writeback_fields_round_trip() {
     let node_id = s.enroll_node(&node).await.unwrap().expect("enroll").node_id;
     let view = s
         .create_task(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "push me".into(),
             repository: String::new(),
@@ -962,6 +963,7 @@ async fn acp_session_resume_links_conversation_turns() {
     // Turn 1: a task with no resume parent.
     let t1 = s
         .create_task(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "hello".into(),
             repository: String::new(),
@@ -1032,6 +1034,7 @@ async fn acp_session_resume_links_conversation_turns() {
     let parent = s.last_conversation_acp_session(&conv.id).await.unwrap();
     let t2 = s
         .create_task(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "again".into(),
             repository: String::new(),

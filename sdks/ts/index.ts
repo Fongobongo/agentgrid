@@ -86,6 +86,8 @@ export interface CreateTaskInput {
   adapter: string;
   /** Specialized agent role; CP resolves prompt/skills/MCP/guard. */
   role_id?: number;
+  /** Per-role fallback chain to use when the model fails. */
+  fallback_role?: string;
   requested_node_id?: string;
   timeout_secs?: number;
   validation_command?: string;

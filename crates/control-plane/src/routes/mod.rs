@@ -183,6 +183,15 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::put(model_catalog::select_models),
         )
         .route(
+            "/v1/model-catalog/fallbacks",
+            axum::routing::get(model_catalog::list_fallbacks),
+        )
+        .route(
+            "/v1/model-catalog/fallbacks/{role}",
+            axum::routing::put(model_catalog::set_fallbacks)
+                .delete(model_catalog::delete_fallbacks),
+        )
+        .route(
             "/v1/model-catalog/probe-ok",
             axum::routing::get(model_catalog::probe_ok_models),
         )

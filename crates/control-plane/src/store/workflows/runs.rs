@@ -922,6 +922,7 @@ impl Store {
                     .or(run.adapter.as_deref())
                     .unwrap_or("mock");
                 let req = CreateTaskRequest {
+                    fallback_role: None,
                     role_id: None,
                     adapter_env_overrides,
                     opencode_override,
@@ -988,6 +989,7 @@ impl Store {
                                                 let _ = self.cancel_task(&current).await;
                                             }
                                             let req = CreateTaskRequest {
+                                                fallback_role: None,
                                                 role_id: None,
                                                 requested_node_id: step.requested_node_id.clone(),
                                                 base_commit: step
@@ -1050,6 +1052,7 @@ impl Store {
                                 match agentgrid_common::parse_retry_verdict(&text) {
                                     agentgrid_common::RetryVerdict::Retry(corrected) => {
                                         let req = CreateTaskRequest {
+                                            fallback_role: None,
                                             role_id: None,
                                             requested_node_id: step.requested_node_id.clone(),
                                             base_commit: step
@@ -1297,6 +1300,7 @@ impl Store {
                                     let retryable = step.retryable.unwrap_or(false);
                                     if retryable && attempts < max {
                                         let req = CreateTaskRequest {
+                                            fallback_role: None,
                                             role_id: None,
                                             requested_node_id: step.requested_node_id.clone(),
                                             base_commit: step
@@ -1354,6 +1358,7 @@ impl Store {
                                             .or(run.adapter.as_deref())
                                             .unwrap_or("mock");
                                         let req = CreateTaskRequest {
+                                            fallback_role: None,
                                             role_id: None,
                                             adapter_env_overrides,
                                             opencode_override,
@@ -1474,6 +1479,7 @@ impl Store {
                                                 u.prompt, feedback
                                             );
                                                 let req = CreateTaskRequest {
+                                                    fallback_role: None,
                                                     role_id: None,
                                                     requested_node_id: u.requested_node_id.clone(),
                                                     base_commit: u
@@ -1629,6 +1635,13 @@ impl Store {
                             requested_node_id,
                             parent_acp_session_id,
                             role_id,
+                            fallback_role: if step.role == WorkflowRole::Architect
+                                || step.role == WorkflowRole::Verifier
+                            {
+                                Some("brain".into())
+                            } else {
+                                None
+                            },
                             opencode_override,
                             adapter_env_overrides,
                             base_commit: step

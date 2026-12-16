@@ -6,11 +6,14 @@ import {
   dismissDiscoveredModel,
   getCatalogCheckStatus,
   getCheckSettings,
+  deleteModelFallbacks,
   listModelCatalog,
+  listModelFallbacks,
   probeModels,
   reactivateCatalogEntry,
   runCatalogCheck,
   saveCatalogEntry,
+  saveModelFallbacks,
   selectCatalogModels,
   updateCheckSettings,
   type CatalogCheckStatus,
@@ -61,6 +64,9 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
   const [error, setError] = useState<Error | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
+  const [fallbackRoles, setFallbackRoles] = useState<Record<string, number[]>>({});
+  const [fallbackRole, setFallbackRole] = useState("worker");
+  const [fallbackIds, setFallbackIds] = useState("");
 
   const load = () => {
     listModelCatalog()
@@ -77,6 +83,39 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
         if (e instanceof ApiError && e.status === 401) onError?.(e);
       });
   };
+  const loadFallbacks = () => {
+    listModelFallbacks()
+      .then((d) => setFallbackRoles(d.roles ?? {}))
+      .catch((e) => setError(e instanceof Error ? e : new Error(String(e))));
+  };
+  const saveFallbacks = async () => {
+    const ids = fallbackIds
+      .split(",")
+      .map((s) => Number(s.trim()))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    setError(null);
+    setBusy(true);
+    try {
+      await saveModelFallbacks(fallbackRole.trim().toLowerCase(), ids);
+      setNotice(`Fallbacks saved for ${fallbackRole}.`);
+      loadFallbacks();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const removeFallbacks = async () => {
+    setBusy(true);
+    try {
+      await deleteModelFallbacks(fallbackRole.trim().toLowerCase());
+      loadFallbacks();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
   const loadCheck = () => {
     getCatalogCheckStatus()
       .then(setCheck)
@@ -91,6 +130,7 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
     load();
     loadCheck();
     loadSettings();
+    loadFallbacks();
   }, []);
 
   const toggleSetting = async (key: keyof CheckSettings) => {
@@ -360,6 +400,50 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
           </button>
         </div>
       )}
+
+      <h3>Fallback models by role</h3>
+      <p className="muted">
+        Ordered list of model ids to try when an agent fails with retry budget
+        left. Applies to every agent of that role: <code>front</code> (chat),{" "}
+        <code>brain</code> (planner/verifier), <code>worker</code> (nodes), or a
+        specialized role name such as <code>programmer</code>.
+      </p>
+      {Object.keys(fallbackRoles).length > 0 && (
+        <ul>
+          {Object.entries(fallbackRoles).map(([role, ids]) => (
+            <li key={role}>
+              <code>{role}</code>: {ids.join(" → ") || "(empty)"}
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="form-grid">
+        <label>
+          Role
+          <input
+            value={fallbackRole}
+            placeholder="worker"
+            onChange={(e) => {
+              setFallbackRole(e.target.value);
+              setFallbackIds((fallbackRoles[e.target.value.trim().toLowerCase()] ?? []).join(", "));
+            }}
+          />
+        </label>
+        <label>
+          Model ids in order (comma separated)
+          <input
+            value={fallbackIds}
+            placeholder="23, 12"
+            onChange={(e) => setFallbackIds(e.target.value)}
+          />
+        </label>
+        <button type="button" disabled={busy} onClick={saveFallbacks}>
+          Save fallbacks
+        </button>
+        <button type="button" disabled={busy} onClick={removeFallbacks}>
+          Clear role
+        </button>
+      </div>
 
       <h3>Availability check</h3>
       <p className="muted">

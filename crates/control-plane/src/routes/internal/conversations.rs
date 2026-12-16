@@ -193,6 +193,7 @@ pub async fn append_conversation_message(
         })?;
     let mut task_req = CreateTaskRequest {
         role_id: None,
+        fallback_role: Some("front".into()),
         parent_acp_session_id,
         ..CreateTaskRequest::new(prompt, conv.repository.clone(), conv.adapter.clone())
     };

@@ -234,6 +234,11 @@ pub struct CreateTaskRequest {
     /// into the role's system prompt, skills, MCP subset and tool policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_id: Option<i64>,
+    /// Which per-role fallback chain this task uses when a model fails.
+    /// Defaults to `worker`, or the specialized role's name when `role_id` is
+    /// set. Chat turns use `front`, planning/verification steps use `brain`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_role: Option<String>,
     #[serde(default)]
     pub requested_node_id: Option<String>,
     /// Optional per-task timeout in seconds (server default if unset).

@@ -328,6 +328,7 @@ async fn strict_profile_refuses_wrapper_adapter() {
 
     // Create a task with strict security profile
     let strict_req = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "strict task".into(),
         repository: "demo".into(),
@@ -718,6 +719,7 @@ async fn an_idempotency_key_returns_the_first_task_on_retry() {
     let app = build_router(AppState::open_temp().await.unwrap());
     let cred = test_token(&app).await;
     let body = serde_json::to_string(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "work once".into(),
         repository: "demo".into(),
@@ -766,6 +768,7 @@ async fn an_idempotency_key_returns_the_first_task_on_retry() {
     assert_ne!(other_view.id, first_view.id);
 
     let different = serde_json::to_string(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "a different request".into(),
         repository: "demo".into(),
@@ -808,6 +811,7 @@ async fn the_same_idempotency_key_is_isolated_between_users() {
     let bob = auth_login(&app, "bob", "bob-password").await.unwrap();
 
     let body = serde_json::to_string(&CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         prompt: "scoped work".into(),
         repository: "demo".into(),

@@ -245,6 +245,7 @@ async fn shared_context_api_two_tasks_same_group_share_notes() {
         .oneshot(post_auth(
             "/v1/tasks",
             serde_json::to_string(&CreateTaskRequest {
+                fallback_role: None,
                 role_id: None,
                 prompt: "attempt one".into(),
                 repository: "*".into(),
@@ -417,6 +418,7 @@ async fn repo_learnings_top_approved_reaches_prompt() {
     let task_id = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "Say OK".into(),
             repository: "demo".into(),
@@ -470,6 +472,7 @@ async fn resume_digest_bm25_after_failure() {
     let task_view = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "fix network race in server".into(),
             repository: "demo".into(),
@@ -578,6 +581,7 @@ async fn resume_digest_multibyte_fragment_does_not_panic() {
     let task_view = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             // Cyrillic prompt so the BM25 query itself is multibyte.
             prompt: "починить гонку в сети сервера".into(),

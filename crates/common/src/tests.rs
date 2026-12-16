@@ -89,6 +89,7 @@ fn envelope_round_trip_and_maps_to_legacy_type() {
 #[test]
 fn dto_round_trip() {
     let req = CreateTaskRequest {
+        fallback_role: None,
         prompt: "write:hello.txt:hi".into(),
         repository: "demo".into(),
         adapter: "mock".into(),
@@ -128,6 +129,7 @@ fn dto_round_trip() {
     // Competitor-gap feature (GitHub write-back): set fields round-trip;
     // None fields are omitted from the wire form (skip_serializing_if).
     let push_req = CreateTaskRequest {
+        fallback_role: None,
         role_id: None,
         github_push: true,
         github_repo: Some("acme/demo".into()),

@@ -100,6 +100,8 @@ pub(crate) mod changeset;
 #[path = "store/internal/conversations.rs"]
 mod conversations;
 mod events;
+#[path = "store/internal/fallbacks.rs"]
+pub(crate) mod fallbacks;
 mod ha;
 pub use ha::ApplyOutcome;
 mod learnings;

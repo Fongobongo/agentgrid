@@ -179,6 +179,7 @@ async fn workflow_role_travels_in_assignment() {
     // left — the verifier attempt is still live but already assigned).
     let direct = s
         .create_task(&CreateTaskRequest {
+            fallback_role: None,
             role_id: None,
             prompt: "direct".into(),
             repository: "*".into(),
