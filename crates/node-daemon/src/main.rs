@@ -119,7 +119,11 @@ async fn drive_acp_session(
         .filter(|s| !s.is_empty());
     // Stage 13: prefer the control-plane active profile; fall back to env.
     let cp_profile = fetch_agent_profile(client, &cfg.base(), &assignment.adapter).await;
-    let profile_text = role_profile.or_else(|| {
+    let project_prompt = assignment
+        .project_prompt
+        .clone()
+        .filter(|s| !s.is_empty());
+    let profile_text = role_profile.or(project_prompt).or_else(|| {
         cp_profile
             .as_ref()
             .map(|p| p.system_prompt.clone())

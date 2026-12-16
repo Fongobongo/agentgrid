@@ -192,6 +192,10 @@ pub struct Assignment {
     /// decision the planner made. `None` = a plain, unspecialized task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRole>,
+    /// Project-specific agent rules (system prompt). Empty/unset means use
+    /// the CP default profile for the adapter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_prompt: Option<String>,
     pub number: u32,
     /// Seconds before the node should forcibly kill the attempt.
     pub timeout_secs: u64,

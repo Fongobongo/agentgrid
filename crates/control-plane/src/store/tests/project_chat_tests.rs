@@ -59,6 +59,66 @@ async fn project_env_is_injected_without_overriding_task_values() {
 }
 
 #[tokio::test]
+async fn project_prompt_reaches_the_assignment_and_can_be_cleared() {
+    std::env::set_var("AGENTGRID_DISK_CRITICAL_MB", "0");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("ag-proj-prompt-{nanos}.db"));
+    let _ = std::fs::remove_file(&path);
+    let s = Store::open(path.to_str().unwrap()).await.unwrap();
+    s.create_repository(&CreateRepositoryRequest {
+        name: "demo".into(),
+        git_url: "https://example.com/demo.git".into(),
+        default_branch: "main".into(),
+        validation_command: None,
+        requirements: None,
+    })
+    .await
+    .unwrap();
+    s.set_project_prompt("demo", "Always run cargo test before claiming done.")
+        .await
+        .unwrap();
+    assert_eq!(
+        s.project_prompt("demo").await.unwrap(),
+        "Always run cargo test before claiming done."
+    );
+
+    let (token, _) = s.create_enrollment_token().await.unwrap();
+    let node_id = s
+        .enroll_node(&agentgrid_common::EnrollRequest {
+            token,
+            name: "prompt-node".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 2,
+            agent_version: "test".into(),
+            protocol_version: None,
+            permission_interception: "wrapper".into(),
+            public_key: None,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .node_id;
+    let task = s
+        .create_task(&CreateTaskRequest::new("work", "demo", "mock"))
+        .await
+        .unwrap();
+    let assignment = s.try_assign(&node_id).await.unwrap().unwrap();
+    assert!(task.id == assignment.task_id);
+    assert_eq!(
+        assignment.project_prompt.as_deref(),
+        Some("Always run cargo test before claiming done."),
+        "the node must receive the project's rules"
+    );
+
+    s.set_project_prompt("demo", "").await.unwrap();
+    assert!(s.project_prompt("demo").await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn chat_session_binding_and_delete() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

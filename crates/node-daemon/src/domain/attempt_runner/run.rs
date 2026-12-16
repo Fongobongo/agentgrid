@@ -155,6 +155,14 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
         .map(|r| r.effective_system_prompt())
         .filter(|s| !s.is_empty())
         .or_else(|| {
+            // Stage 22: project rules override the CP default profile; a
+            // specialized role still wins over both.
+            assignment
+                .project_prompt
+                .clone()
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
             cp_profile
                 .as_ref()
                 .map(|p| p.system_prompt.clone())

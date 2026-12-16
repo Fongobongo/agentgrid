@@ -19,6 +19,54 @@ use std::collections::BTreeMap;
 
 use crate::{auth::AuthedUser, AppState};
 
+/// `GET /v1/projects/{repository}/prompt` — project-specific agent rules.
+/// An empty prompt means the CP default profile for the adapter.
+pub async fn get_project_prompt(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    let prompt = state
+        .store
+        .project_prompt(&repository)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"repository": repository, "system_prompt": prompt})))
+}
+
+/// `PUT /v1/projects/{repository}/prompt` — set or clear (empty string) the
+/// project's system prompt.
+pub async fn set_project_prompt(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+    Json(req): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    let prompt = req
+        .get("system_prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if prompt.len() > 32_000 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !state
+        .store
+        .repository_exists(&repository)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    state
+        .store
+        .set_project_prompt(&repository, prompt)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"repository": repository, "system_prompt": prompt})))
+}
+
 /// `GET /v1/projects/{repository}/env` — non-secret variables injected into
 /// every task in this project. Values are plain text; use adapter-env for
 /// credentials.

@@ -38,6 +38,7 @@ static GIT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn make_assignment(git_url: &str, default_branch: &str) -> Assignment {
     hermetic_git_config();
     Assignment {
+        project_prompt: None,
         role: None,
         attempt_id: "attempt-test".into(),
         fencing_token: String::new(),
@@ -701,6 +702,7 @@ fn parallel_prep_same_repo_does_not_race() {
         let url = url.clone();
         handles.push(std::thread::spawn(move || {
             let a = Assignment {
+                project_prompt: None,
                 role: None,
                 attempt_id: format!("att-{n}"),
                 fencing_token: String::new(),

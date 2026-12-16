@@ -2219,6 +2219,27 @@ paths:
         '200': { description: Updated selection }
         '400': { description: Unknown repository }
         '403': { description: Admin only }
+  /v1/projects/{repository}/prompt:
+    parameters:
+      - name: repository
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Project-specific agent system prompt
+      description: Empty means the CP default profile for the adapter.
+    put:
+      summary: Set (or clear with an empty string) the project's agent rules
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                system_prompt: { type: string }
+      responses:
+        '200': { description: Prompt saved }
+        '400': { description: Prompt too long }
   /v1/projects/{repository}/env:
     parameters:
       - name: repository

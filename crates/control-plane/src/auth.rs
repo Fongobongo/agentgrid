@@ -159,6 +159,7 @@ const OPERATOR_READ: &[&str] = &[
     "/v1/profiles",
     "/v1/profiles/{id}",
     "/v1/projects/{repository}/env",
+    "/v1/projects/{repository}/prompt",
     "/v1/provisioning",
     "/v1/repos/{repo}/learnings",
     "/v1/repositories",

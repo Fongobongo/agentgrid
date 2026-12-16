@@ -25,8 +25,9 @@ run test --locked -p agentgrid-control-plane --test api repos::repository_patch
 echo "== /model applies to the live conversation (not only future /new) =="
 run test --locked -p agentgrid-control-plane --lib conversation_model_tests
 run test --locked -p agentgrid-gateway model_reply_says_whether_the_live_chat_switched
-echo "== project environments + chat session switch/delete =="
+echo "== project environments + prompts + chat session switch/delete =="
 run test --locked -p agentgrid-control-plane --lib project_chat_tests
+run test --locked -p agentgrid-control-plane --lib project_prompt_reaches_the_assignment_and_can_be_cleared
 run test --locked -p agentgrid-gateway chat_id_resolves_index_uuid_and_prefix
 echo "== per-role fallback chains rotate a failed task to the next model =="
 run test --locked -p agentgrid-control-plane --lib fallback_tests

@@ -8,6 +8,32 @@ use anyhow::Result;
 use super::Store;
 
 impl Store {
+    /// Project-specific system prompt. Empty means the CP default profile.
+    pub async fn project_prompt(&self, repository: &str) -> Result<String> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT system_prompt FROM project_environments WHERE repository = ?",
+        )
+        .bind(repository)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.0).unwrap_or_default())
+    }
+
+    pub async fn set_project_prompt(&self, repository: &str, prompt: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query(
+                "INSERT INTO project_environments (repository, env_json, system_prompt, updated_at) \
+                 VALUES (?, '{}', ?, ?) ON CONFLICT(repository) DO UPDATE SET \
+                 system_prompt = excluded.system_prompt, updated_at = excluded.updated_at",
+            )
+            .bind(repository)
+            .bind(prompt)
+            .bind(super::now_iso()),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Non-secret environment for a project. Injected into every task whose
     /// repository matches, without overriding an explicit per-task value.
     pub async fn project_environment(&self, repository: &str) -> Result<BTreeMap<String, String>> {

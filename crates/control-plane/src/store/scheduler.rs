@@ -44,6 +44,8 @@ struct AssignmentFields {
     /// Stage 20: fully resolved specialized role, embedded so the node needs
     /// no second request and cannot act on a different config than the planner.
     role: Option<agentgrid_common::AgentRole>,
+    /// Stage 22: project-specific agent rules; empty means CP default profile.
+    project_prompt: Option<String>,
 }
 fn finish_assignment(
     attempt_id: String,
@@ -92,6 +94,7 @@ fn finish_assignment(
         max_cost_cents: f.max_cost_cents.map(|v| v.max(0) as u64),
         workflow_role: f.workflow_role,
         role: f.role,
+        project_prompt: f.project_prompt,
     }
 }
 
@@ -126,6 +129,7 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for c in &rows {
             let task_id: String = c.try_get("task_id")?;
+            let repository: String = c.try_get("repository")?;
             let role = sqlx::query_scalar::<_, String>(
                 "SELECT ws.role FROM role_runs rr \
                  JOIN workflow_steps ws ON ws.id = rr.step_run_id \
@@ -164,7 +168,7 @@ impl Store {
                 AssignmentFields {
                     prompt: c.try_get("prompt")?,
                     adapter: c.try_get("adapter")?,
-                    repository: c.try_get("repository")?,
+                    repository: repository.clone(),
                     timeout_secs: c.try_get("timeout_secs")?,
                     git_url: c
                         .try_get::<Option<String>, _>("git_url")?
@@ -197,6 +201,7 @@ impl Store {
                     max_cost_cents: c.try_get::<Option<i64>, _>("max_cost_cents").ok().flatten(),
                     workflow_role,
                     role: agent_role,
+                    project_prompt: self.project_prompt(&repository).await?.into(),
                 },
             ));
         }
@@ -693,6 +698,7 @@ impl Store {
         .bind(&fencing_token)
         .execute(&mut *tx)
         .await?;
+            let project_prompt: Option<String> = self.project_prompt(&repository).await?.into();
             batch.push(Pending {
                 assignment: finish_assignment(
                     attempt_id,
@@ -736,6 +742,7 @@ impl Store {
                         // direct (non-workflow) tasks.
                         workflow_role,
                         role: agent_role,
+                        project_prompt,
                     },
                 ),
                 created_at,

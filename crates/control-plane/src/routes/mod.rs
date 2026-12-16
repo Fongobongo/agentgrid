@@ -175,6 +175,11 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::post(projects::new_project),
         )
         .route(
+            "/v1/projects/{repository}/prompt",
+            axum::routing::get(projects::get_project_prompt)
+                .put(projects::set_project_prompt),
+        )
+        .route(
             "/v1/projects/{repository}/env",
             axum::routing::get(projects::get_project_env)
                 .put(projects::set_project_env)

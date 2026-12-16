@@ -1064,6 +1064,25 @@ export function getChatConversation(chatId: number): Promise<{
   return getJson(`/v1/conversations/chat/${chatId}`);
 }
 
+export function getProjectPrompt(repository: string): Promise<{
+  repository: string;
+  system_prompt: string;
+}> {
+  return getJson(`/v1/projects/${encodeURIComponent(repository)}/prompt`);
+}
+
+export async function saveProjectPrompt(
+  repository: string,
+  systemPrompt: string,
+): Promise<void> {
+  const r = await req(
+    "PUT",
+    `/v1/projects/${encodeURIComponent(repository)}/prompt`,
+    { system_prompt: systemPrompt },
+  );
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
 export function getProjectEnv(repository: string): Promise<{
   repository: string;
   env: Record<string, string>;

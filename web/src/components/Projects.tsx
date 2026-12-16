@@ -2,9 +2,11 @@ import { useEffect, useState } from "react";
 import {
   deleteProjectEnv,
   getProjectEnv,
+  getProjectPrompt,
   listRepos,
   RepositoryView,
   saveProjectEnv,
+  saveProjectPrompt,
 } from "../api";
 import { ErrorBox, Loading } from "./util";
 
@@ -15,6 +17,7 @@ export default function Projects() {
   const [repos, setRepos] = useState<RepositoryView[] | null>(null);
   const [selected, setSelected] = useState("");
   const [raw, setRaw] = useState("");
+  const [promptText, setPromptText] = useState("");
   const [error, setError] = useState<Error | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -35,6 +38,9 @@ export default function Projects() {
             .join("\n"),
         ),
       )
+      .catch((e) => setError(e instanceof Error ? e : new Error(String(e))));
+    getProjectPrompt(selected)
+      .then((d) => setPromptText(d.system_prompt ?? ""))
       .catch((e) => setError(e instanceof Error ? e : new Error(String(e))));
   }, [selected]);
 
@@ -61,6 +67,20 @@ export default function Projects() {
     try {
       await saveProjectEnv(selected, env);
       setNotice(`Environment saved for ${selected}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const savePrompt = async () => {
+    if (!selected) return;
+    setError(null);
+    setBusy(true);
+    try {
+      await saveProjectPrompt(selected, promptText);
+      setNotice(`Agent rules saved for ${selected}.`);
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
     } finally {
@@ -139,7 +159,32 @@ export default function Projects() {
                 Save environment
               </button>
               <button type="button" disabled={busy || !selected} onClick={clear}>
-                Clear
+                Clear environment
+              </button>
+            </div>
+            <h3>Agent rules (system prompt)</h3>
+            <p className="muted">
+              Empty = use the CP default profile from Settings → Profiles.
+            </p>
+            <label>
+              System prompt
+              <textarea
+                rows={8}
+                value={promptText}
+                placeholder="Rules for every agent working on this project…"
+                onChange={(e) => setPromptText(e.target.value)}
+              />
+            </label>
+            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+              <button type="button" disabled={busy || !selected} onClick={savePrompt}>
+                Save prompt
+              </button>
+              <button
+                type="button"
+                disabled={busy || !selected}
+                onClick={() => setPromptText("")}
+              >
+                Clear text
               </button>
             </div>
           </div>
