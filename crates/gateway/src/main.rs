@@ -1085,6 +1085,34 @@ fn allowed(chat_id: i64, state: &GatewayState) -> bool {
 
 /// Reply text for `/model`, distinguishing "only future chats" from "this
 /// chat switched too" so the operator is never surprised by a stale model.
+/// Bot API `sendChatAction` body. Telegram shows "typing…" for ~5 s, so it
+/// has to be refreshed while the agent works.
+fn typing_body(chat_id: i64) -> serde_json::Value {
+    serde_json::json!({"chat_id": chat_id, "action": "typing"})
+}
+
+const TYPING_REFRESH_SECS: u64 = 4;
+
+/// Only messages that actually go to an agent deserve the typing indicator:
+/// slash commands and wizard taps answer instantly from local state.
+fn needs_typing(text: &str, pending_wizard: bool, has_conversation: bool) -> bool {
+    if pending_wizard {
+        return false;
+    }
+    if !text.trim_start().starts_with('/') {
+        return has_conversation;
+    }
+    let cmd = text
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .split('@')
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/');
+    matches!(cmd, "run" | "assemble")
+}
+
 fn model_set_reply(id: i64, provider: &str, model: &str, applied_to_current: bool) -> String {
     format!(
         "chat model set to #{id} {provider}/{model}; {}",
@@ -1761,7 +1789,7 @@ create one with:\n  /new <adapter> [repository]\n\
     }
 }
 
-const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /projects /project [new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. /start and /whoami are open (they show your chat id + the host-side approval command).";
+const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /projects /project [new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
 
 // ---- formatting ----
 
@@ -2230,10 +2258,43 @@ impl ChatProvider for Telegram {
                         .trim_start_matches('/')
                         == "approvals";
                     let state2 = Arc::clone(&state);
+                    let show_typing = needs_typing(
+                        &text,
+                        state.pending_new(chat_id).is_some(),
+                        conv.lock().unwrap().contains_key(&chat_id),
+                    );
+                    let typing_url = tg.url("sendChatAction");
+                    let typing_client = Arc::clone(&client);
                     tokio::spawn(async move {
+                        // Send the first status before dispatch so even a
+                        // quick answer shows "typing…", then keep it alive
+                        // every 4 s while the agent works.
+                        if show_typing {
+                            let _ = client2
+                                .post(&typing_url)
+                                .json(&typing_body(chat_id))
+                                .send()
+                                .await;
+                        }
+                        let typing = if show_typing {
+                            let c = Arc::clone(&typing_client);
+                            let u = typing_url.clone();
+                            Some(tokio::spawn(async move {
+                                loop {
+                                    tokio::time::sleep(Duration::from_secs(TYPING_REFRESH_SECS))
+                                        .await;
+                                    let _ = c.post(&u).json(&typing_body(chat_id)).send().await;
+                                }
+                            }))
+                        } else {
+                            None
+                        };
                         let progress = (client_progress, progress_url, chat_id);
                         let reply =
                             dispatch(&ctl2, &text, chat_id, &conv2, &state2, Some(&progress)).await;
+                        if let Some(handle) = typing {
+                            handle.abort();
+                        }
                         let mut body = serde_json::json!({"chat_id": chat_id, "text": reply});
                         // A pending /new wizard gets tappable choices instead
                         // of forcing the operator to type a number.
@@ -2267,6 +2328,24 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typing_action_body_and_which_messages_need_it() {
+        let body = typing_body(389318851);
+        assert_eq!(body["chat_id"], 389318851);
+        assert_eq!(body["action"], "typing");
+        assert_eq!(TYPING_REFRESH_SECS, 4, "Telegram resets typing after ~5 s");
+
+        // A chat message with an active conversation goes to an agent.
+        assert!(needs_typing("Продолжай", false, true));
+        assert!(!needs_typing("Продолжай", false, false));
+        // Wizard taps and informational commands answer instantly.
+        assert!(!needs_typing("1", true, true));
+        assert!(!needs_typing("/nodes", false, true));
+        assert!(!needs_typing("/start", false, true));
+        assert!(needs_typing("/run https://example.com/x.git mock build", false, true));
+        assert!(needs_typing("/assemble mock build it", false, false));
+    }
 
     #[test]
     fn wait_bound_follows_the_task_timeout_not_a_fixed_five_minutes() {

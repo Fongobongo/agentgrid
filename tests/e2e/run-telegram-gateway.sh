@@ -108,6 +108,28 @@ assert any("online" in t or "no nodes" in t for t in texts), f"/nodes reply miss
 print("  /nodes reply delivered")
 PY
 
+# Chat messages that go to an agent show the "typing…" status while waiting.
+# /nodes answers instantly and must NOT flash a typing indicator.
+python3 - "$TMP/hits.jsonl" <<'PY' || { cat "$TMP/hits.jsonl"; exit 1; }
+import json, sys
+hits = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8")]
+assert not [h for h in hits if h.get("kind") == "typing"], "instant command showed typing"
+print("  no typing status for an instant reply")
+PY
+enqueue cmd "/new mock"
+sleep 2
+BEFORE_TYPING=$(wc -l <"$TMP/hits.jsonl")
+enqueue cmd "hello from e2e"
+sleep 2
+python3 - "$TMP/hits.jsonl" "$BEFORE_TYPING" "$CHAT_ID" <<'PY' || { cat "$TMP/hits.jsonl" "$TMP/gw.log"; exit 1; }
+import json, sys
+hits = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8")][int(sys.argv[2]):]
+typing = [h for h in hits if h.get("kind") == "typing"]
+assert typing, "no sendChatAction(typing) for a chat message"
+assert all(h.get("action") == "typing" and h.get("chat_id") == int(sys.argv[3]) for h in typing), typing
+print("  typing status sent for agent-bound message")
+PY
+
 enqueue cmd "/approvals"
 sleep 2
 python3 - "$TMP/hits.jsonl" "$approval_id" <<'PY' || { cat "$TMP/hits.jsonl" "$TMP/gw.log"; exit 1; }

@@ -39,6 +39,13 @@ run test --locked -p agentgrid-gateway answer_survives_a_final_empty_event_page
 run test --locked -p agentgrid-gateway final_stdout_beats_earlier_progress_commentary
 run test --locked -p agentgrid-gateway progress_notice_only_for_long_nonterminal_runs
 run test --locked -p agentgrid-gateway wait_bound_follows_the_task_timeout_not_a_fixed_five_minutes
+run test --locked -p agentgrid-gateway typing_action_body_and_which_messages_need_it
+echo "== telegram gateway e2e (typing status + approvals + CP config) =="
+if ! command -v cargo >/dev/null 2>&1; then
+  mkdir -p "$ROOT/target/debug"
+  cp "$TARGET_DIR/debug/agentgrid-gateway" "$TARGET_DIR/debug/agentgrid-control-plane" "$ROOT/target/debug/"
+fi
+bash "$ROOT/tests/e2e/run-telegram-gateway.sh"
 echo "== node: GigaAM installs torch =="
 run test --locked -p agentgrid-node-daemon gigaam_runtime
 echo "== DTO/SDK/OpenAPI contract parity =="

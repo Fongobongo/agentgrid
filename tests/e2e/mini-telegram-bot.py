@@ -117,6 +117,9 @@ def _handle(sock):
         if method == "sendMessage":
             _record("send", body)
             return _respond(sock, {"ok": True, "result": {"message_id": 1}})
+        if method == "sendChatAction":
+            _record("typing", body)
+            return _respond(sock, {"ok": True, "result": True})
         if method == "answerCallbackQuery":
             _record("ack", body)
             return _respond(sock, {"ok": True, "result": True})
