@@ -15,8 +15,73 @@ use axum::{
     Extension, Json,
 };
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 use crate::{auth::AuthedUser, AppState};
+
+/// `GET /v1/projects/{repository}/env` — non-secret variables injected into
+/// every task in this project. Values are plain text; use adapter-env for
+/// credentials.
+pub async fn get_project_env(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    let env = state
+        .store
+        .project_environment(&repository)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"repository": repository, "env": env})))
+}
+
+/// `PUT /v1/projects/{repository}/env` — replace the project's environment.
+pub async fn set_project_env(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+    Json(env): Json<BTreeMap<String, String>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    if !state
+        .store
+        .repository_exists(&repository)
+        .await
+        .unwrap_or(false)
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    // Never let a project env smuggle credentials past the node's guard.
+    if env.keys().any(|k| {
+        let upper = k.to_ascii_uppercase();
+        ["KEY", "TOKEN", "SECRET", "AUTH", "PASSWORD", "CREDENTIAL"]
+            .iter()
+            .any(|p| upper.contains(p))
+    }) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state
+        .store
+        .set_project_environment(&repository, &env)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"repository": repository, "env": env})))
+}
+
+pub async fn delete_project_env(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+) -> StatusCode {
+    if let Err(code) = admin(&auth) {
+        return code;
+    }
+    match state.store.clear_project_environment(&repository).await {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct SelectionRequest {

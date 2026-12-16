@@ -175,6 +175,12 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::post(projects::new_project),
         )
         .route(
+            "/v1/projects/{repository}/env",
+            axum::routing::get(projects::get_project_env)
+                .put(projects::set_project_env)
+                .delete(projects::delete_project_env),
+        )
+        .route(
             "/v1/model-catalog",
             axum::routing::get(model_catalog::list_catalog).post(model_catalog::create_entry),
         )
@@ -606,7 +612,13 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
         )
         .route(
             "/v1/conversations/{id}",
-            axum::routing::get(conversations::show_conversation),
+            axum::routing::get(conversations::show_conversation)
+                .delete(conversations::delete_conversation),
+        )
+        .route(
+            "/v1/conversations/chat/{chat_id}",
+            axum::routing::get(conversations::get_chat_conversation)
+                .put(conversations::set_chat_conversation),
         )
         .route(
             "/v1/conversations/{id}/model",

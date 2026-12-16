@@ -54,6 +54,58 @@ impl Store {
         Ok(())
     }
 
+    /// Durable active session for a Telegram chat (survives gateway restart).
+    pub async fn chat_conversation(&self, chat_id: i64) -> Result<Option<String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT conversation_id FROM telegram_chat_conversation WHERE chat_id = ?",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    pub async fn set_chat_conversation(&self, chat_id: i64, conversation_id: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query(
+                "INSERT INTO telegram_chat_conversation (chat_id, conversation_id) VALUES (?, ?) \
+                 ON CONFLICT(chat_id) DO UPDATE SET conversation_id = excluded.conversation_id",
+            )
+            .bind(chat_id)
+            .bind(conversation_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_chat_conversation(&self, chat_id: i64) -> Result<()> {
+        self.write_one(
+            sqlx::query("DELETE FROM telegram_chat_conversation WHERE chat_id = ?")
+                .bind(chat_id),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Delete a session and its messages; chats bound to it are unbound.
+    pub async fn delete_conversation(&self, id: &str) -> Result<bool> {
+        let mut tx = self.write_txn().await?;
+        sqlx::query("DELETE FROM conversation_messages WHERE conversation_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let res = sqlx::query("DELETE FROM conversations WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM telegram_chat_conversation WHERE conversation_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     pub async fn conversation_catalog(&self, id: &str) -> Result<Option<i64>> {
         let row = sqlx::query("SELECT catalog_id FROM conversations WHERE id = ?")
             .bind(id)

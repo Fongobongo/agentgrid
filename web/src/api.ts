@@ -1053,6 +1053,42 @@ export function listConversations(): Promise<Conversation[]> {
   return listGet("/v1/conversations");
 }
 
+export async function deleteConversation(id: string): Promise<void> {
+  await reqOk(await req("DELETE", `/v1/conversations/${encodeURIComponent(id)}`));
+}
+
+export function getChatConversation(chatId: number): Promise<{
+  chat_id: number;
+  conversation_id: string | null;
+}> {
+  return getJson(`/v1/conversations/chat/${chatId}`);
+}
+
+export function getProjectEnv(repository: string): Promise<{
+  repository: string;
+  env: Record<string, string>;
+}> {
+  return getJson(`/v1/projects/${encodeURIComponent(repository)}/env`);
+}
+
+export async function saveProjectEnv(
+  repository: string,
+  env: Record<string, string>,
+): Promise<void> {
+  const r = await req(
+    "PUT",
+    `/v1/projects/${encodeURIComponent(repository)}/env`,
+    env,
+  );
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
+export async function deleteProjectEnv(repository: string): Promise<void> {
+  await reqOk(
+    await req("DELETE", `/v1/projects/${encodeURIComponent(repository)}/env`),
+  );
+}
+
 export function createConversation(adapter: string, repository?: string) {
   return postJson("/v1/conversations", {
     adapter,

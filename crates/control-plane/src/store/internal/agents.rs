@@ -151,6 +151,7 @@ impl Store {
         r.agent_id = Some(agent_id.to_string());
         self.apply_role(&mut r).await?;
         self.resolve_fallback_role(&mut r).await?;
+        self.apply_project_environment(&mut r).await?;
         let mut tx = self.write_txn().await?;
         // Spend counted inside the same transaction as the insert.
         let tasks_spent: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE agent_id = ?")

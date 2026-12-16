@@ -1,11 +1,55 @@
 //! Project selection for chat work: one global default plus per-Telegram-chat
 //! overrides. Repository names refer to the existing `repositories` registry.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 
 use super::Store;
 
 impl Store {
+    /// Non-secret environment for a project. Injected into every task whose
+    /// repository matches, without overriding an explicit per-task value.
+    pub async fn project_environment(&self, repository: &str) -> Result<BTreeMap<String, String>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT env_json FROM project_environments WHERE repository = ?",
+        )
+        .bind(repository)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row
+            .and_then(|r| serde_json::from_str(&r.0).ok())
+            .unwrap_or_default())
+    }
+
+    pub async fn set_project_environment(
+        &self,
+        repository: &str,
+        env: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.write_one(
+            sqlx::query(
+                "INSERT INTO project_environments (repository, env_json, updated_at) \
+                 VALUES (?, ?, ?) ON CONFLICT(repository) DO UPDATE SET \
+                 env_json = excluded.env_json, updated_at = excluded.updated_at",
+            )
+            .bind(repository)
+            .bind(serde_json::to_string(env)?)
+            .bind(super::now_iso()),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn clear_project_environment(&self, repository: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query("DELETE FROM project_environments WHERE repository = ?")
+                .bind(repository),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn project_selection(&self) -> Result<String> {
         let row: Option<(String,)> = sqlx::query_as(
             "SELECT repository FROM project_selection WHERE id = 1",

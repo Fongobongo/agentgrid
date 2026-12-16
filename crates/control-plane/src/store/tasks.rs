@@ -157,6 +157,15 @@ impl Store {
         Ok(())
     }
 
+    /// Merge the project's non-secret environment into a task. Explicit
+    /// per-task values win, so a one-off override is never clobbered.
+    pub async fn apply_project_environment(&self, req: &mut CreateTaskRequest) -> Result<()> {
+        for (k, v) in self.project_environment(&req.repository).await? {
+            req.adapter_env_overrides.entry(k).or_insert(v);
+        }
+        Ok(())
+    }
+
     pub async fn create_task(&self, req: &CreateTaskRequest) -> Result<TaskView> {
         let mut req = req.clone();
         self.apply_worker_default(&mut req).await?;
@@ -164,6 +173,7 @@ impl Store {
         // adapter/model/network choice is explicit, not a fallback.
         self.apply_role(&mut req).await?;
         self.resolve_fallback_role(&mut req).await?;
+        self.apply_project_environment(&mut req).await?;
         let mut tx = self.write_txn().await?;
         let view = Self::insert_task(&req, &mut tx, self.limits.default_task_timeout_secs).await?;
         tx.commit().await?;
@@ -190,6 +200,7 @@ impl Store {
         self.apply_worker_default(&mut req).await?;
         self.apply_role(&mut req).await?;
         self.resolve_fallback_role(&mut req).await?;
+        self.apply_project_environment(&mut req).await?;
         let mut tx = self.write_txn().await?;
         let rows = sqlx::query(
             "SELECT key, task_id, request_hash FROM idempotency WHERE key = ? OR key = ?",

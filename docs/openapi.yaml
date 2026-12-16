@@ -1605,6 +1605,25 @@ paths:
         schema: { type: string }
     get:
       summary: Fetch a conversation
+    delete:
+      summary: Delete a chat session and its messages
+  /v1/conversations/chat/{chat_id}:
+    parameters:
+      - name: chat_id
+        in: path
+        required: true
+        schema: { type: integer }
+    get:
+      summary: Active session of a Telegram chat
+    put:
+      summary: Select (or clear with an empty id) a chat's active session
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                conversation_id: { type: string }
   /v1/conversations/{id}/model:
     parameters:
       - name: id
@@ -2200,6 +2219,26 @@ paths:
         '200': { description: Updated selection }
         '400': { description: Unknown repository }
         '403': { description: Admin only }
+  /v1/projects/{repository}/env:
+    parameters:
+      - name: repository
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Project environment (non-secret variables for its tasks)
+    put:
+      summary: Replace a project's environment
+      description: Credential-shaped keys are rejected; use adapter-env for secrets.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: { type: string } }
+      responses:
+        '200': { description: Environment saved }
+        '400': { description: Credential-shaped key rejected }
+    delete:
+      summary: Clear a project's environment
   /v1/projects/new:
     post:
       summary: Create a new local project directory and register it

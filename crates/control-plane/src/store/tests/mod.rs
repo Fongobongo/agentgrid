@@ -25,6 +25,9 @@ mod timeout_tests;
 mod fallback_tests;
 
 #[cfg(test)]
+mod project_chat_tests;
+
+#[cfg(test)]
 mod verifier_ro_tests;
 
 #[cfg(test)]

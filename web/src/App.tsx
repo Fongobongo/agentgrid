@@ -27,6 +27,8 @@ import McpServers from "./components/McpServers";
 import AgentProfiles from "./components/AgentProfiles";
 import Admin from "./components/Admin";
 import Repositories from "./components/Repositories";
+import Projects from "./components/Projects";
+import Chats from "./components/Chats";
 import WorkflowsAuthoring from "./components/WorkflowsAuthoring";
 import { ToastHost } from "./components/Toast";
 import { Theme, applyTheme, setTheme, storedTheme } from "./theme";
@@ -57,6 +59,8 @@ function parseHash(): { name: string; id?: string; unknown?: boolean } {
     "profiles",
     "admin",
     "repos",
+    "projects",
+    "chats",
     "proxies",
     "models",
     "telegram",
@@ -139,6 +143,8 @@ const NAV_GROUPS: NavGroup[] = [
     items: [
       { label: "MCP", route: { name: "mcp" }, hash: "#/mcp" },
       { label: "Repos", route: { name: "repos" }, hash: "#/repos" },
+      { label: "Projects", route: { name: "projects" }, hash: "#/projects" },
+      { label: "Chats", route: { name: "chats" }, hash: "#/chats" },
       { label: "Proxies", route: { name: "proxies" }, hash: "#/proxies" },
       { label: "Models", route: { name: "models" }, hash: "#/models" },
       { label: "Telegram", route: { name: "telegram" }, hash: "#/telegram" },
@@ -444,6 +450,8 @@ export default function App() {
           {route.name === "mcp" && <McpServers />}
           {route.name === "users" && <Users />}
           {route.name === "repos" && <Repositories />}
+          {route.name === "projects" && <Projects />}
+          {route.name === "chats" && <Chats />}
           {route.name === "proxies" && <Proxies />}
           {route.name === "telegram" && <Telegram onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}
           {route.name === "model-catalog" && <ModelCatalog onError={(e) => { if (e instanceof ApiError && e.status === 401) logout(); }} />}

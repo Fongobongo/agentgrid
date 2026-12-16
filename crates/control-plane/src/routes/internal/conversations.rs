@@ -55,6 +55,71 @@ pub async fn set_conversation_model(
 
 use crate::AppState;
 
+/// `GET /v1/conversations/chat/{chat_id}` — the session a Telegram chat is
+/// currently continuing (survives gateway restarts).
+pub async fn get_chat_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(chat_id): Path<i64>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let id = state
+        .store
+        .chat_conversation(chat_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"chat_id": chat_id, "conversation_id": id})))
+}
+
+pub async fn set_chat_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(chat_id): Path<i64>,
+    Json(req): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let id = req
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !id.is_empty()
+        && state
+            .store
+            .get_conversation(id)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if id.is_empty() {
+        state
+            .store
+            .clear_chat_conversation(chat_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        state
+            .store
+            .set_chat_conversation(chat_id, id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    Ok(Json(serde_json::json!({"chat_id": chat_id, "conversation_id": id})))
+}
+
+/// `DELETE /v1/conversations/{id}` — delete a session and its messages.
+pub async fn delete_conversation(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> StatusCode {
+    match state.store.delete_conversation(&id).await {
+        Ok(true) => StatusCode::NO_CONTENT,
+        Ok(false) => StatusCode::NOT_FOUND,
+        Err(e) => {
+            tracing::warn!("delete_conversation failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
 /// `GET /v1/conversations` — list all conversations, newest-first.
 pub async fn list_conversations(
     State(state): State<Arc<AppState>>,

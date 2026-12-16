@@ -471,6 +471,11 @@ impl ControlPlane {
             .put(format!("{}{}", self.base, path))
             .bearer_auth(self.current_token())
     }
+    fn delete(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .delete(format!("{}{}", self.base, path))
+            .bearer_auth(self.current_token())
+    }
 
     /// Telegram settings configured in the web UI. `/client` is admin-only
     /// and returns the bot token; the redacted settings GET does not.
@@ -613,6 +618,75 @@ impl ControlPlane {
             out.push_str(&format!("... ({} more)\n", arr.len() - 20));
         }
         Ok(out)
+    }
+
+    // ---- durable chat sessions and per-project environment ----
+    async fn conversations(&self) -> Result<Vec<serde_json::Value>> {
+        let v: serde_json::Value = self
+            .get("/v1/conversations")
+            .send()
+            .await?
+            .json()
+            .await?;
+        Ok(v.as_array().cloned().unwrap_or_default())
+    }
+
+    async fn chat_conversation(&self, chat_id: i64) -> Result<Option<String>> {
+        let v: serde_json::Value = self
+            .get(&format!("/v1/conversations/chat/{chat_id}"))
+            .send()
+            .await?
+            .json()
+            .await?;
+        Ok(v.get("conversation_id")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from))
+    }
+
+    async fn set_chat_conversation(&self, chat_id: i64, id: &str) -> Result<()> {
+        self.put(&format!("/v1/conversations/chat/{chat_id}"))
+            .json(&serde_json::json!({"conversation_id": id}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn clear_chat_conversation(&self, chat_id: i64) -> Result<()> {
+        self.put(&format!("/v1/conversations/chat/{chat_id}"))
+            .json(&serde_json::json!({"conversation_id": ""}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn delete_chat(&self, id: &str) -> Result<()> {
+        self.delete(&format!("/v1/conversations/{}", enc(id)))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn project_env(&self, repo: &str) -> Result<serde_json::Value> {
+        let v: serde_json::Value = self
+            .get(&format!("/v1/projects/{}/env", enc(repo)))
+            .send()
+            .await?
+            .json()
+            .await?;
+        Ok(v.get("env").cloned().unwrap_or_default())
+    }
+
+    async fn set_project_env(&self, repo: &str, env: &std::collections::BTreeMap<String, String>) -> Result<()> {
+        self.put(&format!("/v1/projects/{}/env", enc(repo)))
+            .json(env)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
     }
 
     /// Pending permission approvals, newest first. The gateway is an
@@ -1221,12 +1295,43 @@ async fn start_chat(
     conv.lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(chat_id, id.clone());
+    // Persist so a gateway restart keeps the chat on the same session.
+    let _ = ctl.set_chat_conversation(chat_id, &id).await;
     let model_note = catalog_id
         .map(|c| format!(", catalog model #{c}"))
         .unwrap_or_default();
     Ok(format!(
         "conversation {id} created (adapter={adapter}{model_note}, project='{repository}')\nsend messages, I'll route them to an agent on a node and reply."
     ))
+}
+
+/// Resolve `/chat 3`, a full uuid, or a unique-enough uuid prefix.
+fn resolve_chat_id(rows: &[serde_json::Value], arg: &str) -> Option<String> {
+    if let Ok(n) = arg.parse::<usize>() {
+        if n >= 1 {
+            return rows
+                .get(n - 1)
+                .and_then(|r| r.get("id").and_then(|v| v.as_str()))
+                .map(String::from);
+        }
+    }
+    if rows
+        .iter()
+        .any(|r| r.get("id").and_then(|v| v.as_str()) == Some(arg))
+    {
+        return Some(arg.to_string());
+    }
+    if arg.len() >= 8 {
+        return rows.iter().find_map(|r| {
+            let id = r.get("id")?.as_str()?;
+            if id.starts_with(arg) {
+                Some(id.to_string())
+            } else {
+                None
+            }
+        });
+    }
+    None
 }
 
 fn numbered(items: &[String]) -> String {
@@ -1602,6 +1707,109 @@ async fn dispatch(
                 }
             }
         },
+        "chats" => {
+            let rows = ctl.conversations().await.unwrap_or_default();
+            let active = conv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&chat_id)
+                .cloned();
+            if rows.is_empty() {
+                "no chat sessions yet. Use /new [adapter] [project]".into()
+            } else {
+                let mut out = format!("chat sessions ({}):\n", rows.len());
+                for (i, r) in rows.iter().take(50).enumerate() {
+                    let id = r.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                    let mark = if active.as_deref() == Some(id) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let adapter = r.get("adapter").and_then(|v| v.as_str()).unwrap_or("?");
+                    let repo = r.get("repository").and_then(|v| v.as_str()).unwrap_or("");
+                    out.push_str(&format!(
+                        "{}{}. {}  adapter={} project='{}'\n",
+                        mark,
+                        i + 1,
+                        id,
+                        adapter,
+                        repo
+                    ));
+                }
+                out.push_str(
+                    "/chat <n|id> switch · /chat new <adapter> [project] · \
+                     /chat delete <n|id> · /chat resume",
+                );
+                out
+            }
+        }
+        "chat" => match parts.next() {
+            None => match conv
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&chat_id)
+                .cloned()
+            {
+                Some(id) => format!("active chat session: {id}\ncontinue by sending text"),
+                None => "no active session. Use /chats then /chat <n|id>, or /new".into(),
+            },
+            Some("resume") => match ctl.chat_conversation(chat_id).await {
+                Ok(Some(id)) => {
+                    conv.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(chat_id, id.clone());
+                    format!("resumed chat session {id}; send text to continue")
+                }
+                _ => "no saved session for this chat".into(),
+            },
+            Some("new") => {
+                let adapter = parts.next().map(str::to_string);
+                let repo = parts.next().unwrap_or("");
+                match start_chat(ctl, state, chat_id, conv, repo, adapter).await {
+                    Ok(reply) => reply,
+                    Err(e) => format!("chat new failed: {e:#}"),
+                }
+            }
+            Some("delete") => {
+                let rows = ctl.conversations().await.unwrap_or_default();
+                let arg = parts.next().unwrap_or("");
+                let id = resolve_chat_id(&rows, arg);
+                match id {
+                    None => "usage: /chat delete <n|id> (see /chats)".into(),
+                    Some(id) => match ctl.delete_chat(&id).await {
+                        Ok(()) => {
+                            let was_active = {
+                                let mut lock = conv.lock().unwrap_or_else(|e| e.into_inner());
+                                if lock.get(&chat_id) == Some(&id) {
+                                    lock.remove(&chat_id);
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if was_active {
+                                let _ = ctl.clear_chat_conversation(chat_id).await;
+                            }
+                            format!("chat session {id} deleted")
+                        }
+                        Err(e) => format!("delete failed: {e:#}"),
+                    },
+                }
+            }
+            Some(arg) => {
+                let rows = ctl.conversations().await.unwrap_or_default();
+                match resolve_chat_id(&rows, arg) {
+                    None => format!("unknown chat session '{arg}' (see /chats)"),
+                    Some(id) => {
+                        conv.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(chat_id, id.clone());
+                        let _ = ctl.set_chat_conversation(chat_id, &id).await;
+                        format!("switched to chat session {id}; send text to continue")
+                    }
+                }
+            }
+        },
         "projects" => {
             let repos = ctl.list_repositories().await.unwrap_or_default();
             let current = ctl.chat_project(chat_id).await;
@@ -1626,6 +1834,44 @@ async fn dispatch(
             }
         }
         "project" => match parts.next() {
+            Some(kind) if kind == "env" => match parts.next() {
+                None => "usage: /project env <name> [KEY=VALUE ...] (no pairs = show)".into(),
+                Some(name) => {
+                    let mut env = std::collections::BTreeMap::new();
+                    let mut malformed = false;
+                    for pair in parts.by_ref() {
+                        match pair.split_once('=') {
+                            Some((k, v)) => {
+                                env.insert(k.to_string(), v.to_string());
+                            }
+                            None => malformed = true,
+                        }
+                    }
+                    if malformed {
+                        "usage: /project env <name> KEY=VALUE [KEY=VALUE ...]".into()
+                    } else if env.is_empty() {
+                        match ctl.project_env(name).await {
+                            Ok(v) => format!(
+                                "project '{name}' env:\n{}",
+                                if v.as_object().is_some_and(|m| !m.is_empty()) {
+                                    v.to_string()
+                                } else {
+                                    "(none)".into()
+                                }
+                            ),
+                            Err(e) => format!("read env failed: {e:#}"),
+                        }
+                    } else {
+                        match ctl.set_project_env(name, &env).await {
+                            Ok(()) => format!(
+                                "project '{name}' env saved: {}",
+                                env.keys().cloned().collect::<Vec<_>>().join(", ")
+                            ),
+                            Err(e) => format!("save env failed: {e:#}"),
+                        }
+                    }
+                }
+            },
             Some(kind) if kind == "new" => match parts.next() {
                 Some(name) => match ctl.new_project(name).await {
                     Ok(()) => {
@@ -1800,7 +2046,7 @@ create one with:\n  /new <adapter> [repository]\n\
     }
 }
 
-const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /projects /project [new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
+const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /projects /project [env <name> [KEY=VALUE ...]|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
 
 // ---- formatting ----
 
@@ -2247,6 +2493,17 @@ impl ChatProvider for Telegram {
                         tracing::info!("ignoring chat {chat_id} (not in allowlist)");
                         continue;
                     }
+                    // A gateway restart loses the in-memory session map;
+                    // recover the durable per-chat binding from the CP.
+                    if !text.trim_start().starts_with('/')
+                        && !conv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&chat_id)
+                    {
+                        if let Ok(Some(id)) = ctl.chat_conversation(chat_id).await {
+                            conv.lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(chat_id, id);
+                        }
+                    }
                     let preview: String = text.chars().take(100).collect();
                     tracing::info!("tg {chat_id}: {preview}");
                     // Audit X-G1: handle each update on its own task —
@@ -2339,6 +2596,27 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chat_id_resolves_index_uuid_and_prefix() {
+        let rows = vec![
+            serde_json::json!({"id": "aaaaaaaa-1111-2222-3333-444444444444"}),
+            serde_json::json!({"id": "bbbbbbbb-1111-2222-3333-444444444444"}),
+        ];
+        assert_eq!(
+            resolve_chat_id(&rows, "2").as_deref(),
+            Some("bbbbbbbb-1111-2222-3333-444444444444")
+        );
+        assert_eq!(
+            resolve_chat_id(&rows, "aaaaaaaa-1111-2222-3333-444444444444").as_deref(),
+            Some("aaaaaaaa-1111-2222-3333-444444444444")
+        );
+        assert_eq!(
+            resolve_chat_id(&rows, "bbbbbbbb").as_deref(),
+            Some("bbbbbbbb-1111-2222-3333-444444444444")
+        );
+        assert_eq!(resolve_chat_id(&rows, "9"), None);
+    }
 
     #[test]
     fn typing_action_body_and_which_messages_need_it() {
