@@ -519,6 +519,11 @@ completion reports which artifacts are still owed (`pending_artifacts`).
   unlinked and dangling metadata rows (no file) pruned. `--dry-run` reports
   `orphan_files`/`orphan_bytes`/`metadata_without_file`/`free_mb` without
   deleting. `ag storage disk` shows free space.
+- **Agent runtime:** a task with no explicit `timeout_secs` lives
+  `AGENTGRID_DEFAULT_TASK_TIMEOUT_SECS` seconds (default 3600, clamped to
+  60–86400). The Telegram gateway derives its answer-wait bound from the
+  task's own timeout; for a legacy CP that omits the field it uses
+  `AGENTGRID_GATEWAY_WAIT_DEFAULT_SECS` (default 3600).
 - **Disk watermark:** the control plane refuses NEW task assignments when the
   artifact volume drops below `AGENTGRID_DISK_CRITICAL_MB` (default 512 MiB), so
   queued work cannot drive the disk to zero. Node heartbeats independently flag

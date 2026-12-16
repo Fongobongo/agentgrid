@@ -187,7 +187,7 @@ impl Store {
         .bind(now_iso())
         .execute(&mut *tx)
         .await?;
-        let view = super::tasks::insert_task_tx(&r, &mut tx).await?;
+        let view = super::tasks::insert_task_tx(&r, &mut tx, self.limits.default_task_timeout_secs).await?;
         tx.commit().await?;
         Ok(view)
     }

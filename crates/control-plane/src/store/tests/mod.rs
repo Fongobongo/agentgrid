@@ -19,6 +19,9 @@ mod roles_tests;
 mod conversation_model_tests;
 
 #[cfg(test)]
+mod timeout_tests;
+
+#[cfg(test)]
 mod verifier_ro_tests;
 
 #[cfg(test)]

@@ -9,6 +9,12 @@ use anyhow::Result;
 use sqlx::Row;
 use uuid::Uuid;
 
+/// Resolve a task's lifetime: an explicit request value always wins, otherwise
+/// the store's configured default (`AGENTGRID_DEFAULT_TASK_TIMEOUT_SECS`).
+pub(crate) fn resolved_timeout(requested: Option<u64>, default_secs: u64) -> i64 {
+    requested.unwrap_or(default_secs) as i64
+}
+
 impl Store {
     /// GitHub webhook delivery dedup (audit CP-4): delivery is at-least-once,
     /// and every replay used to mint a fresh task — duplicate full agent runs
@@ -44,10 +50,11 @@ impl Store {
     async fn insert_task(
         req: &CreateTaskRequest,
         tx: &mut sqlx::sqlite::SqliteConnection,
+        default_timeout_secs: u64,
     ) -> Result<TaskView> {
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
-        let timeout_secs = req.timeout_secs.unwrap_or(3600) as i64;
+        let timeout_secs = resolved_timeout(req.timeout_secs, default_timeout_secs);
         sqlx::query(
             "INSERT INTO tasks (id, repository, prompt, adapter, role_id, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -134,7 +141,7 @@ impl Store {
         // adapter/model/network choice is explicit, not a fallback.
         self.apply_role(&mut req).await?;
         let mut tx = self.write_txn().await?;
-        let view = Self::insert_task(&req, &mut tx).await?;
+        let view = Self::insert_task(&req, &mut tx, self.limits.default_task_timeout_secs).await?;
         tx.commit().await?;
         Ok(view)
     }
@@ -191,7 +198,7 @@ impl Store {
             tx.commit().await?;
             return Ok((None, false));
         }
-        let view = Self::insert_task(&req, &mut tx).await?;
+        let view = Self::insert_task(&req, &mut tx, self.limits.default_task_timeout_secs).await?;
         sqlx::query(
             "INSERT INTO idempotency (key, task_id, request_hash, created_at) VALUES (?, ?, ?, ?)",
         )
@@ -575,10 +582,11 @@ fn rows_to_events(rows: Vec<sqlx::sqlite::SqliteRow>) -> Result<Vec<TaskEvent>> 
 pub(crate) async fn insert_task_tx(
     req: &CreateTaskRequest,
     tx: &mut sqlx::SqliteConnection,
+    default_timeout_secs: u64,
 ) -> Result<TaskView> {
     let id = Uuid::new_v4().to_string();
     let now = now_iso();
-    let timeout_secs = req.timeout_secs.unwrap_or(3600) as i64;
+    let timeout_secs = req.timeout_secs.unwrap_or(default_timeout_secs) as i64;
     sqlx::query(
             "INSERT INTO tasks (id, repository, prompt, adapter, role_id, requested_node_id, base_commit, parent_acp_session_id, network_mode, status, created_at, timeout_secs, validation_command, security_profile, group_id, agent_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, max_attempts, consensus_mode, review_of, max_tokens, max_cost_cents, retry_on_node_loss) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

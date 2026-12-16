@@ -381,11 +381,21 @@ struct AnswerState {
 /// itself kept working for 16 minutes and eventually succeeded. Never give
 /// up before the task's own timeout (plus a small margin); keep a hard cap so
 /// a wedged task cannot hold a chat thread forever.
-fn wait_deadline(task_timeout_secs: Option<i64>) -> Duration {
+fn wait_deadline(task_timeout_secs: Option<i64>, fallback_secs: u64) -> Duration {
     let task = task_timeout_secs
-        .unwrap_or(3600)
+        .unwrap_or(fallback_secs as i64)
         .clamp(1, 7200) as u64;
     Duration::from_secs(task.saturating_add(60).clamp(300, 7260))
+}
+
+/// Used only for legacy CP responses that omit `timeout_secs`. NewCPs send
+/// the real value, so the wait tracks `AGENTGRID_DEFAULT_TASK_TIMEOUT_SECS`.
+fn fallback_wait_secs() -> u64 {
+    std::env::var("AGENTGRID_GATEWAY_WAIT_DEFAULT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3600)
+        .clamp(60, 7200)
 }
 
 fn should_send_progress(elapsed: Duration, terminal: bool, already_sent: bool, has_text: bool) -> bool {
@@ -1017,7 +1027,7 @@ impl ControlPlane {
                 let task_timeout = status
                     .as_ref()
                     .and_then(|v| v.get("timeout_secs").and_then(|x| x.as_i64()));
-                deadline = Some(started + wait_deadline(task_timeout));
+                deadline = Some(started + wait_deadline(task_timeout, fallback_wait_secs()));
             }
             let events = self
                 .get(&format!(
@@ -2352,11 +2362,13 @@ mod tests {
         // Live failure: task timeout_secs=3600, but the gateway gave up after
         // 300 s and chat got "still running (timed out)" while the task went
         // on to succeed 16 minutes later.
-        assert_eq!(wait_deadline(Some(3600)), Duration::from_secs(3660));
-        assert_eq!(wait_deadline(Some(60)), Duration::from_secs(300));
-        assert_eq!(wait_deadline(None), Duration::from_secs(3660));
-        assert_eq!(wait_deadline(Some(100000)), Duration::from_secs(7260));
-        assert!(wait_deadline(Some(3600)) > Duration::from_secs(300));
+        assert_eq!(wait_deadline(Some(3600), 3600), Duration::from_secs(3660));
+        assert_eq!(wait_deadline(Some(60), 3600), Duration::from_secs(300));
+        assert_eq!(wait_deadline(None, 3600), Duration::from_secs(3660));
+        assert_eq!(wait_deadline(Some(100000), 3600), Duration::from_secs(7260));
+        // A configured CP default flows through to the gateway's fallback.
+        assert_eq!(wait_deadline(None, 600), Duration::from_secs(660));
+        assert!(wait_deadline(Some(3600), 3600) > Duration::from_secs(300));
     }
 
     #[test]
