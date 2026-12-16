@@ -11,6 +11,47 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use serde::Deserialize;
+
+#[derive(Debug, Deserialize)]
+pub struct ConversationModelRequest {
+    pub catalog_id: Option<i64>,
+}
+
+/// `PUT /v1/conversations/{id}/model` — switch the model of an existing chat.
+/// Telegram's `/model` used to affect only future conversations, so a user who
+/// picked a free model mid-chat kept running the old (rate-limited) one.
+pub async fn set_conversation_model(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<ConversationModelRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if let Some(catalog_id) = req.catalog_id {
+        let usable = state
+            .store
+            .model_catalog_entry(catalog_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|e| e.tier == "free" && e.enabled && e.probe_status == "ok");
+        if !usable {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        state
+            .store
+            .set_conversation_catalog(&id, catalog_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    } else {
+        // Explicit null clears the binding so the adapter default applies.
+        state
+            .store
+            .clear_conversation_catalog(&id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    }
+    Ok(Json(serde_json::json!({"id": id, "catalog_id": req.catalog_id})))
+}
 
 use crate::AppState;
 

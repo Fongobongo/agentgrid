@@ -834,6 +834,17 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// Apply the `/model` choice to the chat that is already open, not only
+    /// to conversations created later by `/new`.
+    async fn set_conversation_model(&self, id: &str, catalog_id: i64) -> Result<()> {
+        self.put(&format!("/v1/conversations/{}/model", enc(id)))
+            .json(&serde_json::json!({"catalog_id": catalog_id}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     async fn new_project(&self, name: &str) -> Result<()> {
         self.post("/v1/projects/new")
             .json(&serde_json::json!({"name": name}))
@@ -1048,6 +1059,19 @@ trait ChatProvider: Send + 'static {
 
 fn allowed(chat_id: i64, state: &GatewayState) -> bool {
     state.admins().contains(&chat_id)
+}
+
+/// Reply text for `/model`, distinguishing "only future chats" from "this
+/// chat switched too" so the operator is never surprised by a stale model.
+fn model_set_reply(id: i64, provider: &str, model: &str, applied_to_current: bool) -> String {
+    format!(
+        "chat model set to #{id} {provider}/{model}; {}",
+        if applied_to_current {
+            "this chat switched too"
+        } else {
+            "/new will use it"
+        }
+    )
 }
 
 fn format_model_list(models: &[serde_json::Value]) -> String {
@@ -1592,12 +1616,17 @@ async fn dispatch(
                     match found {
                         Some(m) => {
                             let _ = ctl.activate_model(wanted).await;
+                            let current = conv.lock().unwrap().get(&chat_id).cloned();
+                            let applied = match current {
+                                Some(cid) => ctl.set_conversation_model(&cid, wanted).await.is_ok(),
+                                None => false,
+                            };
                             state.set_chat_model(chat_id, wanted);
-                            format!(
-                                "chat model set to #{} {}/{}; /new will use it",
+                            model_set_reply(
                                 wanted,
                                 m.get("provider").and_then(|v| v.as_str()).unwrap_or("?"),
-                                m.get("model").and_then(|v| v.as_str()).unwrap_or("?")
+                                m.get("model").and_then(|v| v.as_str()).unwrap_or("?"),
+                                applied,
                             )
                         }
                         None => format!("model #{wanted} is not in the probe-verified catalog (/models)"),
@@ -2216,6 +2245,16 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_reply_says_whether_the_live_chat_switched() {
+        let future_only = model_set_reply(23, "tokenharbor", "deepseek-v4.1-flash:free", false);
+        assert!(future_only.contains("#23"));
+        assert!(future_only.contains("/new will use it"));
+        let live = model_set_reply(23, "tokenharbor", "deepseek-v4.1-flash:free", true);
+        assert!(live.contains("this chat switched too"));
+        assert!(!live.contains("/new will use it"));
+    }
 
     #[test]
     fn final_stdout_beats_earlier_progress_commentary() {

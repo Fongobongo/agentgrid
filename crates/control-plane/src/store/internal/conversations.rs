@@ -44,6 +44,16 @@ impl Store {
         Ok(())
     }
 
+    /// Clear a chat's model binding (back to the adapter default).
+    pub async fn clear_conversation_catalog(&self, id: &str) -> Result<()> {
+        self.write_one(
+            sqlx::query("UPDATE conversations SET catalog_id = NULL WHERE id = ?")
+                .bind(id),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub async fn conversation_catalog(&self, id: &str) -> Result<Option<i64>> {
         let row = sqlx::query("SELECT catalog_id FROM conversations WHERE id = ?")
             .bind(id)

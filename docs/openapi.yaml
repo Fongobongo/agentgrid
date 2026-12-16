@@ -1605,6 +1605,28 @@ paths:
         schema: { type: string }
     get:
       summary: Fetch a conversation
+  /v1/conversations/{id}/model:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      summary: Switch a live chat's catalog model
+      description: |
+        Applies a probe-verified free catalog entry to an existing chat so
+        Telegram's `/model <id>` takes effect on the very next message.
+        `catalog_id: null` clears the binding and restores the adapter default.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                catalog_id: { type: [integer, "null"] }
+      responses:
+        "200": { description: Model binding updated }
+        "400": { description: Model not usable (not free/enabled/probe-ok) }
   /v1/conversations/{id}/messages:
     parameters:
       - name: id

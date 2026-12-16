@@ -16,6 +16,9 @@ mod agent_tests;
 mod roles_tests;
 
 #[cfg(test)]
+mod conversation_model_tests;
+
+#[cfg(test)]
 mod verifier_ro_tests;
 
 #[cfg(test)]

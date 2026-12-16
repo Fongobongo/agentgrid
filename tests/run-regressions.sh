@@ -22,6 +22,9 @@ run() {
 
 echo "== repository PATCH (main -> master, no re-register) =="
 run test --locked -p agentgrid-control-plane --test api repos::repository_patch
+echo "== /model applies to the live conversation (not only future /new) =="
+run test --locked -p agentgrid-control-plane --lib conversation_model_tests
+run test --locked -p agentgrid-gateway model_reply_says_whether_the_live_chat_switched
 echo "== task role_id survives GET + list =="
 run test --locked -p agentgrid-control-plane --test api task_role_id_round_trips
 echo "== specialized roles (seed, workflow mapping, config on assignment) =="

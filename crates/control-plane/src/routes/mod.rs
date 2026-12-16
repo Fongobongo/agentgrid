@@ -600,6 +600,10 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::get(conversations::show_conversation),
         )
         .route(
+            "/v1/conversations/{id}/model",
+            axum::routing::put(conversations::set_conversation_model),
+        )
+        .route(
             "/v1/conversations/{id}/messages",
             axum::routing::post(conversations::append_conversation_message)
                 .get(conversations::list_conversation_messages),
