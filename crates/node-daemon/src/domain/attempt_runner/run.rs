@@ -918,6 +918,38 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
             spawn_env.retain(|(ek, _)| ek != k);
             spawn_env.push((k.clone(), v.clone()));
         }
+        // A catalog-selected OpenRouter model for the Claude Code adapter
+        // requires its adapter-scoped Anthropic endpoint and credential to
+        // override the node's generic local Anthropic/TokenHarbor settings.
+        // Keep this override limited to Claude tasks with an OpenRouter model.
+        let claude_openrouter_model = assignment.adapter == "claude"
+            && assignment
+                .adapter_env_overrides
+                .get("ANTHROPIC_MODEL")
+                .is_some_and(|model| model.contains('/'));
+        if claude_openrouter_model {
+            let scoped = cfg.managed_adapter_env.lock().unwrap_or_else(|e| e.into_inner());
+            let route = scoped.iter().any(|entry| {
+                entry.adapter == "claude"
+                    && entry.key == "ANTHROPIC_BASE_URL"
+                    && entry.value.starts_with("https://openrouter.ai/")
+            });
+            if route {
+                for key in [
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_BASE_URL",
+                    "ANTHROPIC_API_KEY",
+                ] {
+                    if let Some(entry) = scoped
+                        .iter()
+                        .find(|entry| entry.adapter == "claude" && entry.key == key)
+                    {
+                        spawn_env.retain(|(k, _)| k != key);
+                        spawn_env.push((key.to_string(), entry.value.clone()));
+                    }
+                }
+            }
+        }
         // Stage 24: if this task's model points at AgentRouter, make the
         // adapter's HTTP client present the RooCode identity it requires.
         // Only env keys the adapter understands are added; no credentials.
