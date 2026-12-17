@@ -186,10 +186,7 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
         .or_else(|| {
             // Stage 22: project rules override the CP default profile; a
             // specialized role still wins over both.
-            assignment
-                .project_prompt
-                .clone()
-                .filter(|s| !s.is_empty())
+            assignment.project_prompt.clone().filter(|s| !s.is_empty())
         })
         .or_else(|| {
             cp_profile
@@ -918,6 +915,133 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
             spawn_env.retain(|(ek, _)| ek != k);
             spawn_env.push((k.clone(), v.clone()));
         }
+        // Expose the CP-selected catalog route in a stable form to every
+        // adapter. Credentials are resolved only from the node's sealed
+        // adapter-env store; they never come from the task payload.
+        let selected_route = assignment
+            .adapter_env_overrides
+            .iter()
+            .find(|(k, v)| (k.as_str() == "MODEL" || k.ends_with("_MODEL")) && v.contains('/'))
+            .map(|(_, v)| v.as_str());
+        if let Some(route) = selected_route {
+            let (raw_provider, _) = route.split_once('/').unwrap_or(("", ""));
+            let provider = raw_provider.strip_prefix("ag-").unwrap_or(raw_provider);
+            let stem: String = provider
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_uppercase()
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let (key_name, base_name) = match provider.to_ascii_lowercase().as_str() {
+                "anthropic" => (
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "ANTHROPIC_BASE_URL".to_string(),
+                ),
+                "openai" | "openrouter" | "azure" => {
+                    ("OPENAI_API_KEY".to_string(), "OPENAI_BASE_URL".to_string())
+                }
+                "deepseek" => (
+                    "DEEPSEEK_API_KEY".to_string(),
+                    "DEEPSEEK_BASE_URL".to_string(),
+                ),
+                "google" | "gemini" => {
+                    ("GEMINI_API_KEY".to_string(), "GEMINI_BASE_URL".to_string())
+                }
+                "nvidia" => ("NVIDIA_API_KEY".to_string(), "NVIDIA_BASE_URL".to_string()),
+                _ => (format!("{stem}_API_KEY"), format!("{stem}_BASE_URL")),
+            };
+            let managed = cfg
+                .managed_adapter_env
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let role_key_name = assignment.role.as_ref().map(|role| {
+                let suffix: String = role
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("{key_name}_{suffix}")
+            });
+            let role_key = role_key_name.as_deref().and_then(|role_key_name| {
+                managed
+                    .iter()
+                    .find(|entry| {
+                        entry.key == role_key_name
+                            && (entry.adapter == "*" || entry.adapter == assignment.adapter)
+                    })
+                    .map(|entry| entry.value.clone())
+            });
+            let selected_key = role_key.or_else(|| {
+                managed
+                    .iter()
+                    .find(|entry| {
+                        entry.key == key_name
+                            && (entry.adapter == "*" || entry.adapter == assignment.adapter)
+                    })
+                    .map(|entry| entry.value.clone())
+            });
+            let selected_base = assignment
+                .adapter_env_overrides
+                .get(&base_name)
+                .cloned()
+                .or_else(|| {
+                    managed
+                        .iter()
+                        .find(|entry| entry.key == base_name)
+                        .map(|entry| entry.value.clone())
+                });
+            for (key, value) in [
+                ("AGENTGRID_PROVIDER", Some(provider.to_string())),
+                ("AGENTGRID_SELECTED_MODEL", Some(route.to_string())),
+                ("AGENTGRID_PROVIDER_BASE_URL", selected_base.clone()),
+                ("AGENTGRID_PROVIDER_API_KEY", selected_key.clone()),
+            ] {
+                if let Some(value) = value {
+                    spawn_env.retain(|(existing, _)| existing != key);
+                    spawn_env.push((key.to_string(), value));
+                }
+            }
+            if let Some(key) = selected_key.clone() {
+                // A role-specific CP secret uses `<PROVIDER>_API_KEY_<ROLE>`;
+                // expose it under the provider's standard env name only in
+                // this task process.
+                spawn_env.retain(|(existing, _)| existing != &key_name);
+                spawn_env.push((key_name, key));
+            }
+            if assignment.adapter == "dsh" {
+                if let Some(base) = selected_base.clone() {
+                    spawn_env.retain(|(existing, _)| existing != "AGENTGRID_DSH_BASE_URL");
+                    spawn_env.push(("AGENTGRID_DSH_BASE_URL".into(), base));
+                }
+            }
+            // These CLIs speak the OpenAI-compatible protocol for catalog
+            // providers; map the selected sealed credential only inside this
+            // attempt instead of changing node-wide credentials.
+            if matches!(assignment.adapter.as_str(), "codex" | "aider") {
+                if let Some(key) = selected_key {
+                    spawn_env.retain(|(existing, _)| existing != "OPENAI_API_KEY");
+                    spawn_env.push(("OPENAI_API_KEY".into(), key));
+                }
+                if let Some(base) = selected_base {
+                    spawn_env.retain(|(existing, _)| {
+                        existing != "OPENAI_BASE_URL" && existing != "OPENAI_API_BASE"
+                    });
+                    spawn_env.push(("OPENAI_BASE_URL".into(), base.clone()));
+                    spawn_env.push(("OPENAI_API_BASE".into(), base));
+                }
+            }
+            drop(managed);
+        }
         // A catalog-selected OpenRouter model for the Claude Code adapter
         // requires its adapter-scoped Anthropic endpoint and credential to
         // override the node's generic local Anthropic/TokenHarbor settings.
@@ -928,7 +1052,10 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
                 .get("ANTHROPIC_MODEL")
                 .is_some_and(|model| model.contains('/'));
         if claude_openrouter_model {
-            let scoped = cfg.managed_adapter_env.lock().unwrap_or_else(|e| e.into_inner());
+            let scoped = cfg
+                .managed_adapter_env
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let route = scoped.iter().any(|entry| {
                 entry.adapter == "claude"
                     && entry.key == "ANTHROPIC_BASE_URL"

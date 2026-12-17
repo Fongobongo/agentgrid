@@ -102,6 +102,7 @@ impl CatalogEntry {
             }
             "deepseek" => Some(("DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL")),
             "google" | "gemini" => Some(("GEMINI_API_KEY", "GEMINI_BASE_URL", "GEMINI_MODEL")),
+            "nvidia" => Some(("NVIDIA_API_KEY", "NVIDIA_BASE_URL", "NVIDIA_MODEL")),
             _ => None,
         };
         if let Some((k, b, m)) = known {
@@ -120,11 +121,11 @@ impl CatalogEntry {
             })
             .collect();
         let stem = stem.trim_matches('_');
-        // Unknown providers are normally OpenAI-compatible routers. Project
-        // their credential into the generic keys the opencode adapter reads;
-        // `activate` keeps the currently selected entry's token in sync.
-        let _ = stem;
-        ("OPENAI_API_KEY".into(), "OPENAI_BASE_URL".into(), "OPENAI_MODEL".into())
+        (
+            format!("{stem}_API_KEY"),
+            format!("{stem}_BASE_URL"),
+            format!("{stem}_MODEL"),
+        )
     }
 }
 
@@ -231,8 +232,8 @@ impl Store {
              probe_failures, probe_status, probe_error, probe_latency_ms, probed_at, \
              created_at, updated_at FROM model_catalog ORDER BY tier, id",
         )
-            .fetch_all(&self.pool)
-            .await?;
+        .fetch_all(&self.pool)
+        .await?;
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
@@ -243,9 +244,9 @@ impl Store {
              probe_failures, probe_status, probe_error, probe_latency_ms, probed_at, \
              created_at, updated_at FROM model_catalog WHERE id = ?",
         )
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row.map(Into::into))
     }
 
@@ -403,7 +404,8 @@ impl Store {
         entry: &CatalogEntry,
         req: &mut CreateTaskRequest,
     ) -> Result<()> {
-        let (_, base_key, model_key) = entry.env_keys();
+        let (_, base_key, _) = entry.env_keys();
+        let model_key = agentgrid_common::model_env_key(&req.adapter);
         let explicit_model = req
             .adapter_env_overrides
             .keys()
@@ -419,8 +421,10 @@ impl Store {
                     o.model = Some(entry.model.clone());
                 }
             } else {
-                req.adapter_env_overrides
-                    .insert(model_key.clone(), entry.model.clone());
+                req.adapter_env_overrides.insert(
+                    model_key.to_string(),
+                    Self::catalog_model_for_adapter(entry, &req.adapter),
+                );
             }
         }
         if !entry.base_url.is_empty() && !req.adapter_env_overrides.contains_key(&base_key) {
@@ -428,6 +432,14 @@ impl Store {
                 .insert(base_key.clone(), entry.base_url.clone());
         }
         Ok(())
+    }
+
+    fn catalog_model_for_adapter(entry: &CatalogEntry, adapter: &str) -> String {
+        if matches!(adapter, "omp" | "pi" | "dsh" | "codex" | "aider") {
+            format!("{}/{}", entry.provider, entry.model)
+        } else {
+            entry.model.clone()
+        }
     }
 
     /// Resolve a role to its selected catalog entry. Only enabled entries
@@ -566,11 +578,13 @@ impl Store {
         let failures = if ok {
             0
         } else if enforce {
-            self.model_catalog_entry(id).await?
+            self.model_catalog_entry(id)
+                .await?
                 .map(|e| e.probe_failures + 1)
                 .unwrap_or(1)
         } else {
-            self.model_catalog_entry(id).await?
+            self.model_catalog_entry(id)
+                .await?
                 .map(|e| e.probe_failures)
                 .unwrap_or(0)
         };
@@ -587,7 +601,11 @@ impl Store {
         )
         .await?;
         if ok {
-            if self.model_catalog_entry(id).await?.is_some_and(|e| e.status == "retired") {
+            if self
+                .model_catalog_entry(id)
+                .await?
+                .is_some_and(|e| e.status == "retired")
+            {
                 self.reactivate_model(id).await?;
             }
         } else if enforce && failures >= 3 {
@@ -604,17 +622,26 @@ impl Store {
     /// A model missing from the provider's /models list is deferred, not
     /// removed immediately: three consecutive misses retire it.
     pub async fn record_check_failure(&self, id: i64, reason: &str) -> Result<bool> {
-        let failures = self.model_catalog_entry(id).await?
-            .map(|e| e.probe_failures + 1).unwrap_or(1);
+        let failures = self
+            .model_catalog_entry(id)
+            .await?
+            .map(|e| e.probe_failures + 1)
+            .unwrap_or(1);
         self.write_one(
-            sqlx::query("UPDATE model_catalog SET probe_failures = ?, last_check_error = ? WHERE id = ?")
-                .bind(failures)
-                .bind(reason)
-                .bind(id),
+            sqlx::query(
+                "UPDATE model_catalog SET probe_failures = ?, last_check_error = ? WHERE id = ?",
+            )
+            .bind(failures)
+            .bind(reason)
+            .bind(id),
         )
         .await?;
         if failures >= 3 {
-            self.retire_model(id, &format!("retired after 3 consecutive failed checks: {reason}")).await?;
+            self.retire_model(
+                id,
+                &format!("retired after 3 consecutive failed checks: {reason}"),
+            )
+            .await?;
             Ok(true)
         } else {
             Ok(false)
@@ -761,7 +788,16 @@ impl Store {
 
     pub async fn last_check_run(&self) -> Result<Option<serde_json::Value>> {
         let row: Option<(
-            String, Option<String>, i64, i64, i64, i64, i64, i64, i64, i64,
+            String,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
         )> = sqlx::query_as(
             "SELECT started_at, finished_at, checked, available, retired, discovered, failed, \
              probed, probe_ok, probe_failed \

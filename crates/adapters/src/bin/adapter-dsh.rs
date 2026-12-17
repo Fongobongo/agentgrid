@@ -108,12 +108,17 @@ fn dsh_patch() -> Result<Option<Value>, String> {
         let base_url = if scoped {
             std::env::var("AGENTGRID_DSH_BASE_URL")
         } else {
-            std::env::var("OPENAI_BASE_URL")
+            std::env::var("AGENTGRID_DSH_BASE_URL")
+                .or_else(|_| std::env::var("NVIDIA_BASE_URL"))
+                .or_else(|_| std::env::var("OPENAI_BASE_URL"))
                 .or_else(|_| std::env::var("DEEPSEEK_BASE_URL"))
+                .or_else(|_| std::env::var("GEMINI_BASE_URL"))
                 .or_else(|_| std::env::var("ANTHROPIC_BASE_URL"))
         }
         .map_err(|_| format!("missing endpoint for model route {provider}"))?;
-        let api_key_env = if scoped {
+        let api_key_env = if std::env::var_os("AGENTGRID_PROVIDER_API_KEY").is_some() {
+            "AGENTGRID_PROVIDER_API_KEY"
+        } else if scoped {
             "AGENTGRID_CATALOG_API_KEY"
         } else if std::env::var_os("OPENAI_API_KEY").is_some() {
             "OPENAI_API_KEY"

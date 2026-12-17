@@ -9,7 +9,7 @@ use agentgrid_common::{AdapterEnvEntry, AdapterSetupPayload};
 use crate::config::Config;
 
 /// Only these adapter ids are accepted from the control plane.
-const ALLOWED: &[&str] = &["mock", "opencode", "dsh", "claude", "codex", "pi"];
+const ALLOWED: &[&str] = &["mock", "opencode", "dsh", "claude", "codex", "pi", "omp"];
 
 fn shell_quote(value: &str) -> String {
     if value
@@ -165,6 +165,44 @@ fn install_dsh(root: &Path) -> bool {
     true
 }
 
+/// Install Oh My Pi's prebuilt release. Its upstream installer validates the
+/// signed release manifest and binary checksum before replacing the target.
+fn install_omp() -> bool {
+    let dir = bin_link_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let script =
+        std::env::temp_dir().join(format!("agentgrid-omp-install-{}.sh", std::process::id()));
+    let downloaded = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "60",
+            "https://omp.sh/install",
+            "-o",
+        ])
+        .arg(&script)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !downloaded {
+        let _ = std::fs::remove_file(&script);
+        return false;
+    }
+    let ok = Command::new("sh")
+        .arg(&script)
+        .args(["--binary"])
+        .env("PI_INSTALL_DIR", &dir)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = std::fs::remove_file(&script);
+    ok
+}
+
 fn link_bin(source: &Path, bin: &str) -> bool {
     let dir = bin_link_dir();
     if dir.join(bin).exists() {
@@ -193,6 +231,7 @@ fn binary_missing(adapter: &str) -> bool {
         "claude" => "claude",
         "codex" => "codex",
         "pi" => "pi",
+        "omp" => "omp",
         "dsh" => "dsh",
         _ => return false,
     };
@@ -217,6 +256,7 @@ fn install_missing(adapters: &[String], cfg: &Config) {
             "claude" => npm_install(&root, "@anthropic-ai/claude-code", "claude"),
             "codex" => npm_install(&root, "@openai/codex", "codex"),
             "pi" => npm_install(&root, "@earendil-works/pi-coding-agent", "pi"),
+            "omp" => install_omp(),
             "dsh" => install_dsh(&root),
             _ => continue,
         };

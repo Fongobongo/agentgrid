@@ -24,6 +24,7 @@
 //! still emitted for parity with the other adapters.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use serde_json::json;
@@ -37,7 +38,8 @@ fn emit_event(ev: serde_json::Value) {
 
 fn pi_args(prompt: &str) -> Vec<String> {
     let mut args = vec!["--mode".into(), "json".into(), "-p".into()];
-    if let Ok(m) = std::env::var("AGENTGRID_PI_MODEL") {
+    let model = std::env::var("AGENTGRID_PI_MODEL").or_else(|_| std::env::var("MODEL"));
+    if let Ok(m) = model {
         let m = m.trim().to_string();
         if !m.is_empty() {
             args.push("--model".into());
@@ -53,6 +55,103 @@ fn pi_args(prompt: &str) -> Vec<String> {
     }
     args.push(prompt.to_string());
     args
+}
+
+fn yaml_string(value: &str) -> String {
+    // JSON double-quoted scalars are valid YAML and avoid provider/model values
+    // being interpreted as YAML syntax.
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// Build an ephemeral OMP provider overlay from the selected CP task values.
+/// The API token itself is never written to disk; only its environment key is.
+fn omp_provider_config() -> Option<PathBuf> {
+    let route = std::env::var("MODEL").ok()?;
+    let (provider, model) = route.split_once('/')?;
+    if provider.is_empty() || model.is_empty() {
+        return None;
+    }
+    let stem: String = provider
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let (api_key, base_key) = match provider.to_ascii_lowercase().as_str() {
+        "anthropic" => (
+            "ANTHROPIC_API_KEY".to_string(),
+            "ANTHROPIC_BASE_URL".to_string(),
+        ),
+        "openai" | "openrouter" | "azure" => {
+            ("OPENAI_API_KEY".to_string(), "OPENAI_BASE_URL".to_string())
+        }
+        "google" | "gemini" => ("GEMINI_API_KEY".to_string(), "GEMINI_BASE_URL".to_string()),
+        "deepseek" => (
+            "DEEPSEEK_API_KEY".to_string(),
+            "DEEPSEEK_BASE_URL".to_string(),
+        ),
+        "nvidia" => ("NVIDIA_API_KEY".to_string(), "NVIDIA_BASE_URL".to_string()),
+        _ => (format!("{stem}_API_KEY"), format!("{stem}_BASE_URL")),
+    };
+    let base_url = std::env::var(&base_key).ok()?;
+    if base_url.trim().is_empty() {
+        return None;
+    }
+    let api = match provider.to_ascii_lowercase().as_str() {
+        "anthropic" => "anthropic-messages",
+        "google" | "gemini" => "google-generative-ai",
+        _ => "openai-completions",
+    };
+    let extra_type = if provider.eq_ignore_ascii_case("openrouter") {
+        "    type: openrouter\n"
+    } else {
+        ""
+    };
+    let extra_headers = if provider.eq_ignore_ascii_case("nvidia") {
+        "    headers:\n      NVCF-POLL-SECONDS: \"3600\"\n"
+    } else {
+        ""
+    };
+    let config = format!(
+        "providers:\n  {}:\n    baseUrl: {}\n    apiKey: {}\n    api: {}\n{}{}    models:\n      - id: {}\n        name: {}\n",
+        yaml_string(provider),
+        yaml_string(base_url.trim_end_matches('/')),
+        yaml_string(&api_key),
+        api,
+        extra_type,
+        extra_headers,
+        yaml_string(model),
+        yaml_string(&format!("{provider}/{model}")),
+    );
+    let path = std::env::temp_dir().join(format!("agentgrid-omp-model-{}.yml", std::process::id()));
+    std::fs::write(&path, config).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(path)
+}
+
+fn omp_args(prompt: &str) -> (Vec<String>, Option<PathBuf>) {
+    let mut args = vec!["--mode".into(), "json".into(), "-p".into()];
+    let config = omp_provider_config();
+    if let Some(path) = config.as_ref() {
+        args.push("--config".into());
+        args.push(path.display().to_string());
+    }
+    if let Ok(model) = std::env::var("MODEL") {
+        if !model.trim().is_empty() {
+            args.push("--model".into());
+            args.push(model);
+        }
+    }
+    args.push(prompt.to_string());
+    (args, config)
 }
 
 /// Text content of an assistant message (concatenate content blocks of the
@@ -155,7 +254,7 @@ fn translate(line: &str, saw_error: &mut bool, usage: &mut Usage) -> Vec<serde_j
     out
 }
 
-fn main() {
+pub fn main() {
     let mut prompt = String::new();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -169,10 +268,24 @@ fn main() {
         }
     }
 
-    let bin = std::env::var("AGENTGRID_PI_BIN").unwrap_or_else(|_| "pi".into());
+    let default_bin = if std::env::args()
+        .next()
+        .unwrap_or_default()
+        .ends_with("adapter-omp")
+    {
+        "omp"
+    } else {
+        "pi"
+    };
+    let is_omp = default_bin == "omp";
+    let bin = std::env::var("AGENTGRID_PI_BIN").unwrap_or_else(|_| default_bin.into());
     let unsafe_unattended = agentgrid_adapters::unsafe_unattended_from_env();
     agentgrid_adapters::warn_unsafe("adapter-pi", unsafe_unattended, false);
-    let args = pi_args(&prompt);
+    let (args, omp_config) = if is_omp {
+        omp_args(&prompt)
+    } else {
+        (pi_args(&prompt), None)
+    };
     let mut cmd = Command::new(&bin);
     cmd.args(&args);
     let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
@@ -209,6 +322,9 @@ fn main() {
         }
     };
     let _ = err_thread.join();
+    if let Some(path) = omp_config {
+        let _ = std::fs::remove_file(path);
+    }
     let code = status.code().unwrap_or(1);
     std::process::exit(if saw_error && code == 0 { 1 } else { code });
 }

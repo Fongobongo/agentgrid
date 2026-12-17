@@ -1280,9 +1280,8 @@ impl Store {
                                             // this short-lived state for a
                                             // request for human approval.
                                             if run.auto_approve_plan {
-                                                if let Err(e) = self
-                                                    .approve_workflow_plan(run_id)
-                                                    .await
+                                                if let Err(e) =
+                                                    self.approve_workflow_plan(run_id).await
                                                 {
                                                     tracing::warn!(
                                                         run = %run_id,
@@ -1684,6 +1683,7 @@ impl Store {
                             .clone()
                             .filter(|a| !a.is_empty())
                             .unwrap_or_else(|| "mock".to_string());
+                        let explicit_role_adapter = step_adapter.starts_with("role:");
                         let mut step_fallback_role: Option<String> = None;
                         if let Some(name) = step_adapter.strip_prefix("role:").map(str::to_string) {
                             if let Some(role) = self.get_role_by_name(&name).await? {
@@ -1697,6 +1697,28 @@ impl Store {
                             } else {
                                 tracing::warn!("unknown agent role '{name}' in step adapter; using default worker");
                                 step_adapter = "opencode".into();
+                            }
+                        }
+                        // Actor roles must use the adapter that owns their
+                        // selected model. In particular, verifier is the same
+                        // Claude/GLM brain actor that planned the task; it may
+                        // not inherit a worker's adapter (such as DSH).
+                        if !explicit_role_adapter
+                            || matches!(step.role, WorkflowRole::Architect | WorkflowRole::Verifier)
+                        {
+                            let actor_adapter = match step.role {
+                                WorkflowRole::Architect if step.expandable.unwrap_or(false) => {
+                                    run.brain_adapter.as_deref()
+                                }
+                                WorkflowRole::Architect => run.front_adapter.as_deref(),
+                                WorkflowRole::Verifier => run.brain_adapter.as_deref(),
+                                WorkflowRole::Worker | WorkflowRole::Collector => {
+                                    run.adapter.as_deref()
+                                }
+                                _ => None,
+                            };
+                            if let Some(adapter) = actor_adapter.filter(|a| !a.is_empty()) {
+                                step_adapter = adapter.to_string();
                             }
                         }
                         // The verifier is the same brain actor that planned the
@@ -1878,7 +1900,7 @@ mod role_model_tests {
         r.brain_model = Some("gpt-5".into());
         let (oo, env) = role_model(&r, WorkflowRole::Verifier, None);
         assert!(oo.is_none());
-        assert_eq!(env.get("OPENAI_MODEL").map(String::as_str), Some("gpt-5"));
+        assert_eq!(env.get("CODEX_MODEL").map(String::as_str), Some("gpt-5"));
     }
 
     #[test]

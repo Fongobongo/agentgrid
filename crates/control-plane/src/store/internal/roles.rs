@@ -265,9 +265,10 @@ impl Store {
         }
         if let Some(model_id) = role.model_id {
             if let Some(entry) = self.model_catalog_entry(model_id).await? {
-                let (_, base_key, model_key) = entry.env_keys();
+                let (_, base_key, _) = entry.env_keys();
+                let model_key = agentgrid_common::model_env_key(&req.adapter);
                 // A role's explicit model wins over the worker default.
-                req.adapter_env_overrides.remove(&model_key);
+                req.adapter_env_overrides.remove(model_key);
                 if let Some(o) = req.opencode_override.as_mut() {
                     o.model = None;
                 }
@@ -280,8 +281,17 @@ impl Store {
                         .get_or_insert_with(Default::default)
                         .model = Some(entry.model.clone());
                 } else {
-                    req.adapter_env_overrides
-                        .insert(model_key.to_string(), entry.model.clone());
+                    req.adapter_env_overrides.insert(
+                        model_key.to_string(),
+                        if matches!(
+                            req.adapter.as_str(),
+                            "omp" | "pi" | "dsh" | "codex" | "aider"
+                        ) {
+                            format!("{}/{}", entry.provider, entry.model)
+                        } else {
+                            entry.model.clone()
+                        },
+                    );
                 }
             }
         }

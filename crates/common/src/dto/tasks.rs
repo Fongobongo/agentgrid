@@ -40,8 +40,11 @@ pub fn validate_adapter_env_overrides(env: &BTreeMap<String, String>) -> Result<
 pub fn model_env_key(adapter: &str) -> &'static str {
     match adapter {
         "claude" => "ANTHROPIC_MODEL",
-        "codex" => "OPENAI_MODEL",
+        "codex" => "CODEX_MODEL",
         "aider" => "AIDER_MODEL",
+        "dsh" => "AGENTGRID_DSH_MODEL",
+        "pi" => "AGENTGRID_PI_MODEL",
+        "omp" => "MODEL",
         _ => "MODEL",
     }
 }

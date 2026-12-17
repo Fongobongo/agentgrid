@@ -969,14 +969,46 @@ impl ControlPlane {
                     Some(format!("ag-{}/{model}", provider.trim().to_ascii_lowercase()))
                 })
         };
+        let raw_model_of = |id: Option<i64>| -> Option<String> {
+            let id = id?;
+            catalog
+                .iter()
+                .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id))
+                .and_then(|m| {
+                    Some(format!(
+                        "{}/{}",
+                        m.get("provider")?.as_str()?,
+                        m.get("model")?.as_str()?
+                    ))
+                })
+        };
         let effective = models.get("effective").unwrap_or(&serde_json::Value::Null);
         let front = model_of(effective.get("front").and_then(|v| v.as_i64()));
         let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
-        let worker = model_of(effective.get("worker").and_then(|v| v.as_i64()));
-        if let Some(id) = effective.get("brain").and_then(|v| v.as_i64()) {
-            // Activating also delivers the selected OpenRouter credential to
-            // the Claude adapter through its sealed, adapter-scoped env.
-            self.activate_model(id).await?;
+        let worker_id = effective.get("worker").and_then(|v| v.as_i64());
+        let worker = raw_model_of(worker_id);
+        let worker_adapter = if worker_id.is_some() {
+            "omp"
+        } else {
+            adapter.as_str()
+        };
+        // Activation delivers each selected catalog token through CP's sealed
+        // adapter-env channel. Do this for every selected role so concurrent
+        // providers keep separate credential names and every adapter sees the
+        // chosen provider's key and endpoint.
+        let mut activated = Vec::new();
+        for id in [
+            effective.get("front").and_then(|v| v.as_i64()),
+            effective.get("brain").and_then(|v| v.as_i64()),
+            worker_id,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !activated.contains(&id) {
+                self.activate_model(id).await?;
+                activated.push(id);
+            }
         }
         // The architect uses Claude Code by default. Catalog IDs selected for
         // other providers are not valid Claude model names. The OpenRouter
@@ -1052,7 +1084,7 @@ impl ControlPlane {
             .json(&serde_json::json!({
                 "goal": enriched,
                 "repository": repo,
-                "adapter": adapter,
+                "adapter": worker_adapter,
                 "front_model": front,
                 "brain_adapter": brain_adapter,
                 "brain_model": brain_model,

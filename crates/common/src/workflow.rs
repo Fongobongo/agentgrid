@@ -1139,7 +1139,7 @@ steps:
         let mut bad2 = std::collections::BTreeMap::new();
         bad2.insert("HTTP_PROXY".into(), "http://x".into());
         assert!(super::super::validate_adapter_env_overrides(&bad2).is_err());
-        assert_eq!(super::super::model_env_key("codex"), "OPENAI_MODEL");
+        assert_eq!(super::super::model_env_key("codex"), "CODEX_MODEL");
     }
 
     #[test]

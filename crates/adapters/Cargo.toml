@@ -45,3 +45,7 @@ path = "src/bin/adapter-aider.rs"
 [[bin]]
 name = "adapter-pi"
 path = "src/bin/adapter-pi.rs"
+
+[[bin]]
+name = "adapter-omp"
+path = "src/bin/adapter-omp.rs"
