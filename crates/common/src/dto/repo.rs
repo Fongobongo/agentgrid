@@ -213,6 +213,14 @@ pub struct CreateConversationRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppendMessageRequest {
     pub content: String,
+    /// `user` by default; the gateway records the agent's answer as
+    /// `assistant` so later brain-stage runs see it in the history.
+    #[serde(default = "default_message_role")]
+    pub role: String,
+}
+
+fn default_message_role() -> String {
+    "user".into()
 }
 
 /// Plan 1.12 (#7): one shared-context note for a task group (flat key→value).

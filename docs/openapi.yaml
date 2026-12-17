@@ -2219,6 +2219,34 @@ paths:
         '200': { description: Updated selection }
         '400': { description: Unknown repository }
         '403': { description: Admin only }
+  /v1/projects/{repository}/models:
+    parameters:
+      - name: repository
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Project model bindings and effective models per agent role
+      description: Unset roles fall back to the front (input) model.
+  /v1/projects/{repository}/models/{role}:
+    parameters:
+      - name: repository
+        in: path
+        required: true
+        schema: { type: string }
+      - name: role
+        in: path
+        required: true
+        schema: { type: string }
+    put:
+      summary: Bind (or clear with null) a model to a project agent role
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                model_id: { type: [integer, "null"] }
   /v1/projects/{repository}/prompt:
     parameters:
       - name: repository

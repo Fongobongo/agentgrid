@@ -8,6 +8,83 @@ use anyhow::Result;
 use super::Store;
 
 impl Store {
+    /// Model explicitly bound to a project role (`front`, `brain`, `worker`,
+    /// or a specialized role name). None = not configured.
+    pub async fn project_model(&self, repository: &str, role: &str) -> Result<Option<i64>> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            "SELECT model_id FROM project_agent_models WHERE repository = ? AND role = ?",
+        )
+        .bind(repository)
+        .bind(role.trim().to_lowercase())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| r.0))
+    }
+
+    pub async fn all_project_models(&self, repository: &str) -> Result<BTreeMap<String, i64>> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT role, model_id FROM project_agent_models WHERE repository = ? ORDER BY role",
+        )
+        .bind(repository)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    pub async fn set_project_model(
+        &self,
+        repository: &str,
+        role: &str,
+        model_id: Option<i64>,
+    ) -> Result<()> {
+        let role = role.trim().to_lowercase();
+        if role.is_empty() {
+            anyhow::bail!("role must not be empty");
+        }
+        if let Some(id) = model_id {
+            if self.model_catalog_entry(id).await?.is_none() {
+                anyhow::bail!("unknown catalog model {id}");
+            }
+            self.write_one(
+                sqlx::query(
+                    "INSERT INTO project_agent_models (repository, role, model_id) VALUES (?, ?, ?) \
+                     ON CONFLICT(repository, role) DO UPDATE SET model_id = excluded.model_id",
+                )
+                .bind(repository)
+                .bind(&role)
+                .bind(id),
+            )
+            .await?;
+        } else {
+            self.write_one(
+                sqlx::query(
+                    "DELETE FROM project_agent_models WHERE repository = ? AND role = ?",
+                )
+                .bind(repository)
+                .bind(&role),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Effective model for a project role: explicit project binding, then the
+    /// global role selection, then the front (input) model. This is what makes
+    /// a new project usable before the operator configures every agent.
+    pub async fn effective_model_id(&self, repository: &str, role: &str) -> Result<Option<i64>> {
+        if let Some(id) = self.project_model(repository, role).await? {
+            return Ok(Some(id));
+        }
+        let sel = self.model_catalog_selection().await?;
+        let chosen = match role.trim().to_lowercase().as_str() {
+            "front" => sel.front_id,
+            "brain" => sel.brain_id,
+            "worker" => sel.worker_id,
+            _ => None,
+        };
+        Ok(chosen.or(sel.front_id))
+    }
+
     /// Project-specific system prompt. Empty means the CP default profile.
     pub async fn project_prompt(&self, repository: &str) -> Result<String> {
         let row: Option<(String,)> = sqlx::query_as(

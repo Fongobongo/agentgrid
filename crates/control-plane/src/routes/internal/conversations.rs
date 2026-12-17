@@ -279,7 +279,7 @@ pub async fn append_conversation_message(
     // what the agent had answered.
     let msg_seq = state
         .store
-        .append_conversation_message(&id, "user", &req.content, None)
+        .append_conversation_message(&id, &req.role, &req.content, None)
         .await
         .map_err(|e| {
             tracing::error!("append user message failed: {e}");

@@ -28,6 +28,7 @@ run test --locked -p agentgrid-gateway model_reply_says_whether_the_live_chat_sw
 echo "== project environments + prompts + chat session switch/delete =="
 run test --locked -p agentgrid-control-plane --lib project_chat_tests
 run test --locked -p agentgrid-control-plane --lib project_prompt_reaches_the_assignment_and_can_be_cleared
+run test --locked -p agentgrid-control-plane --lib project_models_fall_back_to_the_front_model
 run test --locked -p agentgrid-gateway chat_id_resolves_index_uuid_and_prefix
 echo "== per-role fallback chains rotate a failed task to the next model =="
 run test --locked -p agentgrid-control-plane --lib fallback_tests

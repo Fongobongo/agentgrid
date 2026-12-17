@@ -19,6 +19,51 @@ use std::collections::BTreeMap;
 
 use crate::{auth::AuthedUser, AppState};
 
+/// `GET /v1/projects/{repository}/models` — explicit model bindings plus the
+/// effective id for each agent role (unset roles fall back to the front model).
+pub async fn get_project_models(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    let explicit = state
+        .store
+        .all_project_models(&repository)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut effective = serde_json::Map::new();
+    for role in ["front", "brain", "worker"] {
+        if let Ok(Some(id)) = state.store.effective_model_id(&repository, role).await {
+            effective.insert(role.into(), serde_json::json!(id));
+        }
+    }
+    Ok(Json(
+        serde_json::json!({"repository": repository, "models": explicit, "effective": effective}),
+    ))
+}
+
+/// `PUT /v1/projects/{repository}/models/{role}` — bind a model to one agent
+/// role; `model_id: null` clears the binding.
+pub async fn set_project_model(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path((repository, role)): Path<(String, String)>,
+    Json(req): Json<serde_json::Value>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    let id = req.get("model_id").and_then(|v| v.as_i64());
+    state
+        .store
+        .set_project_model(&repository, &role, id)
+        .await
+        .map_err(|e| {
+            tracing::warn!("set_project_model failed: {e}");
+            StatusCode::BAD_REQUEST
+        })?;
+    Ok(Json(serde_json::json!({"repository": repository, "role": role, "model_id": id})))
+}
+
 /// `GET /v1/projects/{repository}/prompt` — project-specific agent rules.
 /// An empty prompt means the CP default profile for the adapter.
 pub async fn get_project_prompt(

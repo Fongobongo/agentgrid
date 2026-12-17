@@ -471,6 +471,11 @@ impl ControlPlane {
             .put(format!("{}{}", self.base, path))
             .bearer_auth(self.current_token())
     }
+    fn patch(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .patch(format!("{}{}", self.base, path))
+            .bearer_auth(self.current_token())
+    }
     fn delete(&self, path: &str) -> reqwest::RequestBuilder {
         self.client
             .delete(format!("{}{}", self.base, path))
@@ -668,6 +673,198 @@ impl ControlPlane {
             .await?
             .error_for_status()?;
         Ok(())
+    }
+
+    async fn conversation(&self, id: &str) -> Result<serde_json::Value> {
+        Ok(self
+            .get(&format!("/v1/conversations/{}", enc(id)))
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
+
+    async fn conversation_messages(&self, id: &str) -> Result<Vec<serde_json::Value>> {
+        let v: serde_json::Value = self
+            .get(&format!("/v1/conversations/{}/messages", enc(id)))
+            .send()
+            .await?
+            .json()
+            .await?;
+        Ok(v.as_array().cloned().unwrap_or_default())
+    }
+
+    async fn append_assistant(&self, id: &str, content: &str) -> Result<()> {
+        self.post(&format!("/v1/conversations/{}/messages", enc(id)))
+            .json(&serde_json::json!({"content": content, "role": "assistant"}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn project_models(&self, repo: &str) -> Result<serde_json::Value> {
+        Ok(self
+            .get(&format!("/v1/projects/{}/models", enc(repo)))
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
+
+    async fn set_project_model(&self, repo: &str, role: &str, id: Option<i64>) -> Result<()> {
+        self.put(&format!(
+            "/v1/projects/{}/models/{}",
+            enc(repo),
+            enc(role)
+        ))
+        .json(&serde_json::json!({"model_id": id}))
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    }
+
+    async fn catalog_view(&self) -> Result<serde_json::Value> {
+        Ok(self.get("/v1/model-catalog").send().await?.json().await?)
+    }
+
+    async fn fallback_chains(&self) -> Result<serde_json::Value> {
+        Ok(self
+            .get("/v1/model-catalog/fallbacks")
+            .send()
+            .await?
+            .json()
+            .await?)
+    }
+
+    async fn set_global_role_model(&self, role: &str, id: i64) -> Result<()> {
+        let view = self.catalog_view().await?;
+        let sel = view.get("selection").cloned().unwrap_or_default();
+        let key = match role {
+            "front" => "front_id",
+            "brain" => "brain_id",
+            "worker" => "worker_id",
+            _ => anyhow::bail!("unknown global role '{role}' (use front/brain/worker)"),
+        };
+        let mut body = serde_json::json!({});
+        for k in ["front_id", "brain_id", "worker_id"] {
+            body[k] = if k == key {
+                serde_json::json!(id)
+            } else {
+                sel.get(k).cloned().unwrap_or(serde_json::Value::Null)
+            };
+        }
+        self.put("/v1/model-catalog/selection")
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn agent_roles(&self) -> Result<Vec<serde_json::Value>> {
+        let v: serde_json::Value = self.get("/v1/agent-roles").send().await?.json().await?;
+        Ok(v.as_array().cloned().unwrap_or_default())
+    }
+
+    async fn set_agent_role_model(&self, role: &str, id: i64) -> Result<()> {
+        let roles = self.agent_roles().await?;
+        let found = roles
+            .iter()
+            .find(|r| r.get("name").and_then(|v| v.as_str()) == Some(role));
+        let Some(id_str) = found.and_then(|r| r.get("id").and_then(|v| v.as_i64())) else {
+            anyhow::bail!("unknown agent role '{role}'");
+        };
+        self.patch(&format!("/v1/agent-roles/{id_str}"))
+            .json(&serde_json::json!({"model_id": id}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn set_role_fallbacks(&self, role: &str, ids: &[i64]) -> Result<()> {
+        self.put(&format!("/v1/model-catalog/fallbacks/{}", enc(role)))
+            .json(&serde_json::json!({"model_ids": ids}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    async fn clear_role_fallbacks(&self, role: &str) -> Result<()> {
+        self.delete(&format!("/v1/model-catalog/fallbacks/{}", enc(role)))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Project chat: brain plans, executors implement. Models are resolved by
+    /// the CP (project binding → role selection → front model).
+    async fn project_chat(&self, cid: &str, text: &str) -> Result<String> {
+        let conv = self.conversation(cid).await?;
+        let repo = conv.get("repository").and_then(|v| v.as_str()).unwrap_or("");
+        let adapter = conv
+            .get("adapter")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("dsh")
+            .to_string();
+        let mut goal = String::new();
+        for m in self.conversation_messages(cid).await? {
+            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            if !content.is_empty() {
+                goal.push_str(&format!("{role}: {content}\n"));
+            }
+        }
+        goal.push_str(&format!("user: {text}\n"));
+
+        let models = self.project_models(repo).await?;
+        let catalog = self.probe_ok_models().await?;
+        let model_of = |id: Option<i64>| -> Option<String> {
+            let id = id?;
+            catalog
+                .iter()
+                .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id))
+                .and_then(|m| m.get("model").and_then(|v| v.as_str()))
+                .map(String::from)
+        };
+        let effective = models.get("effective").unwrap_or(&serde_json::Value::Null);
+        let front = model_of(effective.get("front").and_then(|v| v.as_i64()));
+        let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
+
+        let r = self
+            .post("/v1/assembly")
+            .json(&serde_json::json!({
+                "goal": goal,
+                "repository": repo,
+                "adapter": adapter,
+                "front_model": front,
+                "brain_model": brain,
+                "auto_approve_plan": true,
+                "watchdog_after": 2,
+                "post_merge_review": true,
+                "monitor_interval_secs": 30,
+            }))
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            anyhow::bail!("create assembly failed ({status}): {body}");
+        }
+        let v: serde_json::Value = r.json().await.unwrap_or_default();
+        let run_id = v
+            .get("id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("?")
+            .to_string();
+        let answer = self.await_run_answer(&run_id).await?;
+        let _ = self.append_assistant(cid, &answer).await;
+        Ok(answer)
     }
 
     async fn project_env(&self, repo: &str) -> Result<serde_json::Value> {
@@ -1707,6 +1904,125 @@ async fn dispatch(
                 }
             }
         },
+        "agents" => match parts.next() {
+            None | Some("list") => {
+                let catalog = ctl.catalog_view().await.unwrap_or_default();
+                let sel = catalog.get("selection").cloned().unwrap_or_default();
+                let chains = ctl.fallback_chains().await.unwrap_or_default();
+                let models = ctl.probe_ok_models().await.unwrap_or_default();
+                let roles = ctl.agent_roles().await.unwrap_or_default();
+                let label = |id: Option<i64>| -> String {
+                    let Some(id) = id else { return "-".into() };
+                    models
+                        .iter()
+                        .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id))
+                        .and_then(|m| m.get("model").and_then(|v| v.as_str()))
+                        .unwrap_or("?")
+                        .to_string()
+                };
+                let chain_label = |role: &str| -> String {
+                    chains
+                        .get("roles")
+                        .and_then(|r| r.get(role))
+                        .and_then(|v| v.as_array())
+                        .map(|ids| {
+                            ids.iter()
+                                .filter_map(|v| v.as_i64())
+                                .map(|id| label(Some(id)))
+                                .collect::<Vec<_>>()
+                                .join(" → ")
+                        })
+                        .unwrap_or_else(|| "-".into())
+                };
+                let mut out = String::from("agent models (model | fallback):\n");
+                for (role, key) in [
+                    ("front", "front_id"),
+                    ("brain", "brain_id"),
+                    ("worker", "worker_id"),
+                ] {
+                    out.push_str(&format!(
+                        "  {role}: {} | {}\n",
+                        label(sel.get(key).and_then(|v| v.as_i64())),
+                        chain_label(role)
+                    ));
+                }
+                for r in roles.iter().take(30) {
+                    let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                    out.push_str(&format!(
+                        "  {name}: {} | {}\n",
+                        label(r.get("model_id").and_then(|v| v.as_i64())),
+                        chain_label(name)
+                    ));
+                }
+                out.push_str(
+                    "/agents model <role> <id|none> · \
+                     /agents fallback <role> <id,id...|none>",
+                );
+                out
+            }
+            Some("model") => {
+                let (role, raw) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                if role.is_empty() || raw.is_empty() {
+                    "usage: /agents model <role> <catalog-id|none>".into()
+                } else {
+                    let id = if raw == "none" { None } else { raw.parse::<i64>().ok() };
+                    let Some(id) = id else {
+                        return "model id must be a number or 'none'".to_string();
+                    };
+                    let project = conv
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&chat_id)
+                        .cloned();
+                    let repo = match project {
+                        Some(cid) => ctl
+                            .conversation(&cid)
+                            .await
+                            .ok()
+                            .and_then(|v| v.get("repository").and_then(|r| r.as_str()).map(String::from))
+                            .filter(|r| !r.is_empty()),
+                        None => None,
+                    };
+                    let result = if let Some(repo) = repo {
+                        ctl.set_project_model(&repo, role, Some(id)).await
+                    } else if matches!(role, "front" | "brain" | "worker") {
+                        ctl.set_global_role_model(role, id).await
+                    } else {
+                        ctl.set_agent_role_model(role, id).await
+                    };
+                    match result {
+                        Ok(()) => format!("model for {role} set to #{id}"),
+                        Err(e) => format!("set model failed: {e:#}"),
+                    }
+                }
+            }
+            Some("fallback") => {
+                let role = parts.next().unwrap_or("");
+                let raw: Vec<&str> = parts.collect();
+                if role.is_empty() || raw.is_empty() {
+                    "usage: /agents fallback <role> <id,id...|none>".into()
+                } else if raw == ["none"] {
+                    match ctl.clear_role_fallbacks(role).await {
+                        Ok(()) => format!("fallbacks cleared for {role}"),
+                        Err(e) => format!("clear fallbacks failed: {e:#}"),
+                    }
+                } else {
+                    let ids: Option<Vec<i64>> = raw
+                        .iter()
+                        .flat_map(|s| s.split(','))
+                        .map(|s| s.trim().parse::<i64>().ok())
+                        .collect();
+                    match ids {
+                        Some(ids) => match ctl.set_role_fallbacks(role, &ids).await {
+                            Ok(()) => format!("fallbacks for {role}: {}", ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(" → ")),
+                            Err(e) => format!("set fallbacks failed: {e:#}"),
+                        },
+                        None => "fallback ids must be numbers or 'none'".into(),
+                    }
+                }
+            }
+            Some(other) => format!("usage: /agents [list|model <role> <id|none>|fallback <role> <ids|none>] (unknown: {other})"),
+        },
         "chats" => {
             let rows = ctl.conversations().await.unwrap_or_default();
             let active = conv
@@ -2031,7 +2347,22 @@ create one with:\n  /new <adapter> [repository]\n\
 (e.g. `/new {adapters}` to chat without a code repo; pass a repository name if you want the agent to work in a git workspace)."
                     )
                 }
-                Some(cid) => match ctl.append_message(&cid, &content).await {
+                Some(cid) => {
+                    // A project conversation goes through the brain/executor
+                    // pipeline; a bare chat keeps the direct single-task path.
+                    let project = ctl
+                        .conversation(&cid)
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("repository").and_then(|r| r.as_str()).map(String::from))
+                        .filter(|r| !r.is_empty());
+                    if project.is_some() {
+                        return ctl
+                            .project_chat(&cid, &content)
+                            .await
+                            .unwrap_or_else(|e| format!("assembly failed: {e:#}"));
+                    }
+                    match ctl.append_message(&cid, &content).await {
                     Ok(task_id) => {
                         let reply = ctl
                             .await_task_answer(&task_id, progress)
@@ -2040,13 +2371,14 @@ create one with:\n  /new <adapter> [repository]\n\
                         reply
                     }
                     Err(e) => format!("failed to send to agent: {e}"),
-                },
+                    }
+                }
             }
         }
     }
 }
 
-const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /projects /project [env <name> [KEY=VALUE ...]|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
+const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [env <name> [KEY=VALUE ...]|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
 
 // ---- formatting ----
 

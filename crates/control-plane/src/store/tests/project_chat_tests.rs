@@ -59,6 +59,64 @@ async fn project_env_is_injected_without_overriding_task_values() {
 }
 
 #[tokio::test]
+async fn project_models_fall_back_to_the_front_model() {
+    std::env::set_var("AGENTGRID_DISK_CRITICAL_MB", "0");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("ag-proj-models-{nanos}.db"));
+    let _ = std::fs::remove_file(&path);
+    let s = Store::open(path.to_str().unwrap()).await.unwrap();
+
+    let front = s
+        .upsert_model_catalog(
+            None,
+            crate::store::model_catalog::CatalogEntryPatch {
+                tier: Some("free".into()),
+                provider: Some("test".into()),
+                model: Some("front:free".into()),
+                label: Some("front".into()),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let brain = s
+        .upsert_model_catalog(
+            None,
+            crate::store::model_catalog::CatalogEntryPatch {
+                tier: Some("free".into()),
+                provider: Some("test".into()),
+                model: Some("brain:free".into()),
+                label: Some("brain".into()),
+                enabled: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    s.set_model_catalog_selection(&crate::store::model_catalog::CatalogSelection {
+        front_id: Some(front),
+        brain_id: None,
+        worker_id: None,
+    })
+    .await
+    .unwrap();
+
+    // No brain model anywhere: the front (input) model is used.
+    assert_eq!(s.effective_model_id("demo", "brain").await.unwrap(), Some(front));
+    // Explicit project binding wins.
+    s.set_project_model("demo", "brain", Some(brain)).await.unwrap();
+    assert_eq!(s.effective_model_id("demo", "brain").await.unwrap(), Some(brain));
+    assert_eq!(s.all_project_models("demo").await.unwrap().get("brain"), Some(&brain));
+    // Clearing returns to the front fallback.
+    s.set_project_model("demo", "brain", None).await.unwrap();
+    assert_eq!(s.effective_model_id("demo", "brain").await.unwrap(), Some(front));
+}
+
+#[tokio::test]
 async fn project_prompt_reaches_the_assignment_and_can_be_cleared() {
     std::env::set_var("AGENTGRID_DISK_CRITICAL_MB", "0");
     let nanos = std::time::SystemTime::now()
