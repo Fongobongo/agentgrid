@@ -1431,6 +1431,9 @@ pub fn assembly_architect_prompt(goal: &str, adapter: &str) -> String {
          You are the architect of an automated assembly run. Decompose the goal \
          into worker steps and output ONE machine-readable plan and nothing else.\n\
          \n\
+         Output exactly one fenced block, using the opening fence ` ```plan `\
+         and a closing ` ``` `; put only the YAML array inside it. Do not use\
+         a `yaml` fence or add text outside the block.\n\
          Plan format (YAML array, one item per step):\n\
          - id: unique step id ([a-z0-9-] characters, e.g. w1)\n\
          - prompt: self-contained task for one worker (files to write, acceptance)\n\

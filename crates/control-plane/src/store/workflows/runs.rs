@@ -1275,6 +1275,36 @@ impl Store {
                                             // (which would mark it Succeeded).
                                             return Ok(created);
                                         }
+                                        // An expandable architect must produce
+                                        // a machine-readable plan before this
+                                        // run can succeed. Previously, a plain
+                                        // YAML code fence was stored only as a
+                                        // result, so the run fell through and
+                                        // falsely completed without workers.
+                                        tracing::warn!(
+                                            run = %run_id,
+                                            step = %step.step_id,
+                                            "expandable architect succeeded without emitting a plan"
+                                        );
+                                        let _ = self
+                                            .audit(
+                                                "system",
+                                                None,
+                                                "workflow.plan_missing",
+                                                Some(run_id),
+                                                Some(&format!(
+                                                    "expandable architect step `{}` succeeded without a machine-readable plan",
+                                                    step.step_id
+                                                )),
+                                            )
+                                            .await;
+                                        self.set_workflow_run_status(
+                                            run_id,
+                                            WorkflowRunStatus::Failed,
+                                            Some(&now_iso()),
+                                        )
+                                        .await?;
+                                        return Ok(created);
                                     }
                                 }
                                 TaskStatus::Failed => {
