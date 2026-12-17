@@ -706,6 +706,28 @@ impl ControlPlane {
         Ok(())
     }
 
+    async fn project_toolchains(&self, repo: &str) -> Result<Vec<String>> {
+        let v: serde_json::Value = self
+            .get(&format!("/v1/projects/{}/toolchains", enc(repo)))
+            .send()
+            .await?
+            .json()
+            .await?;
+        Ok(v.get("languages")
+            .and_then(|x| x.as_array())
+            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .unwrap_or_default())
+    }
+
+    async fn set_project_toolchains(&self, repo: &str, languages: &[String]) -> Result<()> {
+        self.put(&format!("/v1/projects/{}/toolchains", enc(repo)))
+            .json(&serde_json::json!({"languages": languages}))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
     async fn project_models(&self, repo: &str) -> Result<serde_json::Value> {
         Ok(self
             .get(&format!("/v1/projects/{}/models", enc(repo)))
@@ -2237,6 +2259,51 @@ async fn dispatch(
             }
         }
         "project" => match parts.next() {
+            Some(kind) if kind == "toolchain" => {
+                let raw: Vec<&str> = parts.collect();
+                let repo = conv
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&chat_id)
+                    .cloned();
+                let repo = match repo {
+                    Some(cid) => ctl
+                        .conversation(&cid)
+                        .await
+                        .ok()
+                        .and_then(|v| v.get("repository").and_then(|r| r.as_str()).map(String::from))
+                        .filter(|r| !r.is_empty()),
+                    None => None,
+                };
+                let Some(repo) = repo else {
+                    return "no active project. Use /new <adapter> <project> first.".to_string();
+                };
+                if raw.is_empty() {
+                    match ctl.project_toolchains(&repo).await {
+                        Ok(langs) => format!(
+                            "project '{repo}' toolchains: {}",
+                            if langs.is_empty() { "none".into() } else { langs.join(", ") }
+                        ),
+                        Err(e) => format!("read toolchains failed: {e:#}"),
+                    }
+                } else {
+                    let langs: Vec<String> = raw
+                        .iter()
+                        .flat_map(|s| s.split(','))
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let empty = langs.len() == 1 && langs[0] == "none";
+                    let langs = if empty { Vec::new() } else { langs };
+                    match ctl.set_project_toolchains(&repo, &langs).await {
+                        Ok(()) => format!(
+                            "project '{repo}' toolchains: {}",
+                            if langs.is_empty() { "cleared".into() } else { langs.join(", ") }
+                        ),
+                        Err(e) => format!("set toolchains failed: {e:#}"),
+                    }
+                }
+            }
             Some(kind) if kind == "env" => match parts.next() {
                 None => "usage: /project env <name> [KEY=VALUE ...] (no pairs = show)".into(),
                 Some(name) => {
@@ -2465,7 +2532,7 @@ create one with:\n  /new <adapter> [repository]\n\
     }
 }
 
-const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [env <name> [KEY=VALUE ...]|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
+const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [env <name> [KEY=VALUE ...]|toolchain <lang,...|none>|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
 
 // ---- formatting ----
 

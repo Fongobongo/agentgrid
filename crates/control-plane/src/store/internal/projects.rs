@@ -8,6 +8,47 @@ use anyhow::Result;
 use super::Store;
 
 impl Store {
+    /// Languages the node must provide for this project's agents.
+    pub async fn project_toolchains(&self, repository: &str) -> Result<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT language FROM project_toolchains WHERE repository = ? ORDER BY language",
+        )
+        .bind(repository)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
+    pub async fn set_project_toolchains(&self, repository: &str, languages: &[String]) -> Result<()> {
+        const ALLOWED: &[&str] = &["rust", "node", "python", "go", "java", "ruby", "dotnet"];
+        let mut unique = Vec::new();
+        for lang in languages {
+            let lang = lang.trim().to_lowercase();
+            if !ALLOWED.contains(&lang.as_str()) {
+                anyhow::bail!("unsupported toolchain '{lang}'");
+            }
+            if !unique.contains(&lang) {
+                unique.push(lang);
+            }
+        }
+        let mut tx = self.write_txn().await?;
+        sqlx::query("DELETE FROM project_toolchains WHERE repository = ?")
+            .bind(repository)
+            .execute(&mut *tx)
+            .await?;
+        for lang in &unique {
+            sqlx::query(
+                "INSERT INTO project_toolchains (repository, language) VALUES (?, ?)",
+            )
+            .bind(repository)
+            .bind(lang)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Model explicitly bound to a project role (`front`, `brain`, `worker`,
     /// or a specialized role name). None = not configured.
     pub async fn project_model(&self, repository: &str, role: &str) -> Result<Option<i64>> {

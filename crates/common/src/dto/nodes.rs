@@ -196,6 +196,10 @@ pub struct Assignment {
     /// the CP default profile for the adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_prompt: Option<String>,
+    /// Language toolchains required by the project; the node installs any
+    /// missing ones before launching the agent.
+    #[serde(default)]
+    pub toolchains: Vec<String>,
     pub number: u32,
     /// Seconds before the node should forcibly kill the attempt.
     pub timeout_secs: u64,

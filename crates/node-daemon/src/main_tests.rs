@@ -661,6 +661,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            toolchains: vec![],
             project_prompt: None,
             role: None,
             attempt_id: format!("att-{}", uuid::Uuid::new_v4()),
@@ -813,6 +814,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            toolchains: vec![],
             project_prompt: None,
             role: None,
             attempt_id: format!("att-{}", uuid::Uuid::new_v4()),
@@ -979,6 +981,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            toolchains: vec![],
             project_prompt: None,
             role: None,
             attempt_id: format!("att-hang-{}", uuid::Uuid::new_v4()),
@@ -1115,6 +1118,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            toolchains: vec![],
             project_prompt: None,
             role: None,
             attempt_id: format!("att-crash-{}", uuid::Uuid::new_v4()),
@@ -1252,6 +1256,7 @@ mod tests {
         ));
         std::fs::create_dir_all(&ws).unwrap();
         let assignment = Assignment {
+            toolchains: vec![],
             project_prompt: None,
             role: None,
             attempt_id: format!("att-cancel-{}", uuid::Uuid::new_v4()),
@@ -1461,6 +1466,7 @@ mod tests {
             .unwrap();
 
             let assignment = Assignment {
+                toolchains: vec![],
                 project_prompt: None,
                 role: None,
                 attempt_id: format!("att-{}", uuid::Uuid::new_v4()),

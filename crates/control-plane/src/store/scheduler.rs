@@ -46,6 +46,8 @@ struct AssignmentFields {
     role: Option<agentgrid_common::AgentRole>,
     /// Stage 22: project-specific agent rules; empty means CP default profile.
     project_prompt: Option<String>,
+    /// Stage 23: language toolchains to ensure on the node before the run.
+    toolchains: Vec<String>,
 }
 fn finish_assignment(
     attempt_id: String,
@@ -95,6 +97,7 @@ fn finish_assignment(
         workflow_role: f.workflow_role,
         role: f.role,
         project_prompt: f.project_prompt,
+        toolchains: f.toolchains,
     }
 }
 
@@ -202,6 +205,7 @@ impl Store {
                     workflow_role,
                     role: agent_role,
                     project_prompt: self.project_prompt(&repository).await?.into(),
+                    toolchains: self.project_toolchains(&repository).await?,
                 },
             ));
         }
@@ -699,6 +703,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
             let project_prompt: Option<String> = self.project_prompt(&repository).await?.into();
+            let toolchains: Vec<String> = self.project_toolchains(&repository).await?;
             batch.push(Pending {
                 assignment: finish_assignment(
                     attempt_id,
@@ -743,6 +748,7 @@ impl Store {
                         workflow_role,
                         role: agent_role,
                         project_prompt,
+                        toolchains,
                     },
                 ),
                 created_at,

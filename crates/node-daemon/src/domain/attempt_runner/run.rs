@@ -887,6 +887,24 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
                 spawn_env.push(("OPENCODE_CONFIG_CONTENT".to_string(), merged));
             }
         }
+        // Stage 23: ensure the project's language toolchains exist on this
+        // node and put their shims first in the child PATH. A failed install
+        // fails the attempt rather than running an agent without its tools.
+        if !assignment.toolchains.is_empty() {
+            match crate::toolchain::ensure_all(&assignment.toolchains, &cfg).await {
+                Ok(dirs) if !dirs.is_empty() => {
+                    let base = spawn_env
+                        .iter()
+                        .find(|(k, _)| k == "PATH")
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+                    spawn_env.retain(|(k, _)| k != "PATH");
+                    spawn_env.push(("PATH".into(), format!("{}:{}", dirs.join(":"), base)));
+                }
+                Ok(_) => {}
+                Err(e) => anyhow::bail!("project toolchain setup failed: {e}"),
+            }
+        }
         // Snapshot for post-loop host-side calls (zeroshot export): same env
         // the run saw, including per-round proxy failover.
         last_spawn_env = spawn_env.clone();

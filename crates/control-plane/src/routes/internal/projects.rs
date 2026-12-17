@@ -19,6 +19,49 @@ use std::collections::BTreeMap;
 
 use crate::{auth::AuthedUser, AppState};
 
+#[derive(Debug, Deserialize)]
+pub struct ToolchainsRequest {
+    pub languages: Vec<String>,
+}
+
+/// `GET /v1/projects/{repository}/toolchains` — languages installed on nodes
+/// before agents run in this project.
+pub async fn get_project_toolchains(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    let languages = state
+        .store
+        .project_toolchains(&repository)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        serde_json::json!({"repository": repository, "languages": languages}),
+    ))
+}
+
+pub async fn set_project_toolchains(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+    Json(req): Json<ToolchainsRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    state
+        .store
+        .set_project_toolchains(&repository, &req.languages)
+        .await
+        .map_err(|e| {
+            tracing::warn!("set_project_toolchains failed: {e}");
+            StatusCode::BAD_REQUEST
+        })?;
+    Ok(Json(
+        serde_json::json!({"repository": repository, "languages": req.languages}),
+    ))
+}
+
 /// `GET /v1/projects/{repository}/models` — explicit model bindings plus the
 /// effective id for each agent role (unset roles fall back to the front model).
 pub async fn get_project_models(

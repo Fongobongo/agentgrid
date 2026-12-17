@@ -2219,6 +2219,26 @@ paths:
         '200': { description: Updated selection }
         '400': { description: Unknown repository }
         '403': { description: Admin only }
+  /v1/projects/{repository}/toolchains:
+    parameters:
+      - name: repository
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Language toolchains required by this project
+    put:
+      summary: Set required toolchains (rust/node/python/go/java/ruby/dotnet)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                languages: { type: array, items: { type: string } }
+      responses:
+        '200': { description: Toolchains saved }
+        '400': { description: Unsupported language }
   /v1/projects/{repository}/models:
     parameters:
       - name: repository

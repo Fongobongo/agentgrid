@@ -59,6 +59,63 @@ async fn project_env_is_injected_without_overriding_task_values() {
 }
 
 #[tokio::test]
+async fn project_toolchains_are_whitelisted_and_reach_the_assignment() {
+    std::env::set_var("AGENTGRID_DISK_CRITICAL_MB", "0");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("ag-proj-tools-{nanos}.db"));
+    let _ = std::fs::remove_file(&path);
+    let s = Store::open(path.to_str().unwrap()).await.unwrap();
+    s.create_repository(&CreateRepositoryRequest {
+        name: "demo".into(),
+        git_url: "https://example.com/demo.git".into(),
+        default_branch: "main".into(),
+        validation_command: None,
+        requirements: None,
+    })
+    .await
+    .unwrap();
+
+    let langs = vec!["go".to_string(), "rust".to_string(), "go".to_string()];
+    s.set_project_toolchains("demo", &langs).await.unwrap();
+    assert_eq!(
+        s.project_toolchains("demo").await.unwrap(),
+        vec!["go".to_string(), "rust".to_string()]
+    );
+    assert!(s
+        .set_project_toolchains("demo", &["brainfuck".to_string()])
+        .await
+        .is_err());
+
+    let (token, _) = s.create_enrollment_token().await.unwrap();
+    let node_id = s
+        .enroll_node(&agentgrid_common::EnrollRequest {
+            token,
+            name: "tools-node".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 2,
+            agent_version: "test".into(),
+            protocol_version: None,
+            permission_interception: "wrapper".into(),
+            public_key: None,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .node_id;
+    let task = s
+        .create_task(&CreateTaskRequest::new("work", "demo", "mock"))
+        .await
+        .unwrap();
+    let assignment = s.try_assign(&node_id).await.unwrap().unwrap();
+    assert_eq!(assignment.task_id, task.id);
+    assert_eq!(assignment.toolchains, vec!["go", "rust"]);
+}
+
+#[tokio::test]
 async fn project_models_fall_back_to_the_front_model() {
     std::env::set_var("AGENTGRID_DISK_CRITICAL_MB", "0");
     let nanos = std::time::SystemTime::now()

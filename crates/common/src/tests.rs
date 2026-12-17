@@ -163,6 +163,7 @@ fn dto_round_trip() {
 
     let pr = PollResponse {
         assignment: Some(Assignment {
+            toolchains: vec![],
             project_prompt: None,
             role: None,
             attempt_id: "a1".into(),

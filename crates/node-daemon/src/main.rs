@@ -25,6 +25,7 @@ mod platform;
 mod settings;
 mod setup_adapters;
 mod stt;
+mod toolchain;
 
 // Facade: keep the crate-relative module paths stable while the files are
 // grouped by layer on disk. Descendant modules can see these private imports.
@@ -161,6 +162,31 @@ async fn drive_acp_session(
     // Forward the agent profile as an env hint for agents that read it.
     if let Some(text) = &profile_text {
         container_env.push(("AGENTGRID_SYSTEM_PROMPT".to_string(), text.clone()));
+    }
+    // Stage 23: project toolchains are installed once and their shims lead the
+    // child PATH, so ACP adapters see the same languages as wrapper adapters.
+    if !assignment.toolchains.is_empty() {
+        match toolchain::ensure_all(&assignment.toolchains, &cfg).await {
+            Ok(dirs) if !dirs.is_empty() => {
+                let base = container_env
+                    .iter()
+                    .find(|(k, _)| k == "PATH")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_else(|| std::env::var("PATH").unwrap_or_default());
+                container_env.retain(|(k, _)| k != "PATH");
+                container_env.push(("PATH".into(), format!("{}:{}", dirs.join(":"), base)));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::error!("project toolchain setup failed: {e}");
+                return Ok(AcpResult {
+                    success: false,
+                    error_code: Some("toolchain_setup_failed".into()),
+                    session_id: None,
+                    rate_limited: false,
+                });
+            }
+        }
     }
     // Hardening P1 item 27: profile-declared secrets live in the daemon env
     // but the child no longer inherits it — forward the ones the profile
