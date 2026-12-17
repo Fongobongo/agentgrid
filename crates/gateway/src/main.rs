@@ -2889,8 +2889,20 @@ async fn send_telegram_text(
                 body["reply_markup"] = markup;
             }
         }
-        if client.post(url).json(&body).send().await.is_err() {
-            return;
+        match client.post(url).json(&body).send().await {
+            Ok(response) if !response.status().is_success() => {
+                tracing::warn!(
+                    status = %response.status(),
+                    chunk = index + 1,
+                    "Telegram rejected sendMessage chunk"
+                );
+                return;
+            }
+            Err(_) => {
+                tracing::warn!(chunk = index + 1, "Telegram sendMessage request failed");
+                return;
+            }
+            _ => {}
         }
     }
 }
