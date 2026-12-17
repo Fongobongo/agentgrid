@@ -182,6 +182,25 @@ async fn sync_token(
                     tracing::error!("catalog token delivery failed: {e}");
                     StatusCode::INTERNAL_SERVER_ERROR
                 })?;
+            // Claude Code can use OpenRouter's Anthropic-compatible endpoint.
+            // Keep this credential scoped to the Claude adapter so other
+            // adapters continue to receive only their normal provider keys.
+            if entry.provider.eq_ignore_ascii_case("openrouter") {
+                for (env_key, value) in [
+                    ("ANTHROPIC_AUTH_TOKEN", token.trim()),
+                    ("ANTHROPIC_BASE_URL", "https://openrouter.ai/api"),
+                    ("ANTHROPIC_API_KEY", ""),
+                ] {
+                    state
+                        .store
+                        .upsert_adapter_env("claude", env_key, value, None)
+                        .await
+                        .map_err(|e| {
+                            tracing::error!("Claude/OpenRouter credential delivery failed: {e}");
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        })?;
+                }
+            }
         }
         Some(_) => {
             state
@@ -189,6 +208,19 @@ async fn sync_token(
                 .remove_adapter_env_by_key("*", &key)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            if entry.provider.eq_ignore_ascii_case("openrouter") {
+                for env_key in [
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "ANTHROPIC_BASE_URL",
+                    "ANTHROPIC_API_KEY",
+                ] {
+                    state
+                        .store
+                        .remove_adapter_env_by_key("claude", env_key)
+                        .await
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                }
+            }
         }
         None => return Ok(()),
     }

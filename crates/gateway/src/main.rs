@@ -915,13 +915,21 @@ impl ControlPlane {
         let front = model_of(effective.get("front").and_then(|v| v.as_i64()));
         let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
         let worker = model_of(effective.get("worker").and_then(|v| v.as_i64()));
+        if let Some(id) = effective.get("brain").and_then(|v| v.as_i64()) {
+            // Activating also delivers the selected OpenRouter credential to
+            // the Claude adapter through its sealed, adapter-scoped env.
+            self.activate_model(id).await?;
+        }
         // The architect uses Claude Code by default. Catalog IDs selected for
-        // other providers are not valid Claude model names, so leave its model
-        // unset and let the authenticated Claude CLI choose its configured one.
+        // other providers are not valid Claude model names. The OpenRouter
+        // model slug itself is passed through Claude Code's Anthropic endpoint.
         let brain_adapter = std::env::var("AGENTGRID_GATEWAY_BRAIN_ADAPTER")
             .unwrap_or_else(|_| "claude".to_string());
         let brain_model = if brain_adapter == "claude" {
-            None
+            brain
+                .as_deref()
+                .and_then(|route| route.strip_prefix("ag-openrouter/"))
+                .map(str::to_string)
         } else {
             brain
         };

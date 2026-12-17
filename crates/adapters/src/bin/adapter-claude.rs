@@ -74,6 +74,31 @@ fn emit_event(ev: serde_json::Value) {
     let _ = out.flush();
 }
 
+/// When the node selected a catalog OpenRouter model for Claude Code, route
+/// the Anthropic-compatible CLI through OpenRouter and pin all model slots to
+/// the selected model. The OpenRouter key and endpoint arrive on Claude's
+/// adapter-scoped env; no Anthropic login is involved.
+fn configure_openrouter_model() {
+    let base_url = std::env::var("ANTHROPIC_BASE_URL").unwrap_or_default();
+    if !base_url.to_ascii_lowercase().contains("openrouter.ai") {
+        return;
+    }
+    let Some(model) = std::env::var("ANTHROPIC_MODEL")
+        .ok()
+        .filter(|model| !model.trim().is_empty())
+    else {
+        return;
+    };
+    for key in [
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "CLAUDE_CODE_SUBAGENT_MODEL",
+    ] {
+        std::env::set_var(key, &model);
+    }
+}
+
 /// Translate one `claude` `stream-json` line into agentgrid events.
 fn translate(line: &str, saw_error: &mut bool) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
@@ -202,6 +227,7 @@ fn main() {
     }
 
     let bin = std::env::var("AGENTGRID_CLAUDE_BIN").unwrap_or_else(|_| "claude".into());
+    configure_openrouter_model();
     // Hardening P0 (unsafe adapter defaults): `--dangerously-skip-permissions`
     // is gated on `AGENTGRID_UNSAFE_UNATTENDED=1`; default off = safe.
     let unsafe_unattended = agentgrid_adapters::unsafe_unattended_from_env();
