@@ -623,19 +623,27 @@ impl ControlPlane {
                 (progress, proj.get("steps").and_then(|v| v.as_array()))
             {
                 for step in steps {
-                    let Some(result) = step
+                    let result = step
                         .get("result")
                         .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty())
-                    else {
+                        .filter(|s| !s.trim().is_empty());
+                    let verdict = step.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+                    if result.is_none() && verdict != "failed" {
                         continue;
-                    };
+                    }
                     let step_id = step.get("step_id").and_then(|v| v.as_str()).unwrap_or("?");
                     if !announced_steps.insert(step_id.to_string()) {
                         continue;
                     }
                     let role = step.get("role").and_then(|v| v.as_str()).unwrap_or("agent");
-                    let mut message = format!("assembly {run_id} · {step_id} [{role}]\n{result}");
+                    let body = result.map(str::to_string).unwrap_or_else(|| {
+                        let error = step
+                            .get("error_code")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown error");
+                        format!("Шаг завершился с ошибкой: {error}")
+                    });
+                    let mut message = format!("assembly {run_id} · {step_id} [{role}]\n{body}");
                     if message.chars().count() > 3800 {
                         message = message.chars().take(3790).collect();
                         message.push_str("\n… ответ сокращён");
