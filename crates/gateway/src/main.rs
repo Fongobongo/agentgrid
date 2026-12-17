@@ -23,16 +23,16 @@
 //!           /logs <id> /new [adapter] [repo] /models /model <catalog-id>
 //!           /projects /project [new <name>|<name>] /whoami
 
-use std::{collections::HashMap, path::PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use std::{collections::HashMap, path::PathBuf};
 
 use agentgrid_common::{
     assembly_code_search_prompt, assembly_front_gate_prompt, assembly_web_search_prompt,
     model_env_key, parse_front_verdict, CreateTaskRequest, FrontVerdict, OpencodeOverride,
 };
-use base64::Engine as _;
 use anyhow::{bail, Result};
+use base64::Engine as _;
 
 /// Telegram integration config served by the control plane. The UI can change
 /// it at runtime; the gateway re-reads it and updates the allowlist/token in
@@ -136,10 +136,7 @@ impl GatewayState {
             .insert(chat_id, pending);
     }
     fn set_pending_page(&self, chat_id: i64, page: usize) {
-        let mut guard = self
-            .pending_new
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.pending_new.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pending) = guard.get_mut(&chat_id) {
             pending.page = page;
         }
@@ -276,7 +273,11 @@ async fn run(args: RunArgs) -> Result<()> {
         let cfg = loop {
             match ctl.gateway_config().await {
                 Ok(cfg) => break cfg,
-                Err(e) if retries > 0 && e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect()) => {
+                Err(e)
+                    if retries > 0
+                        && e.downcast_ref::<reqwest::Error>()
+                            .is_some_and(|e| e.is_connect()) =>
+                {
                     retries -= 1;
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
@@ -413,7 +414,12 @@ fn fallback_wait_secs() -> u64 {
         .clamp(60, 7200)
 }
 
-fn should_send_progress(elapsed: Duration, terminal: bool, already_sent: bool, has_text: bool) -> bool {
+fn should_send_progress(
+    elapsed: Duration,
+    terminal: bool,
+    already_sent: bool,
+    has_text: bool,
+) -> bool {
     has_text && !terminal && !already_sent && elapsed >= Duration::from_secs(5)
 }
 
@@ -647,7 +653,10 @@ impl ControlPlane {
                     send_telegram_text(client, url, *chat_id, &message, None).await;
                 }
             }
-            if matches!(st, "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready") {
+            if matches!(
+                st,
+                "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready"
+            ) {
                 let mut proj = proj;
                 if let Some(steps) = proj.get_mut("steps").and_then(|v| v.as_array_mut()) {
                     for step in steps {
@@ -692,12 +701,7 @@ impl ControlPlane {
 
     // ---- durable chat sessions and per-project environment ----
     async fn conversations(&self) -> Result<Vec<serde_json::Value>> {
-        let v: serde_json::Value = self
-            .get("/v1/conversations")
-            .send()
-            .await?
-            .json()
-            .await?;
+        let v: serde_json::Value = self.get("/v1/conversations").send().await?.json().await?;
         Ok(v.as_array().cloned().unwrap_or_default())
     }
 
@@ -778,7 +782,11 @@ impl ControlPlane {
             .await?;
         Ok(v.get("languages")
             .and_then(|x| x.as_array())
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default())
     }
 
@@ -801,15 +809,11 @@ impl ControlPlane {
     }
 
     async fn set_project_model(&self, repo: &str, role: &str, id: Option<i64>) -> Result<()> {
-        self.put(&format!(
-            "/v1/projects/{}/models/{}",
-            enc(repo),
-            enc(role)
-        ))
-        .json(&serde_json::json!({"model_id": id}))
-        .send()
-        .await?
-        .error_for_status()?;
+        self.put(&format!("/v1/projects/{}/models/{}", enc(repo), enc(role)))
+            .json(&serde_json::json!({"model_id": id}))
+            .send()
+            .await?
+            .error_for_status()?;
         Ok(())
     }
 
@@ -897,8 +901,10 @@ impl ControlPlane {
         adapter: &str,
         model: Option<&str>,
         repo: &str,
+        progress: Option<&(Arc<reqwest::Client>, String, i64)>,
     ) -> Result<String> {
-        let mut req = CreateTaskRequest::new(prompt.to_string(), repo.to_string(), adapter.to_string());
+        let mut req =
+            CreateTaskRequest::new(prompt.to_string(), repo.to_string(), adapter.to_string());
         req.fallback_role = Some("front".into());
         if let Some(model) = model {
             if adapter.starts_with("opencode") {
@@ -920,14 +926,22 @@ impl ControlPlane {
         }
         let v: serde_json::Value = r.json().await.unwrap_or_default();
         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
-        self.await_task_answer(id, None).await
+        self.await_task_answer(id, progress).await
     }
 
     /// Project chat: brain plans, executors implement. Models are resolved by
     /// the CP (project binding → role selection → front model).
-    async fn project_chat(&self, cid: &str, text: &str) -> Result<String> {
+    async fn project_chat(
+        &self,
+        cid: &str,
+        text: &str,
+        progress: Option<&(Arc<reqwest::Client>, String, i64)>,
+    ) -> Result<String> {
         let conv = self.conversation(cid).await?;
-        let repo = conv.get("repository").and_then(|v| v.as_str()).unwrap_or("");
+        let repo = conv
+            .get("repository")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         let adapter = conv
             .get("adapter")
             .and_then(|v| v.as_str())
@@ -958,7 +972,10 @@ impl ControlPlane {
                     // `ag-<provider>` ids from the node's OpenCode config.
                     // Passing only the upstream model name silently selects
                     // OpenCode's own provider/default and can hit its quota.
-                    Some(format!("ag-{}/{model}", provider.trim().to_ascii_lowercase()))
+                    Some(format!(
+                        "ag-{}/{model}",
+                        provider.trim().to_ascii_lowercase()
+                    ))
                 })
         };
         let raw_model_of = |id: Option<i64>| -> Option<String> {
@@ -975,7 +992,16 @@ impl ControlPlane {
                 })
         };
         let effective = models.get("effective").unwrap_or(&serde_json::Value::Null);
-        let front = model_of(effective.get("front").and_then(|v| v.as_i64()));
+        let front_id = effective.get("front").and_then(|v| v.as_i64());
+        let front = model_of(front_id);
+        // Catalog front models are registered under the `ag-<provider>`
+        // namespace in OpenCode. The conversation's original adapter can be
+        // stale after /model changed the selected catalog route.
+        let front_adapter = if front_id.is_some() {
+            "opencode".to_string()
+        } else {
+            adapter.clone()
+        };
         let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
         let worker_id = effective.get("worker").and_then(|v| v.as_i64());
         let worker = raw_model_of(worker_id);
@@ -1026,9 +1052,10 @@ impl ControlPlane {
             let verdict = self
                 .gate_task(
                     &assembly_front_gate_prompt(&enriched),
-                    &adapter,
+                    &front_adapter,
                     front_model.as_deref(),
                     repo,
+                    progress,
                 )
                 .await?;
             match parse_front_verdict(&verdict) {
@@ -1050,9 +1077,10 @@ impl ControlPlane {
                     let found = self
                         .gate_task(
                             &assembly_code_search_prompt(&q),
-                            &adapter,
+                            &front_adapter,
                             front_model.as_deref(),
                             repo,
+                            progress,
                         )
                         .await?;
                     enriched.push_str(&format!("\n\ncode research ({q}):\n{found}\n"));
@@ -1061,9 +1089,10 @@ impl ControlPlane {
                     let found = self
                         .gate_task(
                             &assembly_web_search_prompt(&q),
-                            &adapter,
+                            &front_adapter,
                             front_model.as_deref(),
                             repo,
+                            progress,
                         )
                         .await?;
                     enriched.push_str(&format!("\n\nweb research ({q}):\n{found}\n"));
@@ -1077,6 +1106,7 @@ impl ControlPlane {
                 "goal": enriched,
                 "repository": repo,
                 "adapter": worker_adapter,
+                "front_adapter": front_adapter,
                 "front_model": front,
                 "brain_adapter": brain_adapter,
                 "brain_model": brain_model,
@@ -1099,7 +1129,7 @@ impl ControlPlane {
             .and_then(|x| x.as_str())
             .unwrap_or("?")
             .to_string();
-        let answer = self.await_run_answer(&run_id, None).await?;
+        let answer = self.await_run_answer(&run_id, progress).await?;
         let _ = self.append_assistant(cid, &answer).await;
         Ok(answer)
     }
@@ -1114,7 +1144,11 @@ impl ControlPlane {
         Ok(v.get("env").cloned().unwrap_or_default())
     }
 
-    async fn set_project_env(&self, repo: &str, env: &std::collections::BTreeMap<String, String>) -> Result<()> {
+    async fn set_project_env(
+        &self,
+        repo: &str,
+        env: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
         self.put(&format!("/v1/projects/{}/env", enc(repo)))
             .json(env)
             .send()
@@ -1201,8 +1235,11 @@ impl ControlPlane {
                 .send()
                 .await
                 .ok()?
-                .error_for_status().ok()?
-                .json().await.ok()
+                .error_for_status()
+                .ok()?
+                .json()
+                .await
+                .ok()
         }
         .await
         .unwrap_or_default();
@@ -1282,7 +1319,15 @@ impl ControlPlane {
 
     async fn list_stt_models(&self) -> Vec<serde_json::Value> {
         let v: serde_json::Value = async {
-            self.get("/v1/stt/models").send().await.ok()?.error_for_status().ok()?.json().await.ok()
+            self.get("/v1/stt/models")
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json()
+                .await
+                .ok()
         }
         .await
         .unwrap_or_default();
@@ -1309,7 +1354,10 @@ impl ControlPlane {
             .error_for_status()?
             .json()
             .await?;
-        Ok(v.get("model").and_then(|x| x.as_str()).unwrap_or("?").to_string())
+        Ok(v.get("model")
+            .and_then(|x| x.as_str())
+            .unwrap_or("?")
+            .to_string())
     }
 
     async fn transcribe_voice(
@@ -1330,7 +1378,10 @@ impl ControlPlane {
             .error_for_status()?
             .json()
             .await?;
-        Ok(v.get("text").and_then(|x| x.as_str()).unwrap_or_default().to_string())
+        Ok(v.get("text")
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string())
     }
 
     /// Install/configure only the adapter chosen in this chat.
@@ -1418,8 +1469,7 @@ impl ControlPlane {
     /// They must never be dispatched as a user prompt: doing so made the
     /// agent "answer" a 500 from the transcription service.
     fn is_local_voice_error(text: &str) -> bool {
-        text.starts_with("transcription failed:")
-            || text.starts_with("voice download failed:")
+        text.starts_with("transcription failed:") || text.starts_with("voice download failed:")
     }
 
     /// Whether a stdout line is node/CP plumbing, not something the user
@@ -1436,7 +1486,9 @@ impl ControlPlane {
     /// own stdout is the reply. Internal plumbing is filtered from *both*
     /// log positions — using the raw last line used to surface the final
     /// verification note instead of the agent's answer.
-    fn scan_task_events(events: &[serde_json::Value]) -> (Option<String>, Option<String>, Option<String>) {
+    fn scan_task_events(
+        events: &[serde_json::Value],
+    ) -> (Option<String>, Option<String>, Option<String>) {
         let mut answer: Option<String> = None;
         let mut first_log: Option<String> = None;
         let mut last_log: Option<String> = None;
@@ -1570,11 +1622,7 @@ impl ControlPlane {
             ) {
                 if let (Some((client, url, chat)), Some(text)) = (progress, acc.last_log.as_ref()) {
                     let notice = format!("… {text}");
-                    let _ = client
-                        .post(url)
-                        .json(&serde_json::json!({"chat_id": chat, "text": notice}))
-                        .send()
-                        .await;
+                    send_telegram_text(client, url, *chat, &notice, None).await;
                     progress_sent = true;
                 }
             }
@@ -1998,7 +2046,9 @@ async fn handle_pending_new(
             let _ = ctl.setup_adapter(&adapter).await;
             match start_chat(ctl, state, chat_id, conv, &name, Some(adapter)).await {
                 Ok(reply) => Some(format!("GitHub project '{name}' → {url}\n{reply}")),
-                Err(e) => Some(format!("GitHub project '{name}' registered, but chat start failed: {e:#}")),
+                Err(e) => Some(format!(
+                    "GitHub project '{name}' registered, but chat start failed: {e:#}"
+                )),
             }
         }
         NewStep::ProjectName => {
@@ -2018,7 +2068,9 @@ async fn handle_pending_new(
             let _ = ctl.setup_adapter(&adapter).await;
             match start_chat(ctl, state, chat_id, conv, name, Some(adapter)).await {
                 Ok(reply) => Some(format!("project '{name}' created.\n{reply}")),
-                Err(e) => Some(format!("project '{name}' created, but chat start failed: {e:#}")),
+                Err(e) => Some(format!(
+                    "project '{name}' created, but chat start failed: {e:#}"
+                )),
             }
         }
     }
@@ -2673,7 +2725,7 @@ create one with:\n  /new <adapter> [repository]\n\
                         .filter(|r| !r.is_empty());
                     if project.is_some() {
                         return ctl
-                            .project_chat(&cid, &content)
+                            .project_chat(&cid, &content, progress)
                             .await
                             .unwrap_or_else(|e| format!("assembly failed: {e:#}"));
                     }
@@ -2825,38 +2877,278 @@ async fn send_telegram_text(
     text: &str,
     reply_markup: Option<serde_json::Value>,
 ) {
-    const LIMIT: usize = 3500;
-    let mut chunk = String::new();
-    let mut units = 0;
-    let mut first = true;
-    for ch in text.chars() {
-        let ch_units = ch.len_utf16();
-        if units + ch_units > LIMIT && !chunk.is_empty() {
-            let mut body = serde_json::json!({"chat_id": chat_id, "text": chunk});
-            if first {
-                if let Some(markup) = reply_markup.clone() {
-                    body["reply_markup"] = markup;
-                }
-            }
-            if client.post(url).json(&body).send().await.is_err() {
-                return;
-            }
-            first = false;
-            chunk = String::new();
-            units = 0;
-        }
-        chunk.push(ch);
-        units += ch_units;
-    }
-    if !chunk.is_empty() || first {
-        let mut body = serde_json::json!({"chat_id": chat_id, "text": chunk});
-        if first {
-            if let Some(markup) = reply_markup {
+    let html = markdown_to_telegram_html(text);
+    for (index, chunk) in telegram_html_chunks(&html).into_iter().enumerate() {
+        let mut body = serde_json::json!({
+            "chat_id": chat_id,
+            "text": chunk,
+            "parse_mode": "HTML"
+        });
+        if index == 0 {
+            if let Some(markup) = reply_markup.clone() {
                 body["reply_markup"] = markup;
             }
         }
-        let _ = client.post(url).json(&body).send().await;
+        if client.post(url).json(&body).send().await.is_err() {
+            return;
+        }
     }
+}
+
+/// Convert the Markdown forms commonly emitted by agents to Telegram's
+/// supported HTML subset. Raw HTML is escaped so model output cannot inject
+/// unsupported Telegram tags or entities.
+fn markdown_to_telegram_html(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    let mut code = String::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        let line = *line;
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if in_fence {
+                out.push_str("<pre><code>");
+                out.push_str(&escape_telegram_html(&code));
+                out.push_str("</code></pre>");
+                code.clear();
+                in_fence = false;
+            } else {
+                in_fence = true;
+            }
+        } else if in_fence {
+            code.push_str(line);
+            code.push('\n');
+        } else {
+            let (line, wrapper) = if let Some(rest) = trimmed.strip_prefix("### ") {
+                (rest, Some("b"))
+            } else if let Some(rest) = trimmed.strip_prefix("## ") {
+                (rest, Some("b"))
+            } else if let Some(rest) = trimmed.strip_prefix("# ") {
+                (rest, Some("b"))
+            } else {
+                (line, None)
+            };
+            let quote = line.trim_start().strip_prefix("> ");
+            let (line, prefix) = if let Some(rest) = quote {
+                (rest, Some("<blockquote>"))
+            } else if let Some(rest) = line
+                .trim_start()
+                .strip_prefix("- ")
+                .or_else(|| line.trim_start().strip_prefix("* "))
+                .or_else(|| line.trim_start().strip_prefix("+ "))
+            {
+                (rest, Some("• "))
+            } else {
+                (line, None)
+            };
+            if let Some(prefix) = prefix {
+                out.push_str(prefix);
+            }
+            if let Some(tag) = wrapper {
+                out.push_str(&format!("<{tag}>"));
+            }
+            out.push_str(&markdown_inline_to_telegram_html(line));
+            if let Some(tag) = wrapper {
+                out.push_str(&format!("</{tag}>"));
+            }
+            if quote.is_some() {
+                out.push_str("</blockquote>");
+            }
+        }
+        if index + 1 < lines.len() {
+            out.push('\n');
+        }
+    }
+    if in_fence {
+        out.push_str("<pre><code>");
+        out.push_str(&escape_telegram_html(&code));
+        out.push_str("</code></pre>");
+    }
+    out
+}
+
+fn markdown_inline_to_telegram_html(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '`' {
+            let ticks = if chars.get(i + 1) == Some(&'`') { 2 } else { 1 };
+            let delimiter: String = std::iter::repeat('`').take(ticks).collect();
+            if let Some(end) = find_char_sequence(&chars, i + ticks, &delimiter) {
+                out.push_str("<code>");
+                out.push_str(&escape_telegram_html(
+                    &chars[i + ticks..end].iter().collect::<String>(),
+                ));
+                out.push_str("</code>");
+                i = end + ticks;
+                continue;
+            }
+        }
+        if chars[i] == '[' {
+            if let Some(close_label) = chars[i + 1..]
+                .iter()
+                .position(|c| *c == ']')
+                .map(|n| i + 1 + n)
+            {
+                if chars.get(close_label + 1) == Some(&'(') {
+                    if let Some(close_url) = chars[close_label + 2..]
+                        .iter()
+                        .position(|c| *c == ')')
+                        .map(|n| close_label + 2 + n)
+                    {
+                        let label: String = chars[i + 1..close_label].iter().collect();
+                        let href: String = chars[close_label + 2..close_url].iter().collect();
+                        if href.starts_with("https://")
+                            || href.starts_with("http://")
+                            || href.starts_with("tg://")
+                        {
+                            out.push_str("<a href=\"");
+                            out.push_str(&escape_telegram_html(&href).replace('"', "&quot;"));
+                            out.push_str("\">");
+                            out.push_str(&markdown_inline_to_telegram_html(&label));
+                            out.push_str("</a>");
+                            i = close_url + 1;
+                            continue;
+                        }
+                        out.push_str(&escape_telegram_html(&label));
+                        i = close_url + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let styles = [
+            ("**", "b"),
+            ("__", "b"),
+            ("~~", "s"),
+            ("||", "tg-spoiler"),
+            ("*", "i"),
+            ("_", "i"),
+        ];
+        let mut styled = false;
+        for (marker, tag) in styles {
+            if chars[i..]
+                .iter()
+                .copied()
+                .collect::<String>()
+                .starts_with(marker)
+            {
+                let width = marker.chars().count();
+                if let Some(end) = find_char_sequence(&chars, i + width, marker) {
+                    if end > i + width {
+                        let inner: String = chars[i + width..end].iter().collect();
+                        out.push_str(&format!("<{tag}>"));
+                        out.push_str(&markdown_inline_to_telegram_html(&inner));
+                        out.push_str(&format!("</{tag}>"));
+                        i = end + width;
+                        styled = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if styled {
+            continue;
+        }
+        out.push_str(&escape_telegram_html(&chars[i].to_string()));
+        i += 1;
+    }
+    out
+}
+
+fn find_char_sequence(chars: &[char], start: usize, needle: &str) -> Option<usize> {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() || start >= chars.len() {
+        return None;
+    }
+    (start..=chars.len().saturating_sub(needle.len())).find(|i| chars[*i..].starts_with(&needle))
+}
+
+fn escape_telegram_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Split valid Telegram HTML without breaking entities or formatting tags.
+/// Reopen active tags on each continuation chunk to preserve formatting.
+fn telegram_html_chunks(html: &str) -> Vec<String> {
+    const LIMIT: usize = 3500;
+    let chars: Vec<char> = html.chars().collect();
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    let mut units = 0;
+    let mut stack: Vec<(String, String)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let (token, next, tag_action) = if chars[i] == '<' {
+            if let Some(n) = chars[i..].iter().position(|c| *c == '>') {
+                let end = i + n + 1;
+                let token: String = chars[i..end].iter().collect();
+                let action = if token.starts_with("</") {
+                    let name = token[2..token.len() - 1].to_string();
+                    Some((false, name, String::new()))
+                } else {
+                    let name = token[1..token.len() - 1]
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    if name.is_empty() {
+                        None
+                    } else {
+                        Some((true, name, token.clone()))
+                    }
+                };
+                (token, end, action)
+            } else {
+                (escape_telegram_html(&chars[i].to_string()), i + 1, None)
+            }
+        } else if chars[i] == '&' {
+            if let Some(n) = chars[i..].iter().take(12).position(|c| *c == ';') {
+                let end = i + n + 1;
+                (chars[i..end].iter().collect(), end, None)
+            } else {
+                ("&amp;".to_string(), i + 1, None)
+            }
+        } else {
+            (chars[i].to_string(), i + 1, None)
+        };
+        let token_units = token.encode_utf16().count();
+        let close_units: usize = stack
+            .iter()
+            .map(|(_, close)| close.encode_utf16().count())
+            .sum();
+        if units + token_units + close_units > LIMIT && !chunk.is_empty() {
+            for (_, close) in stack.iter().rev() {
+                chunk.push_str(close);
+            }
+            chunks.push(std::mem::take(&mut chunk));
+            for (open, _) in &stack {
+                chunk.push_str(open);
+            }
+            units = chunk.encode_utf16().count();
+        }
+        chunk.push_str(&token);
+        units += token_units;
+        if let Some((opening, name, open)) = tag_action {
+            if opening {
+                stack.push((open, format!("</{name}>")));
+            } else if let Some(pos) = stack.iter().rposition(|(_, close)| close == &token) {
+                stack.remove(pos);
+            }
+        }
+        i = next;
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
 }
 
 /// Inline keyboard for the approval list: one `[Allow] [Deny]` row per
@@ -2911,7 +3203,12 @@ impl Telegram {
             .unwrap_or_else(|| "https://api.telegram.org".to_string())
     }
     fn url(&self, method: &str) -> String {
-        format!("{}/bot{}/{}", self.api_base(), self.state.config().bot_token, method)
+        format!(
+            "{}/bot{}/{}",
+            self.api_base(),
+            self.state.config().bot_token,
+            method
+        )
     }
     /// Redact the (possibly rotated) bot token from error text before logging:
     /// reqwest errors include the request URL, which contains the token.
@@ -3132,7 +3429,8 @@ impl ChatProvider for Telegram {
                                         }
                                     }
                                     Err(e) => {
-                                        let err = format!("voice download failed: {}", tg.scrub(&e));
+                                        let err =
+                                            format!("voice download failed: {}", tg.scrub(&e));
                                         tracing::warn!("tg {chat_id}: {err}");
                                         let _ = client
                                             .post(tg.url("sendMessage"))
@@ -3194,7 +3492,10 @@ impl ChatProvider for Telegram {
                     // A gateway restart loses the in-memory session map;
                     // recover the durable per-chat binding from the CP.
                     if !text.trim_start().starts_with('/')
-                        && !conv.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&chat_id)
+                        && !conv
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains_key(&chat_id)
                     {
                         if let Ok(Some(id)) = ctl.chat_conversation(chat_id).await {
                             conv.lock()
@@ -3288,14 +3589,8 @@ impl ChatProvider for Telegram {
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("");
                         let reply_markup = body.get("reply_markup").cloned();
-                        send_telegram_text(
-                            &client2,
-                            &reply_url,
-                            chat_id,
-                            reply_text,
-                            reply_markup,
-                        )
-                        .await;
+                        send_telegram_text(&client2, &reply_url, chat_id, reply_text, reply_markup)
+                            .await;
                     });
                 }
             }
@@ -3342,7 +3637,11 @@ mod tests {
         assert!(!needs_typing("1", true, true));
         assert!(!needs_typing("/nodes", false, true));
         assert!(!needs_typing("/start", false, true));
-        assert!(needs_typing("/run https://example.com/x.git mock build", false, true));
+        assert!(needs_typing(
+            "/run https://example.com/x.git mock build",
+            false,
+            true
+        ));
         assert!(needs_typing("/assemble mock build it", false, false));
     }
 
@@ -3379,16 +3678,44 @@ mod tests {
             serde_json::json!({"type":"stdout","payload":{"text":"Я изучу состояние проекта. Начну с осмотра репозитория."}}),
             serde_json::json!({"type":"stdout","payload":{"text":"Фоновый анализ завершён. Вот полная картина."}}),
         ]);
-        assert_eq!(acc.best("t", "succeeded"), "Фоновый анализ завершён. Вот полная картина.");
+        assert_eq!(
+            acc.best("t", "succeeded"),
+            "Фоновый анализ завершён. Вот полная картина."
+        );
     }
 
     #[test]
     fn progress_notice_only_for_long_nonterminal_runs() {
-        assert!(!should_send_progress(Duration::from_secs(2), false, false, true));
-        assert!(should_send_progress(Duration::from_secs(6), false, false, true));
-        assert!(!should_send_progress(Duration::from_secs(6), true, false, true));
-        assert!(!should_send_progress(Duration::from_secs(6), false, true, true));
-        assert!(!should_send_progress(Duration::from_secs(6), false, false, false));
+        assert!(!should_send_progress(
+            Duration::from_secs(2),
+            false,
+            false,
+            true
+        ));
+        assert!(should_send_progress(
+            Duration::from_secs(6),
+            false,
+            false,
+            true
+        ));
+        assert!(!should_send_progress(
+            Duration::from_secs(6),
+            true,
+            false,
+            true
+        ));
+        assert!(!should_send_progress(
+            Duration::from_secs(6),
+            false,
+            true,
+            true
+        ));
+        assert!(!should_send_progress(
+            Duration::from_secs(6),
+            false,
+            false,
+            false
+        ));
     }
 
     #[test]
@@ -3403,10 +3730,7 @@ mod tests {
             "payload": {"text": "Связь есть — я на связи."}
         })]);
         acc.add(&[]); // final poll, cursor past the last event
-        assert_eq!(
-            acc.best("t-1", "succeeded"),
-            "Связь есть — я на связи."
-        );
+        assert_eq!(acc.best("t-1", "succeeded"), "Связь есть — я на связи.");
 
         let mut acc2 = AnswerState::default();
         acc2.add(&[serde_json::json!({
@@ -3454,7 +3778,10 @@ mod tests {
         assert_eq!(nav.len(), 1, "no Prev on the first page");
         assert_eq!(nav[0]["callback_data"], "nw:pg:1");
 
-        let page1 = PendingNew { page: 1, ..pending.clone() };
+        let page1 = PendingNew {
+            page: 1,
+            ..pending.clone()
+        };
         let kb = pending_keyboard(&page1).unwrap();
         let rows = kb["inline_keyboard"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "2 options + nav on the last page");
@@ -3463,7 +3790,10 @@ mod tests {
         assert_eq!(nav.len(), 1, "no Next on the last page");
         assert_eq!(nav[0]["callback_data"], "nw:pg:0");
 
-        let clamped = PendingNew { page: 99, ..pending.clone() };
+        let clamped = PendingNew {
+            page: 99,
+            ..pending.clone()
+        };
         let kb = pending_keyboard(&clamped).unwrap();
         let rows = kb["inline_keyboard"].as_array().unwrap();
         assert_eq!(rows[0][0]["callback_data"], "nw:a:8", "page must clamp");
@@ -3479,10 +3809,7 @@ mod tests {
             page: 0,
         };
         let kb = pending_keyboard(&projects).unwrap();
-        assert_eq!(
-            kb["inline_keyboard"][0][0]["callback_data"],
-            "nw:p:0"
-        );
+        assert_eq!(kb["inline_keyboard"][0][0]["callback_data"], "nw:p:0");
         let empty = PendingNew {
             step: NewStep::Project,
             adapters: vec![],
@@ -3693,7 +4020,10 @@ mod tests {
             tg.url("getUpdates"),
             "https://bot.example/botfirst:token/getUpdates"
         );
-        assert_eq!(tg.scrub(&"http://first:token/failed"), "http://[REDACTED]/failed");
+        assert_eq!(
+            tg.scrub(&"http://first:token/failed"),
+            "http://[REDACTED]/failed"
+        );
 
         state.apply(GatewayRemoteConfig {
             enabled: false,
