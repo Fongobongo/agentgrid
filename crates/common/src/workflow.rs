@@ -1085,6 +1085,7 @@ steps:
         ));
     }
 
+    #[test]
     fn front_and_verifier_prompts_carry_the_goal() {
         assert!(assembly_front_prompt("build a blog").contains("build a blog"));
         let v = assembly_verifier_prompt("build a blog");

@@ -159,6 +159,17 @@ async fn drive_acp_session(
             container_env.push((e.key.clone(), e.value.clone()));
         }
     }
+    // Stage 24: AgentRouter needs a RooCode-looking client; the base URL is
+    // enough to detect it without leaking or storing extra credentials.
+    let base_url = container_env
+        .iter()
+        .find(|(k, _)| k.to_ascii_uppercase().contains("BASE_URL"))
+        .map(|(_, v)| v.as_str());
+    for (k, v) in agentgrid_common::roo_identity_for_base_url(base_url) {
+        if !container_env.iter().any(|(ek, _)| ek == &k) {
+            container_env.push((k, v));
+        }
+    }
     // Forward the agent profile as an env hint for agents that read it.
     if let Some(text) = &profile_text {
         container_env.push(("AGENTGRID_SYSTEM_PROMPT".to_string(), text.clone()));

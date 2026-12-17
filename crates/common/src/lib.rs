@@ -35,6 +35,7 @@ pub use contracts::*;
 
 use serde::{Deserialize, Serialize};
 pub mod approval;
+pub mod client_identity;
 pub mod cluster;
 pub mod context;
 pub mod mcp;
@@ -47,6 +48,10 @@ pub mod version;
 
 pub use approval::{
     next_approval, ApprovalEvent, ApprovalStatus, ApprovalView, InvalidApprovalTransition,
+};
+pub use client_identity::{
+    needs_roo_identity, provider_identity_headers, roo_identity_env, roo_identity_for_base_url,
+    ROO_USER_AGENT,
 };
 pub use cluster::{probe_decision, ClusterHandle, ClusterStep, ProbedExecutor};
 pub use context::{cache_key_for, ContextError, ContextPack, ContextProvider, NoopContextProvider};

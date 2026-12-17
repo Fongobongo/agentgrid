@@ -51,37 +51,14 @@ pub struct CheckOptions {
 /// AgentRouter (a new-api gateway) rejects plain reqwest calls and serves
 /// most Claude models on the Responses API instead of chat/completions.
 fn client_headers(builder: reqwest::RequestBuilder, provider: &str) -> reqwest::RequestBuilder {
-    if !provider.eq_ignore_ascii_case("agentrouter") {
-        return builder;
+    let mut out = builder;
+    for (name, value) in agentgrid_common::provider_identity_headers(provider) {
+        out = out.header(name, value);
     }
-    builder
-        .header("User-Agent", "RooCode/3.53.0")
-        .header("HTTP-Referer", "https://github.com/RooVetGit/Roo-Cline")
-        .header("X-Title", "Roo Code")
-        .header("x-stainless-lang", "js")
-        .header("x-stainless-os", "Linux")
-        .header("x-stainless-arch", "x64")
-        .header("x-stainless-runtime", "node")
-        .header("x-stainless-runtime-version", "v22.22.1")
-}
-
-fn responses_text(value: &serde_json::Value) -> Option<String> {
-    let output = value.get("output")?.as_array()?;
-    for item in output {
-        let content = match item.get("content") {
-            Some(c) if c.is_array() => c.as_array()?.clone(),
-            Some(c) => vec![c.clone()],
-            None => continue,
-        };
-        for part in content {
-            if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                if !text.trim().is_empty() {
-                    return Some(text.to_string());
-                }
-            }
-        }
+    if agentgrid_common::needs_roo_identity(provider) {
+        out = out.header("anthropic-version", "2023-06-01");
     }
-    None
+    out
 }
 
 fn scrub(err: &str, token: &str) -> String {
@@ -134,13 +111,22 @@ async fn probe_one(
     model: &str,
 ) -> (i64, bool, Option<String>) {
     let started = Instant::now();
-    let is_responses = provider.eq_ignore_ascii_case("agentrouter");
+    // AgentRouter is a RooCode-facing new-api gateway: its Anthropic-style
+    // /messages endpoint is the one RooCode actually uses, with the identity
+    // headers below. Responses/chat endpoints are not reliable there.
+    let is_messages = agentgrid_common::needs_roo_identity(provider);
     let url = format!(
         "{}/{}",
         base_url.trim_end_matches('/'),
-        if is_responses { "responses" } else { "chat/completions" }
+        if is_messages { "messages" } else { "chat/completions" }
     );
-    let body = if is_responses {
+    let body = if is_messages {
+        serde_json::json!({
+            "model": model,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": "Reply with the single word: ok"}],
+        })
+    } else if provider.eq_ignore_ascii_case("agentrouter") {
         serde_json::json!({
             "model": model,
             "input": "Reply with the single word: ok",
@@ -175,9 +161,14 @@ async fn probe_one(
     // A 200 with a non-empty `choices` array means the model actually answered.
     // Some reasoning models return `content: null` and put the answer in
     // `reasoning_content`, so requiring `content` would produce false negatives.
-    let answered = if is_responses {
-        responses_text(&value).is_some()
-            || value.get("output").and_then(|o| o.as_array()).is_some_and(|a| !a.is_empty())
+    let answered = if is_messages {
+        value
+            .get("content")
+            .and_then(|c| c.as_array())
+            .is_some_and(|rows| {
+                rows.iter()
+                    .any(|r| r.get("text").and_then(|t| t.as_str()).is_some_and(|s| !s.trim().is_empty()))
+            })
     } else {
         value
             .get("choices")

@@ -875,6 +875,18 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
             spawn_env.retain(|(ek, _)| ek != k);
             spawn_env.push((k.clone(), v.clone()));
         }
+        // Stage 24: if this task's model points at AgentRouter, make the
+        // adapter's HTTP client present the RooCode identity it requires.
+        // Only env keys the adapter understands are added; no credentials.
+        let base_url = spawn_env
+            .iter()
+            .find(|(k, _)| k.to_ascii_uppercase().contains("BASE_URL"))
+            .map(|(_, v)| v.as_str());
+        for (k, v) in agentgrid_common::roo_identity_for_base_url(base_url) {
+            if !spawn_env.iter().any(|(ek, _)| ek == &k) {
+                spawn_env.push((k, v));
+            }
+        }
         // Feature "opencode profiles": per-attempt override merged over the
         // node's on-disk profile and injected via OPENCODE_CONFIG_CONTENT
         // (env-only; the variable dies with the child process so it cannot
