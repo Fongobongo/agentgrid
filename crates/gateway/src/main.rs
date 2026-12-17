@@ -915,6 +915,16 @@ impl ControlPlane {
         let front = model_of(effective.get("front").and_then(|v| v.as_i64()));
         let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
         let worker = model_of(effective.get("worker").and_then(|v| v.as_i64()));
+        // The architect uses Claude Code by default. Catalog IDs selected for
+        // other providers are not valid Claude model names, so leave its model
+        // unset and let the authenticated Claude CLI choose its configured one.
+        let brain_adapter = std::env::var("AGENTGRID_GATEWAY_BRAIN_ADAPTER")
+            .unwrap_or_else(|_| "claude".to_string());
+        let brain_model = if brain_adapter == "claude" {
+            None
+        } else {
+            brain
+        };
 
         // Input gate: decide if the brief is complete. Missing context is
         // gathered by helper agents (code/web); facts only the user has are
@@ -978,7 +988,8 @@ impl ControlPlane {
                 "repository": repo,
                 "adapter": adapter,
                 "front_model": front,
-                "brain_model": brain,
+                "brain_adapter": brain_adapter,
+                "brain_model": brain_model,
                 "worker_model": worker,
                 "auto_approve_plan": true,
                 "watchdog_after": 2,
