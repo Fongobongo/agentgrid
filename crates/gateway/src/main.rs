@@ -643,16 +643,8 @@ impl ControlPlane {
                             .unwrap_or("unknown error");
                         format!("Шаг завершился с ошибкой: {error}")
                     });
-                    let mut message = format!("assembly {run_id} · {step_id} [{role}]\n{body}");
-                    if message.chars().count() > 3800 {
-                        message = message.chars().take(3790).collect();
-                        message.push_str("\n… ответ сокращён");
-                    }
-                    let _ = client
-                        .post(url)
-                        .json(&serde_json::json!({"chat_id": chat_id, "text": message}))
-                        .send()
-                        .await;
+                    let message = format!("assembly {run_id} · {step_id} [{role}]\n{body}");
+                    send_telegram_text(client, url, *chat_id, &message, None).await;
                 }
             }
             if matches!(st, "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready") {
@@ -2814,19 +2806,57 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value) -> Stri
             .and_then(|v| v.as_str())
             .filter(|v| !v.trim().is_empty())
         {
-            let result: String = result.chars().take(1200).collect();
             out.push_str(&format!("  Ответ {role}:\n{result}\n"));
         }
     }
     if steps.len() > 20 {
         out.push_str(&format!("... ({} more)\n", steps.len() - 20));
     }
-    // Keep the response within Telegram's 4096-character sendMessage limit.
-    if out.chars().count() > 3800 {
-        out = out.chars().take(3790).collect();
-        out.push_str("\n… ответ сокращён");
-    }
     out
+}
+
+/// Send long text as ordered Telegram messages without discarding its tail.
+/// Telegram's limit is measured in UTF-16 code units, so count those rather
+/// than Rust Unicode scalar values (emoji can occupy two units).
+async fn send_telegram_text(
+    client: &reqwest::Client,
+    url: &str,
+    chat_id: i64,
+    text: &str,
+    reply_markup: Option<serde_json::Value>,
+) {
+    const LIMIT: usize = 3500;
+    let mut chunk = String::new();
+    let mut units = 0;
+    let mut first = true;
+    for ch in text.chars() {
+        let ch_units = ch.len_utf16();
+        if units + ch_units > LIMIT && !chunk.is_empty() {
+            let mut body = serde_json::json!({"chat_id": chat_id, "text": chunk});
+            if first {
+                if let Some(markup) = reply_markup.clone() {
+                    body["reply_markup"] = markup;
+                }
+            }
+            if client.post(url).json(&body).send().await.is_err() {
+                return;
+            }
+            first = false;
+            chunk = String::new();
+            units = 0;
+        }
+        chunk.push(ch);
+        units += ch_units;
+    }
+    if !chunk.is_empty() || first {
+        let mut body = serde_json::json!({"chat_id": chat_id, "text": chunk});
+        if first {
+            if let Some(markup) = reply_markup {
+                body["reply_markup"] = markup;
+            }
+        }
+        let _ = client.post(url).json(&body).send().await;
+    }
 }
 
 /// Inline keyboard for the approval list: one `[Allow] [Deny]` row per
@@ -3253,7 +3283,19 @@ impl ChatProvider for Telegram {
                                 }
                             }
                         }
-                        let _ = client2.post(reply_url).json(&body).send().await;
+                        let reply_text = body
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let reply_markup = body.get("reply_markup").cloned();
+                        send_telegram_text(
+                            &client2,
+                            &reply_url,
+                            chat_id,
+                            reply_text,
+                            reply_markup,
+                        )
+                        .await;
                     });
                 }
             }
