@@ -35,6 +35,8 @@ run test --locked -p agentgrid-adapters child_path_keeps_daemon_path_and_adds_ca
 echo "== project toolchains: whitelist and assignment delivery =="
 run test --locked -p agentgrid-control-plane --lib project_toolchains_are_whitelisted_and_reach_the_assignment
 run test --locked -p agentgrid-node-daemon toolchain::tests
+echo "== plan step can request a specialized worker role (role:<name>) =="
+run test --locked -p agentgrid-control-plane --lib plan_step_can_request_a_specific_worker_role
 echo "== explicit worker model applies in brain/executor runs =="
 run test --locked -p agentgrid-control-plane --lib explicit_worker_model_overrides_the_node_default
 echo "== input gate verdicts (sufficient / search / need info) =="

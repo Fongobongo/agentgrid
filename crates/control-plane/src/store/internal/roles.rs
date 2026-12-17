@@ -315,6 +315,11 @@ impl Store {
                 true,
             ),
             (
+                "designer",
+                "You are the design agent. Produce UI/UX and visual specifications, and use an image-capable model when inspecting or generating mockups.",
+                false,
+            ),
+            (
                 "integrator",
                 "You are the integration agent. Merge completed worker changes in dependency order, resolve trivial conflicts, and keep the integrated tree buildable. Stop and report on semantic conflicts rather than guessing.",
                 false,

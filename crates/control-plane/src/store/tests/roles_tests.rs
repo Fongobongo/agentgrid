@@ -100,6 +100,55 @@ async fn seeded_roles_cover_the_planner_vocabulary() {
 }
 
 #[tokio::test]
+async fn plan_step_can_request_a_specific_worker_role() {
+    let s = temp_store().await;
+    let designer = match s.get_role_by_name("designer").await.unwrap() {
+        Some(role) => role,
+        None => s
+            .create_role(&AgentRoleCreate {
+                name: "designer".into(),
+                system_prompt: "design things".into(),
+                adapter: "opencode".into(),
+                model_id: None,
+                pinned_skills: vec![],
+                mcp_server_ids: vec![],
+                guard_allow: String::new(),
+                guard_deny: String::new(),
+                network_mode: String::new(),
+                read_only: false,
+            })
+            .await
+            .unwrap(),
+    };
+    let (token, _) = s.create_enrollment_token().await.unwrap();
+    let node_id = s
+        .enroll_node(&EnrollRequest {
+            token,
+            name: "designer-node".into(),
+            adapters: vec!["opencode".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 2,
+            agent_version: "test".into(),
+            protocol_version: None,
+            permission_interception: "wrapper".into(),
+            public_key: None,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .node_id;
+    let mut s1 = step("design", &[], WorkflowRole::Worker);
+    s1.adapter = Some("role:designer".into());
+    let tpl = s.create_workflow_template("design-run", &[s1], &None).await.unwrap();
+    let run = s.create_workflow_run(&tpl.id, None, Some("demo"), None).await.unwrap();
+    let _ = s.tick_workflow_run(&run.id).await.unwrap();
+    let assignment = s.try_assign(&node_id).await.unwrap().unwrap();
+    let task = s.show_task(&assignment.task_id).await.unwrap().unwrap();
+    assert_eq!(task.adapter, "opencode");
+    assert_eq!(task.role_id, Some(designer.id));
+}
+
+#[tokio::test]
 async fn workflow_worker_and_verifier_get_different_roles() {
     let s = temp_store().await;
     let node_id = node(&s, "mock").await;

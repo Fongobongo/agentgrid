@@ -49,3 +49,20 @@ GitHub stars:
 None of these are vendored: this project implements the same idea natively on
 top of its existing workflow engine, skill registry, MCP registry and command
 guard.
+
+## Per-worker model overrides
+
+Default executor model is the `worker` selection (overridable per project and
+per run). A plan step can request a different specialized worker by setting
+its adapter to `role:<name>`, e.g.:
+
+```yaml
+- id: mockups
+  prompt: "Design the landing page and produce a visual spec"
+  role: worker
+  adapter: role:designer
+```
+
+The named role's `model_id`, system prompt, skills, MCP subset and guard are
+then applied to that step's task. `designer` is seeded by default; bind an
+image-capable model to it (Settings → Roles, or `/agents model designer <id>`).

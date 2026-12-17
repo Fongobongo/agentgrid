@@ -1622,7 +1622,31 @@ impl Store {
                         // node agent. A plan that emits a Worker step and a
                         // Verifier step therefore runs a programmer and a
                         // tester, each with its own prompt/skills/MCP/guard.
-                        let role_id = self.role_id_for_workflow_role(step.role).await?;
+                        let mut role_id = self.role_id_for_workflow_role(step.role).await?;
+                        // A plan step can request a specific worker role with
+                        // `adapter: role:<name>` (e.g. `role:designer`). That
+                        // role's own model/prompt/skills then win over the
+                        // default worker config.
+                        let mut step_adapter = step
+                            .adapter
+                            .clone()
+                            .filter(|a| !a.is_empty())
+                            .unwrap_or_else(|| "mock".to_string());
+                        let mut step_fallback_role: Option<String> = None;
+                        if let Some(name) = step_adapter.strip_prefix("role:").map(str::to_string) {
+                            if let Some(role) = self.get_role_by_name(&name).await? {
+                                step_adapter = if role.adapter.is_empty() {
+                                    "opencode".into()
+                                } else {
+                                    role.adapter
+                                };
+                                role_id = Some(role.id);
+                                step_fallback_role = Some(role.name);
+                            } else {
+                                tracing::warn!("unknown agent role '{name}' in step adapter; using default worker");
+                                step_adapter = "opencode".into();
+                            }
+                        }
                         // The verifier is the same brain actor that planned the
                         // work: same node, same ACP session, same model config.
                         let requested_node_id = if step.role == WorkflowRole::Verifier {
@@ -1641,13 +1665,15 @@ impl Store {
                             requested_node_id,
                             parent_acp_session_id,
                             role_id,
-                            fallback_role: if step.role == WorkflowRole::Architect
-                                || step.role == WorkflowRole::Verifier
-                            {
-                                Some("brain".into())
-                            } else {
-                                None
-                            },
+                            fallback_role: step_fallback_role.or_else(|| {
+                                if step.role == WorkflowRole::Architect
+                                    || step.role == WorkflowRole::Verifier
+                                {
+                                    Some("brain".into())
+                                } else {
+                                    None
+                                }
+                            }),
                             opencode_override,
                             adapter_env_overrides,
                             base_commit: step
@@ -1671,14 +1697,7 @@ impl Store {
                             },
                             github_create: step.role == WorkflowRole::Collector
                                 && run.github_create,
-                            ..CreateTaskRequest::new(
-                                prompt,
-                                repo.clone(),
-                                step.adapter
-                                    .clone()
-                                    .filter(|a| !a.is_empty())
-                                    .unwrap_or_else(|| "mock".to_string()),
-                            )
+                            ..CreateTaskRequest::new(prompt, repo.clone(), step_adapter)
                         };
                         // Claim the pending→running transition before creating
                         // the task: the background ticker and the
