@@ -114,7 +114,8 @@ Anything on stderr is forwarded to the daemon log. Use it for diagnostics
   DeepSeek session-log uploads for AgentGrid runs. Adapter setup installs the
   pinned `@deepseek-ai/dsh@0.2.1-rc.3` CLI and requires Node.js 24.9 or newer;
   a Docker image can bundle a chosen version with `--build-arg
-  DSH_VERSION=<version>`.
+  DSH_VERSION=<version>`. For project-chat tasks, DSH also accepts AgentGrid's
+  generic `MODEL` route and the configured `OPENAI_BASE_URL`/`OPENAI_API_KEY`.
 - `adapter-pi` — wraps [pi](https://pkggo.dev/pi.mjs.dev/pi) via
   `pi --mode json -p "<prompt>"`; translates the documented
   `JsonAgentSessionEvent` stream (tool_execution_start/end → `tool_call`,

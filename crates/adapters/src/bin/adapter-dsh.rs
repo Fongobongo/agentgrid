@@ -84,12 +84,16 @@ fn translate(line: &str, saw_error: &mut bool) -> Vec<Value> {
 }
 
 fn dsh_patch() -> Result<Option<Value>, String> {
-    let Ok(model) = std::env::var("AGENTGRID_DSH_MODEL") else {
+    let model = std::env::var("AGENTGRID_DSH_MODEL")
+        .or_else(|_| std::env::var("MODEL"))
+        .or_else(|_| std::env::var("OPENAI_MODEL"));
+    let Ok(model) = model else {
         return Ok(None);
     };
-    let (provider, model_id) = model
+    let (raw_provider, model_id) = model
         .split_once('/')
         .ok_or_else(|| format!("invalid model route {model:?}"))?;
+    let provider = raw_provider.strip_prefix("ag-").unwrap_or(raw_provider);
     if provider.is_empty() || model_id.is_empty() {
         return Err(format!("invalid model route {model:?}"));
     }
@@ -99,11 +103,27 @@ fn dsh_patch() -> Result<Option<Value>, String> {
         "config":{"provider":provider, "model":model_id}
     })];
     rows.push(json!({"id":"session-log-deepseek", "config":{"enabled":false}}));
-    if provider.starts_with("agentgrid-") {
-        let base_url = std::env::var("AGENTGRID_DSH_BASE_URL")
-            .map_err(|_| format!("missing endpoint for catalog model route {provider}"))?;
+    {
+        let scoped = provider.starts_with("agentgrid-");
+        let base_url = if scoped {
+            std::env::var("AGENTGRID_DSH_BASE_URL")
+        } else {
+            std::env::var("OPENAI_BASE_URL")
+                .or_else(|_| std::env::var("DEEPSEEK_BASE_URL"))
+                .or_else(|_| std::env::var("ANTHROPIC_BASE_URL"))
+        }
+        .map_err(|_| format!("missing endpoint for model route {provider}"))?;
+        let api_key_env = if scoped {
+            "AGENTGRID_CATALOG_API_KEY"
+        } else if std::env::var_os("OPENAI_API_KEY").is_some() {
+            "OPENAI_API_KEY"
+        } else if std::env::var_os("DEEPSEEK_API_KEY").is_some() {
+            "DEEPSEEK_API_KEY"
+        } else {
+            "ANTHROPIC_API_KEY"
+        };
         let mut provider_config = json!({
-            "apiKeyEnv":"AGENTGRID_CATALOG_API_KEY",
+            "apiKeyEnv":api_key_env,
             "api":"openai-completions",
             "baseURL":base_url,
             "models":[{"id":model_id}]

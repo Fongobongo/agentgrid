@@ -1,7 +1,7 @@
 //! Node daemon configuration: env parsing, defaults, adapter specs.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::outbox::CompletionOutbox;
@@ -490,6 +490,80 @@ fn parse_env_pairs(env: &str) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// Adapter setup credentials are persisted separately from the enrollment
+/// env file. Reload that managed file at daemon startup so a normal restart
+/// does not silently drop provider keys that setup had already installed.
+fn parse_persisted_adapter_env(data_dir: &Path) -> Vec<(String, String)> {
+    let path = data_dir.join("adapter-setup.env");
+    let Ok(metadata) = std::fs::metadata(&path) else {
+        return Vec::new();
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            tracing::warn!(path = %path.display(), "ignoring adapter setup env with loose permissions");
+            return Vec::new();
+        }
+    }
+    let Ok(contents) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    contents
+        .lines()
+        .filter_map(|line| {
+            let (key, raw) = line.split_once('=')?;
+            let valid_key = !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if !valid_key {
+                return None;
+            }
+            parse_shell_env_value(raw).map(|value| (key.to_string(), value))
+        })
+        .collect()
+}
+
+/// Decode the restricted shell quoting emitted by setup_adapters::shell_quote
+/// without sourcing or executing the credential file.
+fn parse_shell_env_value(raw: &str) -> Option<String> {
+    let mut value = String::new();
+    let mut single_quoted = false;
+    let mut escaped = false;
+    for ch in raw.chars() {
+        if escaped {
+            value.push(ch);
+            escaped = false;
+        } else if ch == '\\' && !single_quoted {
+            escaped = true;
+        } else if ch == '\'' {
+            single_quoted = !single_quoted;
+        } else if ch.is_whitespace() && !single_quoted {
+            return None;
+        } else {
+            value.push(ch);
+        }
+    }
+    if escaped || single_quoted {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn adapter_env_from_config(data_dir: &Path) -> Vec<(String, String)> {
+    let mut saved = parse_persisted_adapter_env(data_dir);
+    for (key, value) in parse_env_pairs("AGENTGRID_ADAPTER_ENV") {
+        if let Some(existing) = saved.iter_mut().find(|(k, _)| k == &key) {
+            existing.1 = value;
+        } else {
+            saved.push((key, value));
+        }
+    }
+    saved
+}
+
 /// Pure, so it can be tested without racing other tests over the process env.
 fn split_env_pairs(raw: &str) -> Vec<(String, String)> {
     raw.split([' ', ',', '\n'])
@@ -659,7 +733,7 @@ pub fn config_from_env() -> anyhow::Result<Config> {
         env_file: std::env::var("AGENTGRID_ENV_FILE").ok().map(PathBuf::from),
         repository_root: runtime.node.repository_root.clone(),
         secrets: split_csv("AGENTGRID_SECRETS", ""),
-        adapter_env: parse_env_pairs("AGENTGRID_ADAPTER_ENV"),
+        adapter_env: adapter_env_from_config(&data_dir),
         gateway_env: parse_gateway_env("AGENTGRID_ADAPTER_ENV"),
         exchange_env: parse_exchange_env("AGENTGRID_ADAPTER_ENV"),
         sandbox: sandbox::SandboxKind::from_env(),
