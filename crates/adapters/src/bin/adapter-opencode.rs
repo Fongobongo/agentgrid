@@ -198,6 +198,13 @@ fn main() {
     );
 
     let mut cmd = Command::new(&bin);
+    // Per-attempt provider/model settings live in the environment. The
+    // default OpenCode client may hand the run to a long-lived server that
+    // started without those settings. An isolated server reads this attempt's
+    // OPENCODE_CONFIG_CONTENT and exits with the CLI.
+    if std::env::var_os("OPENCODE_CONFIG_CONTENT").is_some() {
+        cmd.arg("--standalone");
+    }
     cmd.arg("run").arg("--format").arg("json");
     if let Some(m) = model {
         cmd.arg("--model").arg(m);
