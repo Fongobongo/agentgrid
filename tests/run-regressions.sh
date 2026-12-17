@@ -30,6 +30,8 @@ run test --locked -p agentgrid-control-plane --lib project_chat_tests
 run test --locked -p agentgrid-control-plane --lib project_prompt_reaches_the_assignment_and_can_be_cleared
 run test --locked -p agentgrid-control-plane --lib project_models_fall_back_to_the_front_model
 run test --locked -p agentgrid-gateway chat_id_resolves_index_uuid_and_prefix
+echo "== input gate verdicts (sufficient / search / need info) =="
+run test --locked -p agentgrid-common front_gate_verdicts
 echo "== per-role fallback chains rotate a failed task to the next model =="
 run test --locked -p agentgrid-control-plane --lib fallback_tests
 run test --locked -p agentgrid-gateway chat_reply_ignores_model_fallback_audit_notes

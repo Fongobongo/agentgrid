@@ -1059,6 +1059,32 @@ steps:
     }
 
     #[test]
+    fn front_gate_verdicts_are_machine_readable() {
+        use super::{assembly_front_gate_prompt, parse_front_verdict, FrontVerdict};
+        assert!(assembly_front_gate_prompt("build x").contains("NEED_INFO"));
+        assert_eq!(
+            parse_front_verdict("SUFFICIENT: build x, tests must pass"),
+            FrontVerdict::Sufficient("build x, tests must pass".into())
+        );
+        assert_eq!(
+            parse_front_verdict("SEARCH_CODE: where is auth handled"),
+            FrontVerdict::SearchCode("where is auth handled".into())
+        );
+        assert_eq!(
+            parse_front_verdict("SEARCH_WEB: current rust version"),
+            FrontVerdict::SearchWeb("current rust version".into())
+        );
+        assert_eq!(
+            parse_front_verdict("NEED_INFO: which database?"),
+            FrontVerdict::NeedInfo("which database?".into())
+        );
+        // A model that ignores the protocol must not wedge the pipeline.
+        assert!(matches!(
+            parse_front_verdict("Just do it"),
+            FrontVerdict::Sufficient(_)
+        ));
+    }
+
     fn front_and_verifier_prompts_carry_the_goal() {
         assert!(assembly_front_prompt("build a blog").contains("build a blog"));
         let v = assembly_verifier_prompt("build a blog");
@@ -1430,6 +1456,65 @@ pub fn assembly_front_prompt(goal: &str) -> String {
          precisely, list acceptance criteria and constraints, and name the \
          parts that can be built in parallel. Do not implement anything and \
          do not emit a plan. Request: {goal}"
+    )
+}
+
+/// Prompt for the input/front gate. It decides whether the request is
+/// self-contained enough for the brain, or whether it must first gather more
+/// context (code/web) or ask the user. The verdict is machine-readable.
+pub fn assembly_front_gate_prompt(goal: &str) -> String {
+    format!(
+        "You are the input agent for an automated build pipeline. Decide if the \
+         request below contains enough information for a planning agent to act \
+         without guessing. Reply with EXACTLY one first line, then details:\n\
+         SUFFICIENT: <self-contained brief, acceptance criteria, constraints>\n\
+         SEARCH_CODE: <what to look up in the repository>\n\
+         SEARCH_WEB: <what to look up on the web>\n\
+         NEED_INFO: <one precise question for the user>\n\
+         Use SEARCH_* only when the missing fact can be found there; use \
+         NEED_INFO when only the user can supply it. Never write code or a plan.\n\
+         Request: {goal}"
+    )
+}
+
+/// A parsed verdict from the front gate. Unknown/unmarked replies are treated
+/// as sufficient so a chatty model cannot wedge the pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FrontVerdict {
+    Sufficient(String),
+    SearchCode(String),
+    SearchWeb(String),
+    NeedInfo(String),
+}
+
+pub fn parse_front_verdict(text: &str) -> FrontVerdict {
+    let trimmed = text.trim();
+    let (tag, rest) = match trimmed.split_once(':') {
+        Some((a, b)) => (a.trim().to_ascii_uppercase(), b.trim()),
+        None => return FrontVerdict::Sufficient(trimmed.to_string()),
+    };
+    let body = if rest.is_empty() { trimmed } else { rest };
+    match tag.as_str() {
+        "SUFFICIENT" => FrontVerdict::Sufficient(body.to_string()),
+        "SEARCH_CODE" => FrontVerdict::SearchCode(body.to_string()),
+        "SEARCH_WEB" => FrontVerdict::SearchWeb(body.to_string()),
+        "NEED_INFO" => FrontVerdict::NeedInfo(body.to_string()),
+        _ => FrontVerdict::Sufficient(trimmed.to_string()),
+    }
+}
+
+pub fn assembly_code_search_prompt(query: &str) -> String {
+    format!(
+        "Search the repository for information needed by a planning agent. \
+         Do not modify files. Report concrete file paths, symbols and short \
+         excerpts with a compact conclusion.\nNeed: {query}"
+    )
+}
+
+pub fn assembly_web_search_prompt(query: &str) -> String {
+    format!(
+        "Use your available web/search tools to research the following, then \
+         report a short factual summary with sources. Do not modify files.\nNeed: {query}"
     )
 }
 

@@ -27,7 +27,10 @@ use std::{collections::HashMap, path::PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use agentgrid_common::CreateTaskRequest;
+use agentgrid_common::{
+    assembly_code_search_prompt, assembly_front_gate_prompt, assembly_web_search_prompt,
+    model_env_key, parse_front_verdict, CreateTaskRequest, FrontVerdict, OpencodeOverride,
+};
 use base64::Engine as _;
 use anyhow::{bail, Result};
 
@@ -801,6 +804,40 @@ impl ControlPlane {
         Ok(())
     }
 
+    /// One short-lived agent task used by the input gate (sufficiency check or
+    /// additional code/web research). It never sees the whole assembly.
+    async fn gate_task(
+        &self,
+        prompt: &str,
+        adapter: &str,
+        model: Option<&str>,
+        repo: &str,
+    ) -> Result<String> {
+        let mut req = CreateTaskRequest::new(prompt.to_string(), repo.to_string(), adapter.to_string());
+        req.fallback_role = Some("front".into());
+        if let Some(model) = model {
+            if adapter.starts_with("opencode") {
+                req.opencode_override = Some(OpencodeOverride {
+                    model: Some(model.to_string()),
+                    small_model: None,
+                    config: None,
+                });
+            } else {
+                req.adapter_env_overrides
+                    .insert(model_env_key(adapter).to_string(), model.to_string());
+            }
+        }
+        let r = self.post("/v1/tasks").json(&req).send().await?;
+        if !r.status().is_success() {
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            anyhow::bail!("gate task failed ({status}): {body}");
+        }
+        let v: serde_json::Value = r.json().await.unwrap_or_default();
+        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
+        self.await_task_answer(id, None).await
+    }
+
     /// Project chat: brain plans, executors implement. Models are resolved by
     /// the CP (project binding → role selection → front model).
     async fn project_chat(&self, cid: &str, text: &str) -> Result<String> {
@@ -836,10 +873,60 @@ impl ControlPlane {
         let front = model_of(effective.get("front").and_then(|v| v.as_i64()));
         let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
 
+        // Input gate: decide if the brief is complete. Missing context is
+        // gathered by helper agents (code/web); facts only the user has are
+        // asked back in chat, and the next turn re-runs the gate with the
+        // answer already in the conversation history.
+        let front_model = front.clone();
+        let mut enriched = goal.clone();
+        for _round in 0..3 {
+            let verdict = self
+                .gate_task(
+                    &assembly_front_gate_prompt(&enriched),
+                    &adapter,
+                    front_model.as_deref(),
+                    repo,
+                )
+                .await?;
+            match parse_front_verdict(&verdict) {
+                FrontVerdict::NeedInfo(q) => {
+                    let question = format!("Need more info before planning: {q}");
+                    let _ = self.append_assistant(cid, &question).await;
+                    return Ok(question);
+                }
+                FrontVerdict::Sufficient(brief) => {
+                    enriched = brief;
+                    break;
+                }
+                FrontVerdict::SearchCode(q) => {
+                    let found = self
+                        .gate_task(
+                            &assembly_code_search_prompt(&q),
+                            &adapter,
+                            front_model.as_deref(),
+                            repo,
+                        )
+                        .await?;
+                    enriched.push_str(&format!("\n\ncode research ({q}):\n{found}\n"));
+                }
+                FrontVerdict::SearchWeb(q) => {
+                    let found = self
+                        .gate_task(
+                            &assembly_web_search_prompt(&q),
+                            &adapter,
+                            front_model.as_deref(),
+                            repo,
+                        )
+                        .await?;
+                    enriched.push_str(&format!("\n\nweb research ({q}):\n{found}\n"));
+                }
+            }
+        }
+
         let r = self
             .post("/v1/assembly")
             .json(&serde_json::json!({
-                "goal": goal,
+                "goal": enriched,
                 "repository": repo,
                 "adapter": adapter,
                 "front_model": front,
