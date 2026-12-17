@@ -840,6 +840,7 @@ fn start_background(state: Arc<AppState>) {
                             available = s.available,
                             retired = s.retired,
                             discovered = s.discovered,
+                            promoted = s.promoted,
                             failed = s.failed,
                             "free model check complete"
                         ),

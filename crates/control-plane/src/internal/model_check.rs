@@ -3,7 +3,9 @@
 //! `GET {base_url}/models` answers "is this model still offered?"; a
 //! successful answer without the model retires it with a reason and a date.
 //! Transport/HTTP failures are recorded but never retire (an outage is not a
-//! removal), and previously unseen upstream models enter a review queue.
+//! removal). Unverified models enter a review queue except explicit `:free`
+//! variants, which are promoted to the free catalog and individually probed
+//! before Telegram can select them.
 //!
 //! `probe_catalog` additionally sends a tiny `chat/completions` request to
 //! prove the model actually answers. The daily job can enable this for the
@@ -19,7 +21,10 @@ use anyhow::Result;
 use futures_util::StreamExt;
 use serde::Serialize;
 
-use crate::{store::model_catalog::CatalogEntry, AppState};
+use crate::{
+    store::model_catalog::{CatalogEntry, CatalogEntryPatch},
+    AppState,
+};
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct CheckSummary {
@@ -27,6 +32,7 @@ pub struct CheckSummary {
     pub available: i64,
     pub retired: i64,
     pub discovered: i64,
+    pub promoted: i64,
     pub failed: i64,
     pub probed: i64,
     pub probe_ok: i64,
@@ -95,6 +101,15 @@ fn model_ids(value: &serde_json::Value) -> HashSet<String> {
             .collect()
     })
     .unwrap_or_default()
+}
+
+/// A `:free` suffix explicitly identifies a no-cost variant. Other entries
+/// returned by provider `/models` endpoints can be paid, so only promote
+/// these variants automatically into AgentGrid's free-model catalog.
+fn is_auto_promotable_free(provider: &str, model: &str) -> bool {
+    !provider.eq_ignore_ascii_case("a6api")
+        && (model.eq_ignore_ascii_case("openrouter/free")
+            || model.to_ascii_lowercase().ends_with(":free"))
 }
 
 fn token_for(state: &AppState, entry: &CatalogEntry) -> String {
@@ -210,6 +225,7 @@ pub async fn check_models(state: &Arc<AppState>, options: CheckOptions) -> Resul
     let http = client()?;
     let now = chrono::Utc::now().format("%Y-%m-%d").to_string();
     let mut to_probe: Vec<CatalogEntry> = Vec::new();
+    let mut free_discoveries: HashSet<(String, String)> = HashSet::new();
 
     for (_, (provider, base_url, token, group)) in groups {
         summary.checked += group.len() as i64;
@@ -253,6 +269,11 @@ pub async fn check_models(state: &Arc<AppState>, options: CheckOptions) -> Resul
         }
 
         let catalog_ids: HashSet<String> = group.iter().map(|e| e.model.clone()).collect();
+        for id in &available_ids {
+            if is_auto_promotable_free(&provider, id) {
+                free_discoveries.insert((provider.clone(), id.clone()));
+            }
+        }
         for entry in &group {
             let present = available_ids.contains(&entry.model)
                 || available_ids
@@ -297,6 +318,52 @@ pub async fn check_models(state: &Arc<AppState>, options: CheckOptions) -> Resul
                 .await?
             {
                 summary.discovered += 1;
+            }
+        }
+    }
+
+    // Automatically promote advertised free variants, including previously
+    // discovered entries, then probe them below. Paid and otherwise ambiguous
+    // discoveries stay in the review queue. This makes daily discovery update
+    // the CP catalog without exposing unverified models to Telegram's picker.
+    if options.free {
+        let discovered = state.store.list_discovered().await?;
+        let catalog = state.store.list_model_catalog().await?;
+        for item in discovered {
+            if !free_discoveries.contains(&(item.provider.clone(), item.model_id.clone()))
+                || !is_auto_promotable_free(&item.provider, &item.model_id)
+            {
+                continue;
+            }
+            if catalog.iter().any(|entry| {
+                entry.provider.eq_ignore_ascii_case(&item.provider)
+                    && entry.model.eq_ignore_ascii_case(&item.model_id)
+            }) {
+                state.store.delete_discovered(item.id).await?;
+                continue;
+            }
+            let id = state
+                .store
+                .upsert_model_catalog(
+                    None,
+                    CatalogEntryPatch {
+                        tier: Some("free".into()),
+                        provider: Some(item.provider.clone()),
+                        base_url: Some(item.base_url.clone()),
+                        // Discovery tokens already use the catalog's AEAD.
+                        token: Some(item.token.clone()),
+                        model: Some(item.model_id.clone()),
+                        label: Some(format!("{} (free)", item.model_id)),
+                        enabled: Some(true),
+                    },
+                )
+                .await?;
+            state.store.delete_discovered(item.id).await?;
+            summary.promoted += 1;
+            if options.probe {
+                if let Some(entry) = state.store.model_catalog_entry(id).await? {
+                    to_probe.push(entry);
+                }
             }
         }
     }
