@@ -11,18 +11,56 @@ use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 
-/// Agent subprocesses get a cleared env (no daemon secrets). The PATH must
-/// still contain the toolchains the project needs — e.g. a tester running
-/// `cargo test` — even when the daemon was launched from a minimal shell.
-fn child_path(daemon_path: &str, home: &str) -> String {
-    let mut dirs: Vec<String> = daemon_path.split(':').filter(|p| !p.is_empty()).map(String::from).collect();
-    let mut candidates = Vec::new();
+/// Toolchain bin directories installed under a user's home or system paths.
+/// The daemon may be started from a minimal shell, so these are not in its
+/// PATH even though the languages are installed on the node.
+fn toolchain_dirs(home: &str) -> Vec<String> {
+    let mut out = Vec::new();
     if !home.is_empty() {
-        candidates.push(format!("{home}/.cargo/bin"));
+        for dir in [
+            format!("{home}/.cargo/bin"),
+            format!("{home}/.local/bin"),
+            format!("{home}/.pyenv/shims"),
+            format!("{home}/.rbenv/shims"),
+            format!("{home}/go/bin"),
+            format!("{home}/.volta/bin"),
+            format!("{home}/.local/share/mise/shims"),
+        ] {
+            if Path::new(&dir).is_dir() {
+                out.push(dir);
+            }
+        }
+        let mut nvm: Vec<String> = std::fs::read_dir(Path::new(home).join(".nvm/versions/node"))
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.path().join("bin"))
+                    .filter(|p| p.is_dir())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        nvm.sort();
+        out.extend(nvm);
     }
-    candidates.push("/usr/local/cargo/bin".into());
-    for dir in candidates {
-        if Path::new(&dir).is_dir() && !dirs.iter().any(|d| d == &dir) {
+    for dir in ["/usr/local/cargo/bin", "/usr/local/go/bin"] {
+        if Path::new(dir).is_dir() {
+            out.push(dir.to_string());
+        }
+    }
+    out
+}
+
+/// Agent subprocesses get a cleared env (no daemon secrets). Keep the daemon
+/// PATH and add the language toolchains installed on the node, so a tester can
+/// run `cargo`, `node`, `python`, `go`, etc. in any project.
+fn child_path(daemon_path: &str, home: &str) -> String {
+    let mut dirs: Vec<String> = daemon_path
+        .split(':')
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+        .collect();
+    for dir in toolchain_dirs(home) {
+        if !dirs.iter().any(|d| d == &dir) {
             dirs.push(dir);
         }
     }
@@ -220,14 +258,22 @@ mod tests {
                 .as_nanos()
         ));
         let cargo_bin = home.join(".cargo/bin");
-        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let local_bin = home.join(".local/bin");
+        let nvm_bin = home.join(".nvm/versions/node/v22.0.0/bin");
+        for dir in [&cargo_bin, &local_bin, &nvm_bin] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
         let home_s = home.to_string_lossy().to_string();
         let cargo_s = cargo_bin.to_string_lossy().to_string();
+        let local_s = local_bin.to_string_lossy().to_string();
+        let nvm_s = nvm_bin.to_string_lossy().to_string();
 
         let base = "/usr/bin:/bin";
         let got = child_path(base, &home_s);
         assert!(got.starts_with(base), "daemon PATH must be preserved");
         assert!(got.contains(&cargo_s), "cargo bin must be visible to agents");
+        assert!(got.contains(&local_s), "python/user scripts must be visible");
+        assert!(got.contains(&nvm_s), "node toolchain must be visible");
         // No duplicate when the daemon already has it.
         let with = format!("{base}:{cargo_s}");
         assert_eq!(child_path(&with, &home_s).matches(&cargo_s).count(), 1);
