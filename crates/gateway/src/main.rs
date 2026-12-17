@@ -2719,9 +2719,22 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value) -> Stri
         let role = s.get("role").and_then(|v| v.as_str()).unwrap_or("-");
         let verdict = s.get("verdict").and_then(|v| v.as_str()).unwrap_or("-");
         out.push_str(&format!("- {sid} [{role}] {verdict}\n"));
+        if let Some(result) = s
+            .get("result")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+        {
+            let result: String = result.chars().take(1200).collect();
+            out.push_str(&format!("  Ответ {role}:\n{result}\n"));
+        }
     }
     if steps.len() > 20 {
         out.push_str(&format!("... ({} more)\n", steps.len() - 20));
+    }
+    // Keep the response within Telegram's 4096-character sendMessage limit.
+    if out.chars().count() > 3800 {
+        out = out.chars().take(3790).collect();
+        out.push_str("\n… ответ сокращён");
     }
     out
 }
