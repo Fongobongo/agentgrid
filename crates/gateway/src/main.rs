@@ -555,7 +555,12 @@ impl ControlPlane {
     /// One-button assembly: goal in, architect-planned multi-host build out.
     /// Auto-approved (the gateway allowlist is trusted operators); merge-only
     /// (no GitHub publish from chat — use `ag assemble` for that).
-    async fn assemble(&self, adapter: &str, goal: &str) -> Result<String> {
+    async fn assemble(
+        &self,
+        adapter: &str,
+        goal: &str,
+        progress: Option<&(Arc<reqwest::Client>, String, i64)>,
+    ) -> Result<String> {
         let r = self
             .post("/v1/assembly")
             .json(&serde_json::json!({
@@ -579,15 +584,20 @@ impl ControlPlane {
             .and_then(|x| x.as_str())
             .unwrap_or("?")
             .to_string();
-        let answer = self.await_run_answer(&id).await?;
+        let answer = self.await_run_answer(&id, progress).await?;
         Ok(answer)
     }
     /// Poll a workflow run until terminal (or timeout), returning a compact
     /// step-verdict summary. Mirrors `await_task_answer` for runs.
-    async fn await_run_answer(&self, run_id: &str) -> Result<String> {
+    async fn await_run_answer(
+        &self,
+        run_id: &str,
+        progress: Option<&(Arc<reqwest::Client>, String, i64)>,
+    ) -> Result<String> {
         // Assembly runs outlive single tasks (architect → workers → merge);
         // the dispatch spawn owns this wait, not the bot loop.
         let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+        let mut announced_steps = std::collections::HashSet::new();
         loop {
             let run = self
                 .get(&format!("/v1/workflow-runs/{}", enc(run_id)))
@@ -602,14 +612,54 @@ impl ControlPlane {
                 .and_then(|v| v.get("status"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            let proj = self
+                .get(&format!("/v1/workflow-runs/{}/projection", enc(run_id)))
+                .send()
+                .await?
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_or_default();
+            if let (Some((client, url, chat_id)), Some(steps)) =
+                (progress, proj.get("steps").and_then(|v| v.as_array()))
+            {
+                for step in steps {
+                    let Some(result) = step
+                        .get("result")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    else {
+                        continue;
+                    };
+                    let step_id = step.get("step_id").and_then(|v| v.as_str()).unwrap_or("?");
+                    if !announced_steps.insert(step_id.to_string()) {
+                        continue;
+                    }
+                    let role = step.get("role").and_then(|v| v.as_str()).unwrap_or("agent");
+                    let mut message = format!("assembly {run_id} · {step_id} [{role}]\n{result}");
+                    if message.chars().count() > 3800 {
+                        message = message.chars().take(3790).collect();
+                        message.push_str("\n… ответ сокращён");
+                    }
+                    let _ = client
+                        .post(url)
+                        .json(&serde_json::json!({"chat_id": chat_id, "text": message}))
+                        .send()
+                        .await;
+                }
+            }
             if matches!(st, "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready") {
-                let proj = self
-                    .get(&format!("/v1/workflow-runs/{}/projection", enc(run_id)))
-                    .send()
-                    .await?
-                    .json::<serde_json::Value>()
-                    .await
-                    .unwrap_or_default();
+                let mut proj = proj;
+                if let Some(steps) = proj.get_mut("steps").and_then(|v| v.as_array_mut()) {
+                    for step in steps {
+                        if step
+                            .get("step_id")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|id| announced_steps.contains(id))
+                        {
+                            step["result"] = serde_json::Value::Null;
+                        }
+                    }
+                }
                 return Ok(fmt_run_summary(run_id, st, &proj));
             }
             if std::time::Instant::now() > deadline {
@@ -1017,7 +1067,7 @@ impl ControlPlane {
             .and_then(|x| x.as_str())
             .unwrap_or("?")
             .to_string();
-        let answer = self.await_run_answer(&run_id).await?;
+        let answer = self.await_run_answer(&run_id, None).await?;
         let _ = self.append_assistant(cid, &answer).await;
         Ok(answer)
     }
@@ -2554,7 +2604,7 @@ async fn dispatch(
             let goal: String = parts.collect::<Vec<_>>().join(" ");
             match adapter {
                 Some(adapter) if !goal.is_empty() => ctl
-                    .assemble(adapter, &goal)
+                    .assemble(adapter, &goal, progress)
                     .await
                     .unwrap_or_else(|e| e.to_string()),
                 _ => "usage: /assemble <adapter> <goal...>".into(),
