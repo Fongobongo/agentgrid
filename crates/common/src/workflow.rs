@@ -1466,20 +1466,29 @@ pub fn assembly_front_prompt(goal: &str) -> String {
     )
 }
 
-/// Prompt for the input/front gate. It decides whether the request is
-/// self-contained enough for the brain, or whether it must first gather more
-/// context (code/web) or ask the user. The verdict is machine-readable.
+/// Prompt for the front model. It answers requests that need no project work;
+/// only build/change requests continue to assembly, while repository/web facts
+/// are researched first and genuinely incomplete requests are clarified.
 pub fn assembly_front_gate_prompt(goal: &str) -> String {
     format!(
-        "You are the input agent for an automated build pipeline. Decide if the \
-         request below contains enough information for a planning agent to act \
-         without guessing. Reply with EXACTLY one first line, then details:\n\
-         SUFFICIENT: <self-contained brief, acceptance criteria, constraints>\n\
+        "You are the front assistant for a project chat. First decide whether \
+         the latest user request can be answered directly from the conversation \
+         without inspecting or changing the repository, using web research, or \
+         planning implementation work. Greetings, thanks, ordinary questions, \
+         and simple explanations should be answered directly. For a direct \
+         answer, reply with EXACTLY one first line:\n\
+         ANSWER: <concise natural-language answer>\n\
+         If the user asks for repository facts, reply with:\n\
          SEARCH_CODE: <what to look up in the repository>\n\
+         If current external facts are needed, reply with:\n\
          SEARCH_WEB: <what to look up on the web>\n\
+         If the user asks to build, change, or investigate the project, reply \
+         with one of these machine-readable verdicts:\n\
+         SUFFICIENT: <self-contained brief, acceptance criteria, constraints>\n\
          NEED_INFO: <one precise question for the user>\n\
-         Use SEARCH_* only when the missing fact can be found there; use \
-         NEED_INFO when only the user can supply it. Never write code or a plan.\n\
+         Do not send direct-answer requests to planning. Use NEED_INFO only \
+         when a project task cannot proceed without a detail only the user can \
+         provide. Never write code or a plan in this gate response.\n\
          Request: {goal}"
     )
 }
@@ -1488,6 +1497,7 @@ pub fn assembly_front_gate_prompt(goal: &str) -> String {
 /// as sufficient so a chatty model cannot wedge the pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrontVerdict {
+    Answer(String),
     Sufficient(String),
     SearchCode(String),
     SearchWeb(String),
@@ -1502,6 +1512,7 @@ pub fn parse_front_verdict(text: &str) -> FrontVerdict {
     };
     let body = if rest.is_empty() { trimmed } else { rest };
     match tag.as_str() {
+        "ANSWER" => FrontVerdict::Answer(body.to_string()),
         "SUFFICIENT" => FrontVerdict::Sufficient(body.to_string()),
         "SEARCH_CODE" => FrontVerdict::SearchCode(body.to_string()),
         "SEARCH_WEB" => FrontVerdict::SearchWeb(body.to_string()),

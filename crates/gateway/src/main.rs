@@ -932,6 +932,11 @@ impl ControlPlane {
                 )
                 .await?;
             match parse_front_verdict(&verdict) {
+                FrontVerdict::Answer(answer) => {
+                    let answer = answer.trim().to_string();
+                    let _ = self.append_assistant(cid, &answer).await;
+                    return Ok(answer);
+                }
                 FrontVerdict::NeedInfo(q) => {
                     let question = format!("Need more info before planning: {q}");
                     let _ = self.append_assistant(cid, &question).await;
