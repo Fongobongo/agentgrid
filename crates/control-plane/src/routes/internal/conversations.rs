@@ -26,6 +26,12 @@ pub async fn set_conversation_model(
     Path(id): Path<String>,
     Json(req): Json<ConversationModelRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    let conv = state
+        .store
+        .get_conversation(&id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
     if let Some(catalog_id) = req.catalog_id {
         let usable = state
             .store
@@ -50,10 +56,12 @@ pub async fn set_conversation_model(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
-    Ok(Json(serde_json::json!({"id": id, "catalog_id": req.catalog_id})))
+    Ok(Json(serde_json::json!({
+        "id": id, "catalog_id": req.catalog_id, "adapter": conv.adapter
+    })))
 }
 
-use crate::AppState;
+use crate::{store::model_catalog::CatalogEntry, AppState};
 
 /// `GET /v1/conversations/chat/{chat_id}` — the session a Telegram chat is
 /// currently continuing (survives gateway restarts).
@@ -167,7 +175,9 @@ pub async fn create_conversation(
         Ok(c) => {
             if let Some(id) = req.catalog_id {
                 if let Err(e) = state.store.set_conversation_catalog(&c.id, id).await {
-                    tracing::warn!("bind conversation model failed: {e}");
+                    tracing::error!("bind conversation model failed: {e}");
+                    let _ = state.store.delete_conversation(&c.id).await;
+                    return (StatusCode::INTERNAL_SERVER_ERROR, Json(c));
                 }
             }
             (StatusCode::CREATED, Json(c))
@@ -219,6 +229,43 @@ fn compose_conversation_prompt(messages: &[ConversationMessage], new_user: &str)
     s
 }
 
+/// Keep credentials out of the task. The node only exposes the key for
+/// the exact provider configuration selected on this attempt.
+async fn prepare_chat_key(state: &AppState, entry: &CatalogEntry) -> anyhow::Result<bool> {
+    if entry.token.is_empty() || entry.base_url.is_empty() {
+        return Ok(false);
+    }
+    let scope = entry
+        .opencode_chat_override()
+        .catalog_scope()
+        .ok_or_else(|| anyhow::anyhow!("missing catalog route"))?;
+    let token = crate::telegram_secret::open_catalog(&state.jwt_secret, &entry.token)?;
+    state.store.ensure_catalog_key(&scope, &token).await
+}
+
+async fn prepare_chat_provider(state: &AppState, entry: &CatalogEntry) -> anyhow::Result<()> {
+    let mut changed = prepare_chat_key(state, entry).await?;
+    // Retries rotate inside the scheduler transaction, so provision the
+    // configured alternatives before the task becomes eligible.
+    for id in state.store.role_fallbacks("front").await? {
+        if id == entry.id {
+            continue;
+        }
+        if let Some(other) = state.store.model_catalog_entry(id).await? {
+            if other.enabled && other.probe_status == "ok" {
+                match prepare_chat_key(state, &other).await {
+                    Ok(updated) => changed |= updated,
+                    Err(e) => tracing::warn!(id, "cannot prepare chat fallback: {e}"),
+                }
+            }
+        }
+    }
+    if changed {
+        state.ws_registry.push_adapter_env(&state.store).await;
+    }
+    Ok(())
+}
+
 /// Append a user message and create a task carrying the composed conversation
 /// prompt. The task is assigned by the scheduler to any node serving
 /// `adapter`+`repository`. Returns the task id so the gateway can stream the
@@ -263,13 +310,31 @@ pub async fn append_conversation_message(
         ..CreateTaskRequest::new(prompt, conv.repository.clone(), conv.adapter.clone())
     };
     // A Telegram/UI-chosen catalog model wins over the global worker default.
-    if let Ok(Some(catalog_id)) = state.store.conversation_catalog(&id).await {
-        if let Ok(Some(entry)) = state.store.model_catalog_entry(catalog_id).await {
-            if entry.probe_status == "ok" && entry.enabled {
-                if let Err(e) = state.store.apply_catalog_entry(&entry, &mut task_req).await {
-                    tracing::warn!("apply conversation model failed: {e}");
-                }
-            }
+    if let Some(catalog_id) = state
+        .store
+        .conversation_catalog(&id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        let entry = state
+            .store
+            .model_catalog_entry(catalog_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .filter(|e| e.tier == "free" && e.enabled && e.probe_status == "ok")
+            .ok_or(StatusCode::CONFLICT)?;
+        if agentgrid_common::is_opencode_adapter(&conv.adapter) && !entry.base_url.is_empty() {
+            prepare_chat_provider(&state, &entry).await.map_err(|e| {
+                tracing::error!("cannot prepare chat provider: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+            task_req.opencode_override = Some(entry.opencode_chat_override());
+        } else {
+            state
+                .store
+                .apply_catalog_entry(&entry, &mut task_req)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
     }
     // Audit X-C6: persist the user turn FIRST, then create the task, then

@@ -159,6 +159,13 @@ async fn drive_acp_session(
             container_env.push((e.key.clone(), e.value.clone()));
         }
     }
+    opencode_config::apply_override_env(
+        &assignment.adapter,
+        assignment.opencode_override.as_ref(),
+        &cfg.managed_adapter_env,
+        &mut container_env,
+    )
+    .await;
     // Stage 24: AgentRouter needs a RooCode-looking client; the base URL is
     // enough to detect it without leaking or storing extra credentials.
     let base_url = container_env

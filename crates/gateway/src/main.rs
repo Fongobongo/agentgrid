@@ -270,7 +270,19 @@ async fn run(args: RunArgs) -> Result<()> {
     let state = Arc::new(GatewayState::new(args.from_control_plane));
 
     let provider: Box<dyn ChatProvider> = if args.from_control_plane {
-        let cfg = ctl.gateway_config().await?;
+        // Autostart can spawn the gateway before the control plane binds its
+        // listener. Retry only connection failures, never auth/config errors.
+        let mut retries = 20;
+        let cfg = loop {
+            match ctl.gateway_config().await {
+                Ok(cfg) => break cfg,
+                Err(e) if retries > 0 && e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.is_connect()) => {
+                    retries -= 1;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if !cfg.enabled {
             bail!("Telegram integration is disabled in the control plane (enable it in the UI)");
         }
@@ -644,6 +656,7 @@ impl ControlPlane {
             .get(&format!("/v1/conversations/chat/{chat_id}"))
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?;
         Ok(v.get("conversation_id")
@@ -1240,13 +1253,16 @@ impl ControlPlane {
 
     /// Apply the `/model` choice to the chat that is already open, not only
     /// to conversations created later by `/new`.
-    async fn set_conversation_model(&self, id: &str, catalog_id: i64) -> Result<()> {
-        self.put(&format!("/v1/conversations/{}/model", enc(id)))
+    async fn set_conversation_model(&self, id: &str, catalog_id: i64) -> Result<String> {
+        let response: serde_json::Value = self
+            .put(&format!("/v1/conversations/{}/model", enc(id)))
             .json(&serde_json::json!({"catalog_id": catalog_id}))
             .send()
             .await?
-            .error_for_status()?;
-        Ok(())
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(response["adapter"].as_str().unwrap_or_default().into())
     }
 
     async fn new_project(&self, name: &str) -> Result<()> {
@@ -1361,6 +1377,11 @@ impl ControlPlane {
             .json(&serde_json::json!({"content": content}))
             .send()
             .await?;
+        if r.status() == reqwest::StatusCode::CONFLICT {
+            anyhow::bail!(
+                "selected chat model is unavailable; choose another with /models and /model <id>"
+            );
+        }
         if !r.status().is_success() {
             anyhow::bail!("append message failed ({})", r.status());
         }
@@ -1518,11 +1539,12 @@ fn model_set_reply(id: i64, provider: &str, model: &str, applied_to_current: boo
 }
 
 fn format_model_list(models: &[serde_json::Value]) -> String {
-    if models.is_empty() {
-        return "no probe-verified models in the catalog yet (run Check now first)".into();
+    let mut free = models.iter().filter(|m| m["tier"] == "free").peekable();
+    if free.peek().is_none() {
+        return "no probe-verified free models in the catalog yet (run Check now first)".into();
     }
     let mut out = String::from("probe-verified models:\n");
-    for m in models.iter().take(60) {
+    for m in free.take(60) {
         out.push_str(&format!(
             "  #{} {}/{} [{}]\n",
             m.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
@@ -1531,7 +1553,7 @@ fn format_model_list(models: &[serde_json::Value]) -> String {
             m.get("tier").and_then(|v| v.as_str()).unwrap_or("?"),
         ));
     }
-    out.push_str("use /model <id> to pick one for this chat, then /new [repo]");
+    out.push_str("use /model <id> to switch this chat or /new to start a new one");
     out
 }
 
@@ -1597,6 +1619,11 @@ async fn start_chat(
             }
         }
     };
+    if let Some(id) = chosen {
+        if !agentgrid_common::is_opencode_adapter(&adapter) {
+            ctl.activate_model(id).await?;
+        }
+    }
     let id = ctl
         .create_conversation(&adapter, repository, catalog_id)
         .await?;
@@ -2394,18 +2421,37 @@ async fn dispatch(
                         .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(wanted));
                     match found {
                         Some(m) => {
-                            let _ = ctl.activate_model(wanted).await;
-                            let current = conv.lock().unwrap().get(&chat_id).cloned();
-                            let applied = match current {
-                                Some(cid) => ctl.set_conversation_model(&cid, wanted).await.is_ok(),
-                                None => false,
+                            if m.get("tier").and_then(|v| v.as_str()) != Some("free") {
+                                return "only free models can be selected for chat".into();
+                            }
+                            // A slash command can be the first update after a restart.
+                            let cached = conv.lock().unwrap().get(&chat_id).cloned();
+                            let current = match cached {
+                                Some(cid) => Some(cid),
+                                None => match ctl.chat_conversation(chat_id).await {
+                                    Ok(cid) => cid,
+                                    Err(e) => return format!("cannot look up active chat: {e}"),
+                                },
                             };
+                            if let Some(cid) = &current {
+                                let adapter = match ctl.set_conversation_model(cid, wanted).await {
+                                    Ok(adapter) => adapter,
+                                    Err(e) => return format!("chat model switch failed: {e}"),
+                                };
+                                // OpenCode gets its scoped key on the next turn.
+                                if !agentgrid_common::is_opencode_adapter(&adapter) {
+                                    if let Err(e) = ctl.activate_model(wanted).await {
+                                        return format!("model #{wanted} credential activation failed: {e}");
+                                    }
+                                }
+                                conv.lock().unwrap().insert(chat_id, cid.clone());
+                            }
                             state.set_chat_model(chat_id, wanted);
                             model_set_reply(
                                 wanted,
                                 m.get("provider").and_then(|v| v.as_str()).unwrap_or("?"),
                                 m.get("model").and_then(|v| v.as_str()).unwrap_or("?"),
-                                applied,
+                                current.is_some(),
                             )
                         }
                         None => format!("model #{wanted} is not in the probe-verified catalog (/models)"),

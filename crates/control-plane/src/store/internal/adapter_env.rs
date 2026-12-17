@@ -59,6 +59,25 @@ pub fn fingerprint(value: &str) -> String {
 type ListRow = (i64, String, String, String, i64, Option<String>, String);
 
 impl Store {
+    /// Only reseal when the route is new or a node still needs a copy.
+    pub async fn ensure_catalog_key(&self, scope: &str, token: &str) -> Result<bool> {
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM adapter_env e WHERE e.adapter = ? \
+             AND e.key = 'AGENTGRID_CATALOG_API_KEY' AND e.node_id = '' AND e.fingerprint = ? \
+             AND NOT EXISTS(SELECT 1 FROM nodes n WHERE n.public_key IS NOT NULL AND NOT EXISTS(\
+             SELECT 1 FROM adapter_env_sealed s WHERE s.entry_id = e.id AND s.node_id = n.id)))",
+        )
+        .bind(scope)
+        .bind(fingerprint(token))
+        .fetch_one(&self.pool)
+        .await?;
+        if !current {
+            self.upsert_adapter_env(scope, "AGENTGRID_CATALOG_API_KEY", token, None)
+                .await?;
+        }
+        Ok(!current)
+    }
+
     /// Node ids with their announced public keys.
     async fn node_public_keys(&self) -> Result<BTreeMap<String, String>> {
         let rows: Vec<(String, String)> =

@@ -891,14 +891,13 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
         // node's on-disk profile and injected via OPENCODE_CONFIG_CONTENT
         // (env-only; the variable dies with the child process so it cannot
         // leak into later attempts on the same node).
-        if assignment.adapter == "opencode" || assignment.adapter.starts_with("opencode:") {
-            if let Some(merged) =
-                crate::opencode_config::build_override_env(assignment.opencode_override.as_ref())
-                    .await
-            {
-                spawn_env.push(("OPENCODE_CONFIG_CONTENT".to_string(), merged));
-            }
-        }
+        crate::opencode_config::apply_override_env(
+            &assignment.adapter,
+            assignment.opencode_override.as_ref(),
+            &cfg.managed_adapter_env,
+            &mut spawn_env,
+        )
+        .await;
         // Stage 23: ensure the project's language toolchains exist on this
         // node and put their shims first in the child PATH. A failed install
         // fails the attempt rather than running an agent without its tools.

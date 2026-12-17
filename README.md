@@ -435,12 +435,13 @@ one for a chat, and `/project new <name>` creates a fresh local git directory
 under `AGENTGRID_PROJECT_ROOT` and registers it. New conversations for a chat
 use that project, so all its work stays in one repository.
 
-Chat models come from the model catalog: only probe-verified entries are
-offered. The web UI's **Input / front model** selection is the default for new
-Telegram chats; in the chat, `/models` lists verified entries and
-`/model <catalog-id>` binds one to your chat for subsequent `/new [repo]`
-conversations. The chosen entry's model and base URL are attached to every
-turn's task.
+New Telegram chats use the web UI's **Input / front model** by default.
+`/models` lists verified free models. In a direct chat, `/model <catalog-id>`
+switches the next turn without clearing history. The active conversation keeps
+its choice across gateway restarts. The gateway also uses that choice for
+`/new` until it restarts. With `dsh` or `opencode`, each turn uses the catalog
+endpoint for both the main and small models. Project chats use the role
+settings under `/agents`.
 
 ### GitHub write-back (push + PR + issue comment)
 

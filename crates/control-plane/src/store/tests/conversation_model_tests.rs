@@ -4,20 +4,22 @@
 
 use super::*;
 
-use agentgrid_common::CreateTaskRequest;
+use crate::routes::conversations::{
+    append_conversation_message, set_conversation_model, ConversationModelRequest,
+};
+use agentgrid_common::AppendMessageRequest;
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+    Json,
+};
 
 #[tokio::test]
 async fn conversation_model_can_be_switched_and_cleared_live() {
-    std::env::set_var("AGENTGRID_DISK_CRITICAL_MB", "0");
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("ag-conv-model-{nanos}.db"));
-    let _ = std::fs::remove_file(&path);
-    let s = Store::open(path.to_str().unwrap()).await.unwrap();
+    let state = crate::AppState::open_temp_fresh().await.unwrap();
+    let s = &state.store;
 
-    let conv = s.create_conversation("dsh", "agentgrid").await.unwrap();
+    let conv = s.create_conversation("dsh", "").await.unwrap();
     assert_eq!(s.conversation_catalog(&conv.id).await.unwrap(), None);
 
     let catalog_id = s
@@ -42,21 +44,109 @@ async fn conversation_model_can_be_switched_and_cleared_live() {
         .await
         .unwrap();
 
-    s.set_conversation_catalog(&conv.id, catalog_id).await.unwrap();
+    let _ = set_conversation_model(
+        State(state.clone()),
+        Path(conv.id.clone()),
+        Json(ConversationModelRequest {
+            catalog_id: Some(catalog_id),
+        }),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         s.conversation_catalog(&conv.id).await.unwrap(),
         Some(catalog_id),
         "the live chat must see the new model immediately"
     );
 
-    // The next message of this conversation picks the entry up and applies it.
-    let entry = s.model_catalog_entry(catalog_id).await.unwrap().unwrap();
-    let mut req = CreateTaskRequest::new("continue", "agentgrid", "dsh");
-    s.apply_catalog_entry(&entry, &mut req).await.unwrap();
-    assert!(req
-        .adapter_env_overrides
-        .values()
-        .any(|v| v == "deepseek-v4.1-flash:free"));
+    let secondary = s
+        .upsert_model_catalog(
+            None,
+            crate::store::model_catalog::CatalogEntryPatch {
+                tier: Some("free".into()),
+                provider: Some("other".into()),
+                base_url: Some("https://other.example/v1".into()),
+                token: Some("other-token".into()),
+                model: Some("vendor/model:free".into()),
+                label: None,
+                enabled: Some(true),
+            },
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE model_catalog SET probe_status = 'ok' WHERE id = ?")
+        .bind(secondary)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    s.set_role_fallbacks("front", &[catalog_id, secondary])
+        .await
+        .unwrap();
+
+    // Exercise the real next turn, including task creation and worker defaults.
+    let send = || {
+        append_conversation_message(
+            State(state.clone()),
+            Path(conv.id.clone()),
+            Json(AppendMessageRequest {
+                role: "user".into(),
+                content: "Hi".into(),
+            }),
+        )
+    };
+    let (_, Json(reply)) = send().await.unwrap();
+    let task = s
+        .show_task(reply["task_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.adapter, "dsh");
+    assert!(!serde_json::to_string(&task).unwrap().contains("test-token"));
+    let route = task.opencode_override.unwrap();
+    let provider = format!("agentgrid-{catalog_id}");
+    let model = format!("{provider}/deepseek-v4.1-flash:free");
+    assert_eq!(route.model.as_deref(), Some(model.as_str()));
+    assert_eq!(route.small_model, route.model);
+    let config = &route.config.as_ref().unwrap()["provider"][&provider];
+    assert_eq!(config["options"]["baseURL"], "https://tokenharbor.ai/v1");
+    assert_eq!(
+        config["options"]["apiKey"],
+        "{env:AGENTGRID_CATALOG_API_KEY}"
+    );
+    assert!(config["models"]["deepseek-v4.1-flash:free"].is_object());
+    let scope = route.catalog_scope().unwrap();
+    assert!(!s.ensure_catalog_key(&scope, "test-token").await.unwrap());
+    let mut tx = s.write_txn().await.unwrap();
+    s.rotate_task_model(&task.id, &mut tx)
+        .await
+        .unwrap()
+        .unwrap();
+    tx.commit().await.unwrap();
+    let retry = s
+        .show_task(&task.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .opencode_override
+        .unwrap();
+    assert_eq!(
+        retry.model,
+        Some(format!("agentgrid-{secondary}/vendor/model:free"))
+    );
+    assert_eq!(retry.model, retry.small_model);
+    let next_scope = retry.catalog_scope().unwrap();
+    assert_ne!(scope, next_scope);
+    assert!(!s
+        .ensure_catalog_key(&next_scope, "other-token")
+        .await
+        .unwrap());
+
+    sqlx::query("UPDATE model_catalog SET enabled = 0 WHERE id = ?")
+        .bind(catalog_id)
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert_eq!(send().await.unwrap_err(), StatusCode::CONFLICT);
 
     s.clear_conversation_catalog(&conv.id).await.unwrap();
     assert_eq!(s.conversation_catalog(&conv.id).await.unwrap(), None);

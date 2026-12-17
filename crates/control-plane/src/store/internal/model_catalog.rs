@@ -37,6 +37,31 @@ pub struct CatalogEntry {
 }
 
 impl CatalogEntry {
+    /// OpenCode needs a registered provider, even for an OpenAI-compatible
+    /// endpoint. Keep the upstream model ID intact (it may contain slashes).
+    pub fn opencode_chat_override(&self) -> agentgrid_common::OpencodeOverride {
+        let provider = format!("agentgrid-{}", self.id);
+        let model = format!("{provider}/{}", self.model);
+        let mut options = serde_json::json!({"baseURL": self.base_url.trim_end_matches('/')});
+        if !self.token.is_empty() {
+            options["apiKey"] = serde_json::json!("{env:AGENTGRID_CATALOG_API_KEY}");
+        }
+        agentgrid_common::OpencodeOverride {
+            model: Some(model.clone()),
+            small_model: Some(model),
+            config: Some(serde_json::json!({
+                "provider": {
+                    (provider): {
+                        "npm": "@ai-sdk/openai-compatible",
+                        "name": self.provider,
+                        "options": options,
+                        "models": { (self.model.clone()): { "name": self.model } }
+                    }
+                }
+            })),
+        }
+    }
+
     pub fn public_view(&self, token: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "id": self.id,

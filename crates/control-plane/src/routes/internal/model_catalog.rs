@@ -273,6 +273,19 @@ pub async fn update_entry(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    // Drop the previous chat credential on rotation or changes to its
+    // endpoint. A newly verified route will be sealed on its first turn.
+    if let Some(scope) = old.opencode_chat_override().catalog_scope() {
+        if state
+            .store
+            .remove_adapter_env_by_key(&scope, "AGENTGRID_CATALOG_API_KEY")
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            > 0
+        {
+            state.ws_registry.push_adapter_env(&state.store).await;
+        }
+    }
     if old.provider != entry.provider {
         // Moving to another provider changes the env key the token rides on.
         let carried = plaintext.or_else(|| {
@@ -300,6 +313,16 @@ pub async fn delete_entry(
         return StatusCode::FORBIDDEN;
     }
     if let Ok(Some(entry)) = state.store.model_catalog_entry(id).await {
+        if let Some(scope) = entry.opencode_chat_override().catalog_scope() {
+            if state
+                .store
+                .remove_adapter_env_by_key(&scope, "AGENTGRID_CATALOG_API_KEY")
+                .await
+                .is_err()
+            {
+                return StatusCode::INTERNAL_SERVER_ERROR;
+            }
+        }
         let _ = state
             .store
             .remove_adapter_env_by_key("*", &entry.env_keys().0)

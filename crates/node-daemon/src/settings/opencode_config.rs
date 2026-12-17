@@ -265,6 +265,37 @@ fn oracle_flag_for_audit() -> &'static str {
     last_oracle().unwrap_or("unknown")
 }
 
+/// Both the wrapper (including adapter-dsh) and ACP must see the same route.
+pub async fn apply_override_env(
+    adapter: &str,
+    route: Option<&agentgrid_common::OpencodeOverride>,
+    managed: &Mutex<Vec<agentgrid_common::AdapterEnvEntry>>,
+    env: &mut Vec<(String, String)>,
+) {
+    if !agentgrid_common::is_opencode_adapter(adapter) {
+        return;
+    }
+    let Some(route) = route else { return };
+    if let Some(scope) = route.catalog_scope() {
+        // The wrapper's --model flag takes precedence over inline config.
+        env.retain(|(k, _)| k != "AGENTGRID_OPENCODE_MODEL" && k != "AGENTGRID_CATALOG_API_KEY");
+        if let Some(model) = &route.model {
+            env.push(("AGENTGRID_OPENCODE_MODEL".into(), model.clone()));
+        }
+        let entries = managed.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(key) = entries
+            .iter()
+            .find(|e| e.adapter == scope && e.key == "AGENTGRID_CATALOG_API_KEY")
+        {
+            env.push((key.key.clone(), key.value.clone()));
+        }
+    }
+    if let Some(merged) = build_override_env(Some(route)).await {
+        env.retain(|(k, _)| k != "OPENCODE_CONFIG_CONTENT");
+        env.push(("OPENCODE_CONFIG_CONTENT".into(), merged));
+    }
+}
+
 /// Build the merged config used when launching the adapter:
 ///   base = on-disk profiled config (or `{}`)
 ///   plan = per-attempt override (model / small_model / partial config)
@@ -338,6 +369,41 @@ mod tests {
         let h1 = apply_config("{\"model\":\"m1\"}").await.unwrap();
         let h2 = apply_config("{\"model\":\"m1\"}").await.unwrap();
         assert_eq!(h1, h2);
+    }
+
+    #[tokio::test]
+    async fn catalog_chat_pins_cli_model_and_only_its_own_key() {
+        let _g = temp_home_guard();
+        let model = "agentgrid-23/deepseek-v4.1-flash:free";
+        let route = agentgrid_common::OpencodeOverride {
+            model: Some(model.into()),
+            small_model: Some(model.into()),
+            config: Some(serde_json::json!({
+                "provider": {"agentgrid-23": {"options": {"baseURL": "https://example.org/v1"}}}
+            })),
+        };
+        let managed = Mutex::new(vec![agentgrid_common::AdapterEnvEntry {
+            adapter: route.catalog_scope().unwrap(),
+            key: "AGENTGRID_CATALOG_API_KEY".into(),
+            value: "test-key".into(),
+        }]);
+        for adapter in ["dsh", "opencode", "opencode:profile"] {
+            let mut env = vec![("AGENTGRID_OPENCODE_MODEL".into(), "opencode/old".into())];
+            apply_override_env(adapter, Some(&route), &managed, &mut env).await;
+            let env: std::collections::HashMap<_, _> = env.into_iter().collect();
+            assert_eq!(env["AGENTGRID_OPENCODE_MODEL"], model);
+            assert_eq!(env["AGENTGRID_CATALOG_API_KEY"], "test-key");
+            let cfg: serde_json::Value =
+                serde_json::from_str(&env["OPENCODE_CONFIG_CONTENT"]).unwrap();
+            assert_eq!(cfg["model"], model);
+            assert_eq!(cfg["small_model"], model);
+            assert!(!cfg.to_string().contains("test-key"));
+        }
+        let mut other = route;
+        other.config = Some(serde_json::json!({}));
+        let mut env = Vec::new();
+        apply_override_env("dsh", Some(&other), &managed, &mut env).await;
+        assert!(!env.iter().any(|(_, v)| v == "test-key"));
     }
 
     #[tokio::test]

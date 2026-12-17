@@ -115,10 +115,22 @@ impl Store {
             .and_then(|s| serde_json::from_str::<agentgrid_common::OpencodeOverride>(s).ok());
         req.adapter_env_overrides = serde_json::from_str(&env_json).unwrap_or_default();
 
+        let catalog_chat = req
+            .opencode_override
+            .as_ref()
+            .and_then(|o| o.catalog_scope())
+            .is_some();
         let current = req
             .opencode_override
             .as_ref()
             .and_then(|o| o.model.as_deref())
+            .map(|m| {
+                if catalog_chat {
+                    m.split_once('/').map_or(m, |(_, id)| id)
+                } else {
+                    m
+                }
+            })
             .or_else(|| {
                 req.adapter_env_overrides
                     .iter()
@@ -131,10 +143,15 @@ impl Store {
         // Clear the failed model so apply_catalog_entry can replace it.
         req.adapter_env_overrides
             .retain(|k, _| !k.contains("MODEL"));
-        if let Some(o) = req.opencode_override.as_mut() {
-            o.model = None;
+        if catalog_chat {
+            // Replace the endpoint, model and small_model together.
+            req.opencode_override = Some(entry.opencode_chat_override());
+        } else {
+            if let Some(o) = req.opencode_override.as_mut() {
+                o.model = None;
+            }
+            self.apply_catalog_entry(&entry, &mut req).await?;
         }
-        self.apply_catalog_entry(&entry, &mut req).await?;
         override_json = req
             .opencode_override
             .as_ref()

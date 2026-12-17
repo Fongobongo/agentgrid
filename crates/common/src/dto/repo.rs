@@ -441,3 +441,19 @@ pub struct OpencodeOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<serde_json::Value>,
 }
+
+/// The DeepSeek harness is an alias for the OpenCode wrapper.
+pub fn is_opencode_adapter(adapter: &str) -> bool {
+    matches!(adapter.split(':').next(), Some("opencode" | "dsh"))
+}
+
+impl OpencodeOverride {
+    /// Scope a sealed catalog key to this exact route. A different endpoint
+    /// or model must never inherit another conversation's credential.
+    pub fn catalog_scope(&self) -> Option<String> {
+        let (provider, _) = self.model.as_deref()?.split_once('/')?;
+        provider.strip_prefix("agentgrid-")?.parse::<i64>().ok()?;
+        let digest = crate::sha256_hex(&serde_json::to_vec(self).ok()?);
+        Some(format!("{provider}-{digest}"))
+    }
+}
