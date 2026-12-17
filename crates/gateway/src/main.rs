@@ -901,8 +901,15 @@ impl ControlPlane {
             catalog
                 .iter()
                 .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id))
-                .and_then(|m| m.get("model").and_then(|v| v.as_str()))
-                .map(String::from)
+                .and_then(|m| {
+                    let provider = m.get("provider")?.as_str()?;
+                    let model = m.get("model")?.as_str()?;
+                    // Catalog models in OpenCode are registered under the
+                    // `ag-<provider>` ids from the node's OpenCode config.
+                    // Passing only the upstream model name silently selects
+                    // OpenCode's own provider/default and can hit its quota.
+                    Some(format!("ag-{}/{model}", provider.trim().to_ascii_lowercase()))
+                })
         };
         let effective = models.get("effective").unwrap_or(&serde_json::Value::Null);
         let front = model_of(effective.get("front").and_then(|v| v.as_i64()));
