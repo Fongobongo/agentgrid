@@ -399,10 +399,14 @@ impl Store {
     /// Ids of workflow runs awaiting scheduler advancement. Include `Pending`
     /// runs: assembly creation persists one in that state, and a CP restart
     /// must recover it even if the request handler exited before its first
-    /// tick. Re-advancing `Running` runs also recovers steps left mid-flight.
+    /// tick. Re-advancing `Running` runs recovers steps left mid-flight;
+    /// auto-approved `PlanReady` runs need another tick to expand the plan.
     pub async fn running_workflow_run_ids(&self) -> Result<Vec<String>> {
         let rows = sqlx::query(
-            "SELECT id FROM workflow_runs WHERE status IN ('pending', 'running') ORDER BY created_at ASC",
+            "SELECT id FROM workflow_runs \
+             WHERE status IN ('pending', 'running') \
+                OR (status = 'plan_ready' AND auto_approve_plan = 1) \
+             ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1269,10 +1273,28 @@ impl Store {
                                                 None,
                                             )
                                             .await?;
+                                            // Avoid a race with the background
+                                            // ticker: an auto-approved run
+                                            // should expand its plan before
+                                            // Telegram's next poll can mistake
+                                            // this short-lived state for a
+                                            // request for human approval.
+                                            if run.auto_approve_plan {
+                                                if let Err(e) = self
+                                                    .approve_workflow_plan(run_id)
+                                                    .await
+                                                {
+                                                    tracing::warn!(
+                                                        run = %run_id,
+                                                        "auto-approve failed ({e}); run stays PlanReady"
+                                                    );
+                                                }
+                                            }
                                             // Pause the loop: the run is now
-                                            // awaiting approval — don't fall
-                                            // through to the all-term branch
-                                            // (which would mark it Succeeded).
+                                            // awaiting approval or has just
+                                            // been expanded — don't fall through
+                                            // to the all-term branch (which
+                                            // would mark it Succeeded).
                                             return Ok(created);
                                         }
                                         // An expandable architect must produce

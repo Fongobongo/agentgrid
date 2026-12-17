@@ -602,7 +602,7 @@ impl ControlPlane {
                 .and_then(|v| v.get("status"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if matches!(st, "succeeded" | "failed" | "cancelled" | "blocked") {
+            if matches!(st, "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready") {
                 let proj = self
                     .get(&format!("/v1/workflow-runs/{}/projection", enc(run_id)))
                     .send()
