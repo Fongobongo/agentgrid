@@ -396,13 +396,13 @@ impl Store {
             .collect())
     }
 
-    /// Stage 8 / line 487: ids of workflow runs in the `Running` status — the
-    /// background workflow tick re-advances these each interval so a CP
-    /// restart (or a node completing a step task out-of-band) does not leave a
-    /// step hung in `Running` forever.
+    /// Ids of workflow runs awaiting scheduler advancement. Include `Pending`
+    /// runs: assembly creation persists one in that state, and a CP restart
+    /// must recover it even if the request handler exited before its first
+    /// tick. Re-advancing `Running` runs also recovers steps left mid-flight.
     pub async fn running_workflow_run_ids(&self) -> Result<Vec<String>> {
         let rows = sqlx::query(
-            "SELECT id FROM workflow_runs WHERE status = 'running' ORDER BY created_at ASC",
+            "SELECT id FROM workflow_runs WHERE status IN ('pending', 'running') ORDER BY created_at ASC",
         )
         .fetch_all(&self.pool)
         .await?;
