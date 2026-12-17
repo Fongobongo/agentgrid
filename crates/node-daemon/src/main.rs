@@ -748,16 +748,16 @@ async fn handle_agent_message<R, W>(
             let env = map_session_update(sid, upd);
             // Plan 1.8 (#15): sniff provider rate-limit errors in the event
             // stream (type=error payload with 429 / rate limit / too many
-            // requests / overloaded / quota) — the ACP session may survive
+            // requests / overloaded) — the ACP session may survive
             // them, but the attempt must rotate.
             if env.kind == EventKind::Error {
                 let text = env.payload.to_string();
                 let l = text.to_ascii_lowercase();
                 if l.contains("429")
                     || l.contains("rate limit")
+                    || l.contains("rate_limit")
                     || l.contains("too many requests")
                     || l.contains("overloaded")
-                    || l.contains("quota")
                 {
                     rate_limited.store(true, std::sync::atomic::Ordering::Relaxed);
                 }

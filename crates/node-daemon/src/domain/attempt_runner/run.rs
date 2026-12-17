@@ -263,33 +263,46 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
             &assignment.fencing_token,
         )
         .await;
-        // Plan 1.8 (#15): account failover — on a provider 429 (surfaced as a
-        // rate-limit error event by the adapter), rotate to the next token in
-        // the pool and re-drive the whole ACP session. The worktree is
-        // untouched across rotations; only the credential env changes.
+        // On a provider 429 (surfaced as a rate-limit error event by the
+        // adapter), rotate credentials when configured, then re-drive the ACP
+        // session with bounded exponential backoff. The worktree is preserved.
         let mut cfg = cfg.clone();
         let mut account_index = 0usize;
+        // A provider can return a transient 429 even when the node has only
+        // one credential. Retry a bounded number of times in that case too;
+        // account rotation, when configured, remains the first choice.
+        const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+        let mut rate_limit_retries = 0u32;
         let res = loop {
             let res = crate::drive_acp_session(&cfg, &client, &assignment, &ws.path, sink.clone())
                 .await?;
-            if !res.rate_limited || !rotate_account_token(&mut cfg, &mut account_index) {
+            if !res.rate_limited || rate_limit_retries >= MAX_RATE_LIMIT_RETRIES {
                 break res;
             }
+            rate_limit_retries += 1;
+            let rotated = rotate_account_token(&mut cfg, &mut account_index);
+            let backoff = Duration::from_secs(1u64 << (rate_limit_retries - 1));
             tracing::warn!(
                 attempt_id = %assignment.attempt_id,
                 account_index,
-                "provider 429; rotating account and retrying attempt"
+                retry = rate_limit_retries,
+                backoff_secs = backoff.as_secs(),
+                account_rotated = rotated,
+                "provider 429; backing off and retrying attempt"
             );
             // Plan 1.8 (#15): record the rotation for the heartbeat usage
             // endpoint.
-            if let Some(acc) = cfg.accounts.get(account_index.saturating_sub(1)) {
-                crate::account_usage::note_rate_limited(&acc.env);
+            if rotated {
+                if let Some(acc) = cfg.accounts.get(account_index.saturating_sub(1)) {
+                    crate::account_usage::note_rate_limited(&acc.env);
+                }
             }
             sink.push(
                 EventKind::Log.to_event_type(),
-                json!({ "kind": "feedback", "account_rotated": true, "round": account_index }),
+                json!({ "kind": "feedback", "account_rotated": rotated, "round": rate_limit_retries }),
             )
             .await;
+            tokio::time::sleep(backoff).await;
         };
         // Plan 1.8 (#15): record the attempt against the account env backing
         // this adapter (first account entry whose env is set in adapter_env,
