@@ -6,10 +6,28 @@
 //! drive adapters through one normalized `spawn` call and so future backends
 //! (container, ACP) can be dropped in without touching the node daemon.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+
+/// Agent subprocesses get a cleared env (no daemon secrets). The PATH must
+/// still contain the toolchains the project needs — e.g. a tester running
+/// `cargo test` — even when the daemon was launched from a minimal shell.
+fn child_path(daemon_path: &str, home: &str) -> String {
+    let mut dirs: Vec<String> = daemon_path.split(':').filter(|p| !p.is_empty()).map(String::from).collect();
+    let mut candidates = Vec::new();
+    if !home.is_empty() {
+        candidates.push(format!("{home}/.cargo/bin"));
+    }
+    candidates.push("/usr/local/cargo/bin".into());
+    for dir in candidates {
+        if Path::new(&dir).is_dir() && !dirs.iter().any(|d| d == &dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.join(":")
+}
 
 /// Inputs needed to spawn one attempt's agent process.
 pub struct SpawnRequest {
@@ -148,11 +166,12 @@ impl ExecutionBackend for ProcessBackend {
         // adapter must never see. Start from a clean env: PATH + HOME (so
         // exec/lookup works), the explicit allowlist, and the attempt id.
         cmd.env_clear();
+        let home = std::env::var("HOME").unwrap_or_default();
         if let Ok(path) = std::env::var("PATH") {
-            cmd.env("PATH", path);
+            cmd.env("PATH", child_path(&path, &home));
         }
-        if let Ok(home) = std::env::var("HOME") {
-            cmd.env("HOME", home);
+        if !home.is_empty() {
+            cmd.env("HOME", &home);
         }
         cmd.env("AGENTGRID_ATTEMPT_ID", &req.attempt_id);
         for (k, v) in &req.env {
@@ -189,6 +208,31 @@ impl ExecutionBackend for ProcessBackend {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn child_path_keeps_daemon_path_and_adds_cargo_bin() {
+        let home = std::env::temp_dir().join(format!(
+            "ag-child-path-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cargo_bin = home.join(".cargo/bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let home_s = home.to_string_lossy().to_string();
+        let cargo_s = cargo_bin.to_string_lossy().to_string();
+
+        let base = "/usr/bin:/bin";
+        let got = child_path(base, &home_s);
+        assert!(got.starts_with(base), "daemon PATH must be preserved");
+        assert!(got.contains(&cargo_s), "cargo bin must be visible to agents");
+        // No duplicate when the daemon already has it.
+        let with = format!("{base}:{cargo_s}");
+        assert_eq!(child_path(&with, &home_s).matches(&cargo_s).count(), 1);
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     /// Platform truth command: `cmd /C rem` on Windows, `true` on unix.
     fn truth() -> &'static str {
