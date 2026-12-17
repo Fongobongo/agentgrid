@@ -1215,6 +1215,9 @@ pub struct WorkflowRun {
     pub brain_adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brain_model: Option<String>,
+    /// Executor model for worker steps. `None` = global worker default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_model: Option<String>,
     /// Deterministic retries before asking the front model to decide.
     /// `0` disables the model-driven escalation.
     #[serde(default)]
@@ -1381,6 +1384,9 @@ pub struct AssemblyRequest {
     pub brain_adapter: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brain_model: Option<String>,
+    /// Executor model. `None` = global worker model / node default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_model: Option<String>,
     /// Deterministic retries before escalating to the front model. 0 = off.
     #[serde(default = "default_watchdog_after")]
     pub watchdog_after: u32,

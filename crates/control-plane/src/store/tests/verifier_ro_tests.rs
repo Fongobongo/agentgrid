@@ -336,6 +336,7 @@ async fn assembly_run_carries_flag_adapter_and_architect() {
     let run = s
         .create_assembly_run(
             &AssemblyRequest {
+                worker_model: None,
                 goal: "build a blog".into(),
                 repository: Some("demo".into()),
                 adapter: Some("claude".into()),
@@ -385,6 +386,7 @@ async fn assembly_run_carries_flag_adapter_and_architect() {
     assert!(s
         .create_assembly_run(
             &AssemblyRequest {
+                worker_model: None,
                 goal: "  ".into(),
                 ..Default::default()
             },
@@ -395,6 +397,7 @@ async fn assembly_run_carries_flag_adapter_and_architect() {
     assert!(s
         .create_assembly_run(
             &AssemblyRequest {
+                worker_model: None,
                 goal: "x".repeat(65537),
                 ..Default::default()
             },
@@ -406,6 +409,7 @@ async fn assembly_run_carries_flag_adapter_and_architect() {
     assert!(s
         .create_assembly_run(
             &AssemblyRequest {
+                worker_model: None,
                 goal: "x".into(),
                 github_push: true,
                 github_repo: Some("nope".into()),
@@ -448,6 +452,7 @@ async fn approve_appends_collector_for_assembly_runs() {
         let run = s
             .create_assembly_run(
                 &AssemblyRequest {
+                    worker_model: None,
                     goal: "assemble it".into(),
                     repository: Some("demo".into()),
                     ..Default::default()

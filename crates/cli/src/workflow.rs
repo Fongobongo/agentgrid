@@ -239,6 +239,7 @@ pub(crate) async fn cmd_assemble(
         return Ok(());
     }
     let req = agentgrid_common::AssemblyRequest {
+        worker_model: None,
         goal: a.goal,
         repository: a.repo,
         adapter: Some(a.adapter),

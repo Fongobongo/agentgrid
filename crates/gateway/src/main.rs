@@ -894,6 +894,7 @@ impl ControlPlane {
         let effective = models.get("effective").unwrap_or(&serde_json::Value::Null);
         let front = model_of(effective.get("front").and_then(|v| v.as_i64()));
         let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
+        let worker = model_of(effective.get("worker").and_then(|v| v.as_i64()));
 
         // Input gate: decide if the brief is complete. Missing context is
         // gathered by helper agents (code/web); facts only the user has are
@@ -953,6 +954,7 @@ impl ControlPlane {
                 "adapter": adapter,
                 "front_model": front,
                 "brain_model": brain,
+                "worker_model": worker,
                 "auto_approve_plan": true,
                 "watchdog_after": 2,
                 "post_merge_review": true,

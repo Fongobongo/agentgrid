@@ -35,6 +35,7 @@ fn role_model(
             (run.brain_adapter.as_deref(), run.brain_model.as_deref())
         }
         WorkflowRole::Architect => (run.front_adapter.as_deref(), run.front_model.as_deref()),
+        WorkflowRole::Worker => (run.adapter.as_deref(), run.worker_model.as_deref()),
         WorkflowRole::Verifier => (run.brain_adapter.as_deref(), run.brain_model.as_deref()),
         _ => return (None, BTreeMap::new()),
     };
@@ -182,6 +183,7 @@ impl Store {
             front_model: None,
             brain_adapter: None,
             brain_model: None,
+            worker_model: None,
             watchdog_after: 0,
             post_merge_review: false,
             brain_node_id: None,
@@ -217,6 +219,7 @@ impl Store {
         for (name, model) in [
             ("front_model", req.front_model.as_deref()),
             ("brain_model", req.brain_model.as_deref()),
+            ("worker_model", req.worker_model.as_deref()),
             ("front_adapter", req.front_adapter.as_deref()),
             ("brain_adapter", req.brain_adapter.as_deref()),
         ] {
@@ -298,13 +301,14 @@ impl Store {
             sqlx::query(
                 "UPDATE workflow_runs SET assembly = 1, adapter = ?, \
                  front_adapter = ?, front_model = ?, brain_adapter = ?, brain_model = ?, \
-                 watchdog_after = ?, post_merge_review = ?, monitor_interval_secs = ? WHERE id = ?",
+                 worker_model = ?, watchdog_after = ?, post_merge_review = ?, monitor_interval_secs = ? WHERE id = ?",
             )
             .bind(&adapter)
             .bind(&front_adapter)
             .bind(req.front_model.as_deref())
             .bind(&brain_adapter)
             .bind(req.brain_model.as_deref())
+            .bind(req.worker_model.as_deref())
             .bind(req.watchdog_after as i64)
             .bind(if req.post_merge_review { 1i64 } else { 0 })
             .bind(req.monitor_interval_secs as i64)
@@ -318,6 +322,7 @@ impl Store {
             front_model: req.front_model.clone(),
             brain_adapter: Some(brain_adapter),
             brain_model: req.brain_model.clone(),
+            worker_model: req.worker_model.clone(),
             watchdog_after: req.watchdog_after,
             post_merge_review: req.post_merge_review,
             monitor_interval_secs: req.monitor_interval_secs,
@@ -351,6 +356,7 @@ impl Store {
         Ok(rows
             .iter()
             .map(|r| WorkflowRun {
+                worker_model: None,
                 id: r.try_get("id").unwrap_or_default(),
                 template_id: r.try_get("template_id").unwrap_or_default(),
                 status: from_snake(&r.try_get::<String, _>("status").unwrap_or_default())
@@ -1754,6 +1760,7 @@ mod role_model_tests {
 
     fn run() -> WorkflowRun {
         WorkflowRun {
+            worker_model: None,
             id: "wfr-t".into(),
             template_id: "tpl".into(),
             status: WorkflowRunStatus::Running,
@@ -1807,6 +1814,15 @@ mod role_model_tests {
     fn workers_inherit_node_default_model() {
         let (oo, env) = role_model(&run(), WorkflowRole::Worker, None);
         assert!(oo.is_none());
+        assert!(env.is_empty());
+    }
+
+    #[test]
+    fn explicit_worker_model_overrides_the_node_default() {
+        let mut r = run();
+        r.worker_model = Some("worker:free".into());
+        let (oo, env) = role_model(&r, WorkflowRole::Worker, None);
+        assert_eq!(oo.and_then(|o| o.model).as_deref(), Some("worker:free"));
         assert!(env.is_empty());
     }
 }
