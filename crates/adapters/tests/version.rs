@@ -40,6 +40,7 @@ fn all_adapter_binaries_report_version() {
         (env!("CARGO_BIN_EXE_adapter-mock"), "adapter-mock"),
         (env!("CARGO_BIN_EXE_adapter-claude"), "adapter-claude"),
         (env!("CARGO_BIN_EXE_adapter-opencode"), "adapter-opencode"),
+        (env!("CARGO_BIN_EXE_adapter-dsh"), "adapter-dsh"),
         (env!("CARGO_BIN_EXE_adapter-aider"), "adapter-aider"),
         (env!("CARGO_BIN_EXE_adapter-codex"), "adapter-codex"),
         (env!("CARGO_BIN_EXE_adapter-pi"), "adapter-pi"),

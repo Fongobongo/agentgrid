@@ -55,8 +55,8 @@
   `probe_failures`; a model is removed from the lists only after three
   consecutive failed daily checks/probes, and a successful check resets the
   counter. Manual `POST /probe` never retires. The front/input role now uses
-  the `dsh` adapter alias (deepseek harness, runs the opencode-compatible
-  adapter) by default, overridable with `AGENTGRID_GATEWAY_FRONT_ADAPTER`.
+  the `dsh` adapter (DeepSeek Harness headless CLI) by default, overridable
+  with `AGENTGRID_GATEWAY_FRONT_ADAPTER`.
 - **Local speech-to-text for Telegram voice.** Migration 0118 adds an STT
   catalog (Handy-style presets plus `ai-sage/GigaAM-v4`), global/per-chat
   selection, and `GET/POST /v1/stt/models`, `GET/PUT /v1/stt/selection`,

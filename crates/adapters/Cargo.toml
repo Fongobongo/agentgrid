@@ -17,6 +17,10 @@ path = "src/bin/adapter-claude.rs"
 name = "adapter-opencode"
 path = "src/bin/adapter-opencode.rs"
 
+[[bin]]
+name = "adapter-dsh"
+path = "src/bin/adapter-dsh.rs"
+
 [lib]
 name = "agentgrid_adapters"
 path = "src/lib.rs"

@@ -105,6 +105,16 @@ Anything on stderr is forwarded to the daemon log. Use it for diagnostics
   unknown lines fall through as `log`. Binary overridable via
   `AGENTGRID_CLAUDE_BIN`.
 - `adapter-opencode` — same pattern for the opencode CLI.
+- `adapter-dsh` — runs DeepSeek Harness' official `headless` profile with
+  `--json`, translating committed text, tool, and final events. It uses a
+  private temporary `DSH_HOME` for each attempt, so machine profile settings
+  cannot override the assigned model or persist task sessions. Catalog model
+  routes are passed through a temporary profile overlay and use the scoped
+  `AGENTGRID_CATALOG_API_KEY`. The adapter disables DSH telemetry and
+  DeepSeek session-log uploads for AgentGrid runs. Adapter setup installs the
+  pinned `@deepseek-ai/dsh@0.2.1-rc.3` CLI and requires Node.js 24.9 or newer;
+  a Docker image can bundle a chosen version with `--build-arg
+  DSH_VERSION=<version>`.
 - `adapter-pi` — wraps [pi](https://pkggo.dev/pi.mjs.dev/pi) via
   `pi --mode json -p "<prompt>"`; translates the documented
   `JsonAgentSessionEvent` stream (tool_execution_start/end → `tool_call`,

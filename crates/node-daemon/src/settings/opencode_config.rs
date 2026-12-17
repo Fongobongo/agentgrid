@@ -290,6 +290,30 @@ pub async fn apply_override_env(
             env.push((key.key.clone(), key.value.clone()));
         }
     }
+    if adapter.split(':').next() == Some("dsh") {
+        env.retain(|(k, _)| {
+            !matches!(k.as_str(), "AGENTGRID_DSH_MODEL" | "AGENTGRID_DSH_BASE_URL")
+        });
+        if let Some(model) = &route.model {
+            env.push(("AGENTGRID_DSH_MODEL".into(), model.clone()));
+            let provider = model
+                .split_once('/')
+                .map(|(provider, _)| provider)
+                .unwrap_or("");
+            if let Some(base_url) = route
+                .config
+                .as_ref()
+                .and_then(|c| c.get("provider"))
+                .and_then(|p| p.get(provider))
+                .and_then(|p| p.get("options"))
+                .and_then(|o| o.get("baseURL"))
+                .and_then(|v| v.as_str())
+            {
+                env.push(("AGENTGRID_DSH_BASE_URL".into(), base_url.into()));
+            }
+        }
+        return;
+    }
     if let Some(merged) = build_override_env(Some(route)).await {
         env.retain(|(k, _)| k != "OPENCODE_CONFIG_CONTENT");
         env.push(("OPENCODE_CONFIG_CONTENT".into(), merged));
@@ -387,7 +411,7 @@ mod tests {
             key: "AGENTGRID_CATALOG_API_KEY".into(),
             value: "test-key".into(),
         }]);
-        for adapter in ["dsh", "opencode", "opencode:profile"] {
+        for adapter in ["opencode", "opencode:profile"] {
             let mut env = vec![("AGENTGRID_OPENCODE_MODEL".into(), "opencode/old".into())];
             apply_override_env(adapter, Some(&route), &managed, &mut env).await;
             let env: std::collections::HashMap<_, _> = env.into_iter().collect();
@@ -399,6 +423,13 @@ mod tests {
             assert_eq!(cfg["small_model"], model);
             assert!(!cfg.to_string().contains("test-key"));
         }
+        let mut dsh = Vec::new();
+        apply_override_env("dsh", Some(&route), &managed, &mut dsh).await;
+        let dsh: std::collections::HashMap<_, _> = dsh.into_iter().collect();
+        assert_eq!(dsh["AGENTGRID_DSH_MODEL"], model);
+        assert_eq!(dsh["AGENTGRID_DSH_BASE_URL"], "https://example.org/v1");
+        assert_eq!(dsh["AGENTGRID_CATALOG_API_KEY"], "test-key");
+        assert!(!dsh.contains_key("OPENCODE_CONFIG_CONTENT"));
         let mut other = route;
         other.config = Some(serde_json::json!({}));
         let mut env = Vec::new();

@@ -442,7 +442,7 @@ pub struct OpencodeOverride {
     pub config: Option<serde_json::Value>,
 }
 
-/// The DeepSeek harness is an alias for the OpenCode wrapper.
+/// Adapters that consume OpenCode-compatible per-task model overrides.
 pub fn is_opencode_adapter(adapter: &str) -> bool {
     matches!(adapter.split(':').next(), Some("opencode" | "dsh"))
 }
