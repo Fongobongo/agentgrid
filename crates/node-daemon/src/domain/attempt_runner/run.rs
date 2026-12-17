@@ -889,6 +889,13 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
             let matches = e.adapter == "*"
                 || assignment.adapter == e.adapter
                 || assignment.adapter.starts_with(&format!("{}:", e.adapter));
+            // Role-specific provider keys are sealed in this same store, but
+            // are projected to the adapter's standard key name only after
+            // matching the assignment role below. Never expose the full key
+            // pool to an agent process.
+            if e.key.contains("_API_KEY_") {
+                continue;
+            }
             if matches && !spawn_env.iter().any(|(k, _)| k == &e.key) {
                 spawn_env.push((e.key.clone(), e.value.clone()));
             }
