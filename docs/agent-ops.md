@@ -678,6 +678,24 @@ sync automatically:
 
     ag adapter-env set opencode AR_KEY sk-...
 
+## Provider 429 retries (ACP adapters)
+
+ACP adapters share a daemon-wide retry policy, independent of provider or
+agent. On a rate-limit error, the daemon rotates to another configured account
+when available, waits, then starts the ACP session again. Defaults are 100
+retries (in addition to the initial request), linear backoff, and a 300-second
+cap for exponential backoff. Set these in the node daemon environment:
+
+```bash
+AGENTGRID_429_MAX_RETRIES=100
+AGENTGRID_429_BACKOFF=linear             # linear or exponential
+AGENTGRID_429_BACKOFF_MAX_SECS=300       # exponential cap
+```
+
+Linear delays grow by one second per retry (`1s, 2s, 3s, …`). Exponential
+delays double (`1s, 2s, 4s, …`) up to the configured cap. Set
+`AGENTGRID_429_MAX_RETRIES=0` to disable retries.
+
 ## Egress proxy pool (CP-managed, since 0.4.3)
 
 Route node traffic through a pool of proxies with automatic failover:

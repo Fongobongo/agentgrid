@@ -45,6 +45,35 @@ use crate::profiles::{
 use crate::sandbox;
 use crate::validation::run_validation;
 
+/// Retry policy for provider 429s. These are daemon-wide env settings, so the
+/// same policy applies to every ACP adapter regardless of provider.
+fn provider_429_retry_policy() -> (u32, bool, u64) {
+    let max_retries = std::env::var("AGENTGRID_429_MAX_RETRIES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(100);
+    let exponential = std::env::var("AGENTGRID_429_BACKOFF")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("exponential"));
+    let max_backoff_secs = std::env::var("AGENTGRID_429_BACKOFF_MAX_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(300);
+    (max_retries, exponential, max_backoff_secs)
+}
+
+/// `retry` is 1-based. Linear waits 1, 2, 3… seconds; exponential waits
+/// 1, 2, 4… seconds and is capped to keep a long retry budget bounded.
+fn provider_429_backoff(retry: u32, exponential: bool, max_secs: u64) -> Duration {
+    let secs = if exponential {
+        1u64.checked_shl(retry.saturating_sub(1))
+            .unwrap_or(u64::MAX)
+    } else {
+        u64::from(retry)
+    };
+    Duration::from_secs(secs.min(max_secs))
+}
+
 pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) -> Result<()> {
     /// Reclaim the worktree + branch on an early exit AFTER prepare_workspace
     /// but BEFORE the normal finalize path (ack-rejected / adapter-missing).
@@ -265,23 +294,24 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
         .await;
         // On a provider 429 (surfaced as a rate-limit error event by the
         // adapter), rotate credentials when configured, then re-drive the ACP
-        // session with bounded exponential backoff. The worktree is preserved.
+        // session with a configurable backoff. The worktree is preserved.
         let mut cfg = cfg.clone();
         let mut account_index = 0usize;
-        // A provider can return a transient 429 even when the node has only
-        // one credential. Retry a bounded number of times in that case too;
-        // account rotation, when configured, remains the first choice.
-        const MAX_RATE_LIMIT_RETRIES: u32 = 3;
+        // Defaults: 100 retries, linear 1-second increments. Operators can
+        // switch to exponential backoff through AGENTGRID_429_BACKOFF.
+        let (max_rate_limit_retries, exponential_backoff, max_backoff_secs) =
+            provider_429_retry_policy();
         let mut rate_limit_retries = 0u32;
         let res = loop {
             let res = crate::drive_acp_session(&cfg, &client, &assignment, &ws.path, sink.clone())
                 .await?;
-            if !res.rate_limited || rate_limit_retries >= MAX_RATE_LIMIT_RETRIES {
+            if !res.rate_limited || rate_limit_retries >= max_rate_limit_retries {
                 break res;
             }
             rate_limit_retries += 1;
             let rotated = rotate_account_token(&mut cfg, &mut account_index);
-            let backoff = Duration::from_secs(1u64 << (rate_limit_retries - 1));
+            let backoff =
+                provider_429_backoff(rate_limit_retries, exponential_backoff, max_backoff_secs);
             tracing::warn!(
                 attempt_id = %assignment.attempt_id,
                 account_index,
