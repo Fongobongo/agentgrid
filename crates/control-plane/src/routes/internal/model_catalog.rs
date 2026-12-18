@@ -672,7 +672,11 @@ pub async fn activate_entry(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    if !entry.enabled || entry.probe_status != "ok" {
+    // Probe status is only a point-in-time availability signal. Providers may
+    // return 429 during a probe while the configured model and credential are
+    // still valid; selecting that model must remain possible. Disabled entries
+    // are still blocked here.
+    if !entry.enabled {
         return Err(StatusCode::BAD_REQUEST);
     }
     let plaintext = crate::telegram_secret::open_catalog(&state.jwt_secret, &entry.token)
