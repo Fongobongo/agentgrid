@@ -24,16 +24,16 @@ use std::sync::Arc;
 
 use agentgrid_common::ROLE_ADMIN;
 use axum::{
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
-    Extension, Json,
 };
 use serde::Deserialize;
 
 use crate::{
+    AppState,
     auth::AuthedUser,
     store::model_catalog::{CatalogEntry, CatalogEntryPatch, CatalogSelection, CheckSettingsPatch},
-    AppState,
 };
 
 #[derive(Debug, Deserialize)]
@@ -69,7 +69,9 @@ pub async fn set_fallbacks(
             tracing::warn!("set_role_fallbacks failed: {e}");
             StatusCode::BAD_REQUEST
         })?;
-    Ok(Json(serde_json::json!({"role": role, "model_ids": req.model_ids})))
+    Ok(Json(
+        serde_json::json!({"role": role, "model_ids": req.model_ids}),
+    ))
 }
 
 /// `DELETE /v1/model-catalog/fallbacks/{role}` — remove a role's chain.
@@ -124,7 +126,9 @@ fn validate(patch: &CatalogEntryPatch) -> Result<(), StatusCode> {
     }
     if let Some(url) = patch.base_url.as_deref() {
         let u = url.trim();
-        if u.len() > 512 || (!u.is_empty() && !(u.starts_with("https://") || u.starts_with("http://"))) {
+        if u.len() > 512
+            || (!u.is_empty() && !(u.starts_with("https://") || u.starts_with("http://")))
+        {
             return Err(StatusCode::BAD_REQUEST);
         }
     }
@@ -171,9 +175,34 @@ async fn sync_token(
     entry: &CatalogEntry,
     plaintext: Option<&str>,
 ) -> Result<(), StatusCode> {
-    let (key, _, _) = entry.env_keys();
+    let (key, base_url_key, _) = entry.env_keys();
     match plaintext {
         Some(token) if !token.trim().is_empty() => {
+            // Adapters such as DSH build their OpenAI-compatible provider
+            // route per attempt. Keep the selected provider endpoint beside
+            // its sealed key so a stale global *_BASE_URL cannot redirect it.
+            let provider = entry.provider.trim().to_ascii_lowercase();
+            let has_conventional_base = matches!(
+                provider.as_str(),
+                "anthropic"
+                    | "openai"
+                    | "openrouter"
+                    | "azure"
+                    | "deepseek"
+                    | "google"
+                    | "gemini"
+                    | "nvidia"
+            );
+            if !has_conventional_base && !entry.base_url.trim().is_empty() {
+                state
+                    .store
+                    .upsert_adapter_env("*", &base_url_key, entry.base_url.trim(), None)
+                    .await
+                    .map_err(|e| {
+                        tracing::error!("catalog base URL delivery failed: {e}");
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    })?;
+            }
             state
                 .store
                 .upsert_adapter_env("*", &key, token.trim(), None)
@@ -228,7 +257,10 @@ async fn sync_token(
     Ok(())
 }
 
-async fn encrypt_token(state: &AppState, patch: CatalogEntryPatch) -> Result<CatalogEntryPatch, StatusCode> {
+async fn encrypt_token(
+    state: &AppState,
+    patch: CatalogEntryPatch,
+) -> Result<CatalogEntryPatch, StatusCode> {
     let mut patch = patch;
     if let Some(tok) = patch.token.as_deref() {
         patch.token = Some(
@@ -320,9 +352,8 @@ pub async fn update_entry(
     }
     if old.provider != entry.provider {
         // Moving to another provider changes the env key the token rides on.
-        let carried = plaintext.or_else(|| {
-            crate::telegram_secret::open_catalog(&state.jwt_secret, &entry.token).ok()
-        });
+        let carried = plaintext
+            .or_else(|| crate::telegram_secret::open_catalog(&state.jwt_secret, &entry.token).ok());
         sync_token(&state, &entry, carried.as_deref()).await?;
         state
             .store
@@ -377,7 +408,10 @@ pub async fn select_models(
     Json(req): Json<SelectionRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     admin(&auth)?;
-    for id in [req.front_id, req.brain_id, req.worker_id].into_iter().flatten() {
+    for id in [req.front_id, req.brain_id, req.worker_id]
+        .into_iter()
+        .flatten()
+    {
         let entry = state
             .store
             .model_catalog_entry(id)
@@ -404,7 +438,8 @@ pub async fn select_models(
     // Keep the generic adapter credential in sync with the chosen role model.
     for id in [sel.front_id, sel.worker_id].into_iter().flatten() {
         if let Ok(Some(entry)) = state.store.model_catalog_entry(id).await {
-            if let Ok(token) = crate::telegram_secret::open_catalog(&state.jwt_secret, &entry.token) {
+            if let Ok(token) = crate::telegram_secret::open_catalog(&state.jwt_secret, &entry.token)
+            {
                 let _ = sync_token(&state, &entry, Some(&token)).await;
             }
         }
@@ -493,7 +528,11 @@ pub async fn add_discovered(
         .upsert_model_catalog(None, patch)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    state.store.delete_discovered(id).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state
+        .store
+        .delete_discovered(id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let entry = state
         .store
         .model_catalog_entry(new_id)

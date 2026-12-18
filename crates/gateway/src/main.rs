@@ -28,10 +28,10 @@ use std::time::Duration;
 use std::{collections::HashMap, path::PathBuf};
 
 use agentgrid_common::{
-    assembly_code_search_prompt, assembly_front_gate_prompt, assembly_web_search_prompt,
-    model_env_key, parse_front_verdict, CreateTaskRequest, FrontVerdict, OpencodeOverride,
+    CreateTaskRequest, FrontVerdict, OpencodeOverride, assembly_code_search_prompt,
+    assembly_front_gate_prompt, assembly_web_search_prompt, model_env_key, parse_front_verdict,
 };
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use base64::Engine as _;
 
 /// Telegram integration config served by the control plane. The UI can change
@@ -288,7 +288,9 @@ async fn run(args: RunArgs) -> Result<()> {
             bail!("Telegram integration is disabled in the control plane (enable it in the UI)");
         }
         if cfg.bot_token_unreadable {
-            bail!("control plane cannot decrypt the stored bot token (JWT secret changed) — re-enter it in the UI");
+            bail!(
+                "control plane cannot decrypt the stored bot token (JWT secret changed) — re-enter it in the UI"
+            );
         }
         if cfg.bot_token.trim().is_empty() {
             bail!("no Telegram bot token configured in the control plane (set it in the UI)");
@@ -994,14 +996,10 @@ impl ControlPlane {
         let effective = models.get("effective").unwrap_or(&serde_json::Value::Null);
         let front_id = effective.get("front").and_then(|v| v.as_i64());
         let front = model_of(front_id);
-        // Catalog front models are registered under the `ag-<provider>`
-        // namespace in OpenCode. The conversation's original adapter can be
-        // stale after /model changed the selected catalog route.
-        let front_adapter = if front_id.is_some() {
-            "opencode".to_string()
-        } else {
-            adapter.clone()
-        };
+        // Keep the chat's selected adapter for the front model. The adapter
+        // receives the CP-selected provider, model, base URL, and key via the
+        // per-attempt route; catalog model IDs are not tied to OpenCode.
+        let front_adapter = adapter.clone();
         let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
         let worker_id = effective.get("worker").and_then(|v| v.as_i64());
         let worker = raw_model_of(worker_id);
@@ -2182,7 +2180,9 @@ async fn dispatch(
             },
             Some(id) => match id.parse::<i64>() {
                 Ok(wanted) => match ctl.set_chat_stt(chat_id, wanted).await {
-                    Ok(()) => format!("voice transcription model #{wanted} selected for this chat (/stt setup installs it on the node)"),
+                    Ok(()) => format!(
+                        "voice transcription model #{wanted} selected for this chat (/stt setup installs it on the node)"
+                    ),
                     Err(e) => format!("select STT model failed: {e}"),
                 },
                 Err(_) => "usage: /stt [id|setup|list]".into(),
@@ -2268,7 +2268,11 @@ async fn dispatch(
                 if role.is_empty() || raw.is_empty() {
                     "usage: /agents model <role> <catalog-id|none>".into()
                 } else {
-                    let id = if raw == "none" { None } else { raw.parse::<i64>().ok() };
+                    let id = if raw == "none" {
+                        None
+                    } else {
+                        raw.parse::<i64>().ok()
+                    };
                     let Some(id) = id else {
                         return "model id must be a number or 'none'".to_string();
                     };
@@ -2282,7 +2286,11 @@ async fn dispatch(
                             .conversation(&cid)
                             .await
                             .ok()
-                            .and_then(|v| v.get("repository").and_then(|r| r.as_str()).map(String::from))
+                            .and_then(|v| {
+                                v.get("repository")
+                                    .and_then(|r| r.as_str())
+                                    .map(String::from)
+                            })
                             .filter(|r| !r.is_empty()),
                         None => None,
                     };
@@ -2317,14 +2325,22 @@ async fn dispatch(
                         .collect();
                     match ids {
                         Some(ids) => match ctl.set_role_fallbacks(role, &ids).await {
-                            Ok(()) => format!("fallbacks for {role}: {}", ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(" → ")),
+                            Ok(()) => format!(
+                                "fallbacks for {role}: {}",
+                                ids.iter()
+                                    .map(|i| format!("#{i}"))
+                                    .collect::<Vec<_>>()
+                                    .join(" → ")
+                            ),
                             Err(e) => format!("set fallbacks failed: {e:#}"),
                         },
                         None => "fallback ids must be numbers or 'none'".into(),
                     }
                 }
             }
-            Some(other) => format!("usage: /agents [list|model <role> <id|none>|fallback <role> <ids|none>] (unknown: {other})"),
+            Some(other) => format!(
+                "usage: /agents [list|model <role> <id|none>|fallback <role> <ids|none>] (unknown: {other})"
+            ),
         },
         "chats" => {
             let rows = ctl.conversations().await.unwrap_or_default();
@@ -2448,7 +2464,9 @@ async fn dispatch(
                         r.get("git_url").and_then(|v| v.as_str()).unwrap_or("")
                     ));
                 }
-                out.push_str("/project <name> selects for this chat; /project new <name> creates one");
+                out.push_str(
+                    "/project <name> selects for this chat; /project new <name> creates one",
+                );
                 out
             }
         }
@@ -2465,7 +2483,11 @@ async fn dispatch(
                         .conversation(&cid)
                         .await
                         .ok()
-                        .and_then(|v| v.get("repository").and_then(|r| r.as_str()).map(String::from))
+                        .and_then(|v| {
+                            v.get("repository")
+                                .and_then(|r| r.as_str())
+                                .map(String::from)
+                        })
                         .filter(|r| !r.is_empty()),
                     None => None,
                 };
@@ -2476,7 +2498,11 @@ async fn dispatch(
                     match ctl.project_toolchains(&repo).await {
                         Ok(langs) => format!(
                             "project '{repo}' toolchains: {}",
-                            if langs.is_empty() { "none".into() } else { langs.join(", ") }
+                            if langs.is_empty() {
+                                "none".into()
+                            } else {
+                                langs.join(", ")
+                            }
                         ),
                         Err(e) => format!("read toolchains failed: {e:#}"),
                     }
@@ -2492,7 +2518,11 @@ async fn dispatch(
                     match ctl.set_project_toolchains(&repo, &langs).await {
                         Ok(()) => format!(
                             "project '{repo}' toolchains: {}",
-                            if langs.is_empty() { "cleared".into() } else { langs.join(", ") }
+                            if langs.is_empty() {
+                                "cleared".into()
+                            } else {
+                                langs.join(", ")
+                            }
                         ),
                         Err(e) => format!("set toolchains failed: {e:#}"),
                     }
@@ -2542,7 +2572,9 @@ async fn dispatch(
                         let _ = ctl.set_chat_project(chat_id, name).await;
                         match start_chat(ctl, state, chat_id, conv, name, None).await {
                             Ok(reply) => format!("project '{name}' created.\n{reply}"),
-                            Err(e) => format!("project '{name}' created, but chat start failed: {e:#}"),
+                            Err(e) => {
+                                format!("project '{name}' created, but chat start failed: {e:#}")
+                            }
                         }
                     }
                     Err(e) => format!("create project failed: {e}"),
@@ -2560,7 +2592,9 @@ async fn dispatch(
                     match ctl.set_chat_project(chat_id, name).await {
                         Ok(()) => match start_chat(ctl, state, chat_id, conv, name, None).await {
                             Ok(reply) => format!("project '{name}' selected.\n{reply}"),
-                            Err(e) => format!("project '{name}' selected, but chat start failed: {e:#}"),
+                            Err(e) => {
+                                format!("project '{name}' selected, but chat start failed: {e:#}")
+                            }
                         },
                         Err(e) => format!("set project failed: {e}"),
                     }
@@ -2606,7 +2640,9 @@ async fn dispatch(
                                 // OpenCode gets its scoped key on the next turn.
                                 if !agentgrid_common::is_opencode_adapter(&adapter) {
                                     if let Err(e) = ctl.activate_model(wanted).await {
-                                        return format!("model #{wanted} credential activation failed: {e}");
+                                        return format!(
+                                            "model #{wanted} credential activation failed: {e}"
+                                        );
                                     }
                                 }
                                 conv.lock().unwrap().insert(chat_id, cid.clone());
@@ -2619,7 +2655,9 @@ async fn dispatch(
                                 current.is_some(),
                             )
                         }
-                        None => format!("model #{wanted} is not in the probe-verified catalog (/models)"),
+                        None => format!(
+                            "model #{wanted} is not in the probe-verified catalog (/models)"
+                        ),
                     }
                 }
                 Err(_) => "usage: /model <catalog-id> (see /models)".into(),
@@ -2721,7 +2759,11 @@ create one with:\n  /new <adapter> [repository]\n\
                         .conversation(&cid)
                         .await
                         .ok()
-                        .and_then(|v| v.get("repository").and_then(|r| r.as_str()).map(String::from))
+                        .and_then(|v| {
+                            v.get("repository")
+                                .and_then(|r| r.as_str())
+                                .map(String::from)
+                        })
                         .filter(|r| !r.is_empty());
                     if project.is_some() {
                         return ctl
@@ -2730,14 +2772,14 @@ create one with:\n  /new <adapter> [repository]\n\
                             .unwrap_or_else(|e| format!("assembly failed: {e:#}"));
                     }
                     match ctl.append_message(&cid, &content).await {
-                    Ok(task_id) => {
-                        let reply = ctl
-                            .await_task_answer(&task_id, progress)
-                            .await
-                            .unwrap_or_else(|e| e.to_string());
-                        reply
-                    }
-                    Err(e) => format!("failed to send to agent: {e}"),
+                        Ok(task_id) => {
+                            let reply = ctl
+                                .await_task_answer(&task_id, progress)
+                                .await
+                                .unwrap_or_else(|e| e.to_string());
+                            reply
+                        }
+                        Err(e) => format!("failed to send to agent: {e}"),
                     }
                 }
             }
@@ -3830,11 +3872,13 @@ mod tests {
             page: 0,
         };
         assert!(pending_keyboard(&empty).is_none());
-        assert!(pending_keyboard(&PendingNew {
-            step: NewStep::ProjectName,
-            ..empty.clone()
-        })
-        .is_none());
+        assert!(
+            pending_keyboard(&PendingNew {
+                step: NewStep::ProjectName,
+                ..empty.clone()
+            })
+            .is_none()
+        );
     }
 
     #[test]
