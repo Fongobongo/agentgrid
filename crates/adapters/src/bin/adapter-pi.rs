@@ -221,6 +221,12 @@ fn translate(line: &str, saw_error: &mut bool, usage: &mut Usage) -> Vec<serde_j
         "message_end" | "message_update" => {
             if let Some(m) = v.get("message") {
                 if m.get("role").and_then(|x| x.as_str()) == Some("assistant") {
+                    if let Some(error) = m.get("errorMessage").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                        if t == "message_end" {
+                            *saw_error = true;
+                            out.push(json!({ "type": "error", "payload": { "text": error } }));
+                        }
+                    }
                     let text = assistant_text(m);
                     if !text.is_empty() {
                         for plan in agentgrid_adapters::plan_blocks(&text) {
@@ -238,6 +244,12 @@ fn translate(line: &str, saw_error: &mut bool, usage: &mut Usage) -> Vec<serde_j
                 let mut answer = String::new();
                 for m in msgs.iter().rev() {
                     if m.get("role").and_then(|x| x.as_str()) == Some("assistant") {
+                        if let Some(error) = m.get("errorMessage").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                            if !*saw_error {
+                                out.push(json!({ "type": "error", "payload": { "text": error } }));
+                            }
+                            *saw_error = true;
+                        }
                         add_usage(usage, m);
                         if answer.is_empty() {
                             let t = assistant_text(m);

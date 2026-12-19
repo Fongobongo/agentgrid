@@ -961,7 +961,11 @@ impl ControlPlane {
         goal.push_str(&format!("user: {text}\n"));
 
         let models = self.project_models(repo).await?;
-        let catalog = self.probe_ok_models().await?;
+        // A probe is a transient availability check. A selected model must
+        // still be routed explicitly, even when its latest probe failed.
+        let catalog_view = self.catalog_view().await?;
+        let catalog = catalog_view.get("items").and_then(|v| v.as_array())
+            .ok_or_else(|| anyhow::anyhow!("model catalog unavailable"))?;
         let model_of = |id: Option<i64>| -> Option<String> {
             let id = id?;
             catalog
@@ -1009,8 +1013,7 @@ impl ControlPlane {
             .and_then(|v| v.get("brain"))
             .and_then(|v| v.as_i64())
             .is_some();
-        let catalog = self.catalog_view().await?;
-        let global_brain_selected = catalog
+        let global_brain_selected = catalog_view
             .get("selection")
             .and_then(|v| v.get("brain_id"))
             .and_then(|v| v.as_i64())
@@ -1024,6 +1027,15 @@ impl ControlPlane {
         };
         let worker_id = effective.get("worker").and_then(|v| v.as_i64());
         let worker = raw_model_of(worker_id);
+        for (role, id, model) in [
+            ("front", front_id, front.as_ref()),
+            ("brain", brain_id.filter(|_| brain_selected), brain.as_ref()),
+            ("worker", worker_id, worker.as_ref()),
+        ] {
+            if let Some(id) = id {
+                anyhow::ensure!(model.is_some(), "selected {role} model #{id} is missing from the catalog");
+            }
+        }
         let worker_adapter = if worker_id.is_some() {
             "omp"
         } else {

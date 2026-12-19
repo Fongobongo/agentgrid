@@ -191,7 +191,6 @@ async fn sync_token(
                     | "deepseek"
                     | "google"
                     | "gemini"
-                    | "nvidia"
             );
             if !has_conventional_base && !entry.base_url.trim().is_empty() {
                 state
