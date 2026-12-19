@@ -32,7 +32,10 @@ fn role_model(
 ) {
     let (adapter, model) = match role {
         WorkflowRole::Architect if expandable.unwrap_or(false) => {
-            (run.brain_adapter.as_deref(), run.brain_model.as_deref())
+            match run.brain_model.as_deref().filter(|m| !m.is_empty()) {
+                Some(model) => (run.brain_adapter.as_deref(), Some(model)),
+                None => (run.front_adapter.as_deref(), run.front_model.as_deref()),
+            }
         }
         WorkflowRole::Architect => (run.front_adapter.as_deref(), run.front_model.as_deref()),
         WorkflowRole::Worker => (run.adapter.as_deref(), run.worker_model.as_deref()),

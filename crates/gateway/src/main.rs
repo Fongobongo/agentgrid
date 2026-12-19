@@ -1000,7 +1000,28 @@ impl ControlPlane {
         // receives the CP-selected provider, model, base URL, and key via the
         // per-attempt route; catalog model IDs are not tied to OpenCode.
         let front_adapter = adapter.clone();
-        let brain = model_of(effective.get("brain").and_then(|v| v.as_i64()));
+        // `effective.brain` falls back to the front model by design. Check the
+        // explicit project/global selection before choosing the architect
+        // adapter, otherwise a front model can accidentally be sent through
+        // the default Claude adapter.
+        let project_brain_selected = models
+            .get("models")
+            .and_then(|v| v.get("brain"))
+            .and_then(|v| v.as_i64())
+            .is_some();
+        let catalog = self.catalog_view().await?;
+        let global_brain_selected = catalog
+            .get("selection")
+            .and_then(|v| v.get("brain_id"))
+            .and_then(|v| v.as_i64())
+            .is_some();
+        let brain_selected = project_brain_selected || global_brain_selected;
+        let brain_id = effective.get("brain").and_then(|v| v.as_i64());
+        let brain = if brain_selected {
+            model_of(brain_id)
+        } else {
+            front.clone()
+        };
         let worker_id = effective.get("worker").and_then(|v| v.as_i64());
         let worker = raw_model_of(worker_id);
         let worker_adapter = if worker_id.is_some() {
@@ -1015,7 +1036,7 @@ impl ControlPlane {
         let mut activated = Vec::new();
         for id in [
             effective.get("front").and_then(|v| v.as_i64()),
-            effective.get("brain").and_then(|v| v.as_i64()),
+            brain_id.filter(|_| brain_selected),
             worker_id,
         ]
         .into_iter()
@@ -1029,8 +1050,12 @@ impl ControlPlane {
         // The architect uses Claude Code by default. Catalog IDs selected for
         // other providers are not valid Claude model names. The OpenRouter
         // model slug itself is passed through Claude Code's Anthropic endpoint.
-        let brain_adapter = std::env::var("AGENTGRID_GATEWAY_BRAIN_ADAPTER")
-            .unwrap_or_else(|_| "claude".to_string());
+        let brain_adapter = if brain_selected {
+            std::env::var("AGENTGRID_GATEWAY_BRAIN_ADAPTER")
+                .unwrap_or_else(|_| "claude".to_string())
+        } else {
+            front_adapter.clone()
+        };
         let brain_model = if brain_adapter == "claude" {
             brain
                 .as_deref()
