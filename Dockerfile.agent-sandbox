@@ -1,0 +1,76 @@
+# Full tool image for AgentGrid's per-attempt Docker sandbox. The node stays on
+# the host; only adapter processes and coding agents run in these containers.
+FROM rust:1-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd AS adapter-build
+WORKDIR /src
+COPY . .
+ENV RUSTUP_TOOLCHAIN=1.100.1
+RUN cargo build --release --bins -p agentgrid-adapters
+
+FROM rust:1-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd
+ARG DEBIAN_FRONTEND=noninteractive
+ARG NODE_VERSION=24.12.0
+ARG OMP_VERSION=19.7.1
+ARG OMP_SHA256=1089af270361ddbd299e1a0720dc5c428cf237529cc991af968eb3c83f930f1d
+ARG OPENCODE_VERSION=2.6.0
+ARG CLAUDE_VERSION=2.1.337
+ARG CODEX_VERSION=0.174.0
+ARG DSH_VERSION=0.2.1-rc.3
+ARG PI_VERSION=1.8.0
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates curl git \
+       python3 python3-pip build-essential pkg-config libssl-dev ripgrep \
+    && rm -rf /var/lib/apt/lists/*
+
+# Match the node's Node.js runtime so DSH and the npm-installed CLIs behave the
+# same on the host and in the sandbox.
+RUN case "$(dpkg --print-architecture)" in \
+      amd64) NODE_ARCH=x64 ;; \
+      arm64) NODE_ARCH=arm64 ;; \
+      *) echo "unsupported architecture for the agent sandbox" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" -o /tmp/node.tar.xz \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && rm /tmp/node.tar.xz
+
+RUN npm install --global --no-audit --no-fund \
+      "@anthropic-ai/claude-code@${CLAUDE_VERSION}" \
+      "@openai/codex@${CODEX_VERSION}" \
+      "@deepseek-ai/dsh@${DSH_VERSION}" \
+      "@earendil-works/pi-coding-agent@${PI_VERSION}"
+
+RUN curl -fsSL "https://github.com/can1357/oh-my-pi/releases/download/v${OMP_VERSION}/omp-linux-x64" -o /usr/local/bin/omp \
+    && echo "${OMP_SHA256}  /usr/local/bin/omp" | sha256sum -c - \
+    && chmod 0755 /usr/local/bin/omp
+
+RUN curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/opencode-linux-x64.tar.gz" -o /tmp/opencode.tar.gz \
+    && mkdir -p /tmp/opencode \
+    && tar -xzf /tmp/opencode.tar.gz -C /tmp/opencode \
+    && find /tmp/opencode -type f -name opencode -exec install -m 0755 {} /usr/local/bin/opencode \; \
+    && rm -rf /tmp/opencode /tmp/opencode.tar.gz
+
+COPY --from=adapter-build /src/target/release/adapter-* /usr/local/bin/
+
+# Attempts run as the worktree owner. Keep global toolchains readable and
+# caches writable under HOME=/tmp, which the Docker sandbox sets for numeric
+# users.
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/tmp/cargo \
+    RUSTUP_TOOLCHAIN=1.100.1 \
+    PATH=/usr/local/cargo/bin:/usr/local/bin:/usr/bin:/bin
+WORKDIR /ag
+
+RUN adapter-omp --version \
+    && adapter-opencode --version \
+    && adapter-dsh --version \
+    && adapter-claude --version \
+    && adapter-codex --version \
+    && adapter-pi --version \
+    && omp --version \
+    && opencode --version \
+    && dsh --version \
+    && claude --version \
+    && codex --version \
+    && pi --version \
+    && cargo --version \
+    && rustc --version

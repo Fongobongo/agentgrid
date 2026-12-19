@@ -137,8 +137,15 @@ fn omp_provider_config() -> Option<PathBuf> {
     Some(path)
 }
 
-fn omp_args(prompt: &str) -> (Vec<String>, Option<PathBuf>) {
+fn omp_args(prompt: &str, unsafe_unattended: bool) -> (Vec<String>, Option<PathBuf>) {
     let mut args = vec!["--mode".into(), "json".into(), "-p".into()];
+    // OMP's approval prompt cannot be answered by AgentGrid's wrapper stream.
+    // Permit it to run tools only when the node operator explicitly enables
+    // unsafe unattended execution; the node's Docker sandbox confines that
+    // execution to the mounted worktree.
+    if unsafe_unattended {
+        args.push("--yolo".into());
+    }
     let config = omp_provider_config();
     if let Some(path) = config.as_ref() {
         args.push("--config".into());
@@ -282,7 +289,7 @@ pub fn main() {
     let unsafe_unattended = agentgrid_adapters::unsafe_unattended_from_env();
     agentgrid_adapters::warn_unsafe("adapter-pi", unsafe_unattended, false);
     let (args, omp_config) = if is_omp {
-        omp_args(&prompt)
+        omp_args(&prompt, unsafe_unattended)
     } else {
         (pi_args(&prompt), None)
     };

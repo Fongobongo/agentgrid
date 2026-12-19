@@ -248,6 +248,16 @@ pub(super) fn docker_run_head(
     };
     v.push("--network".to_string());
     v.push(net);
+    // Some hosts expose only systemd-resolved's loopback stub in
+    // /etc/resolv.conf, which Docker's embedded resolver cannot forward to.
+    // Operators can provide reachable upstream DNS servers per sandbox
+    // without changing the host-wide Docker daemon configuration.
+    if let Ok(servers) = std::env::var("AGENTGRID_SANDBOX_DNS") {
+        for server in servers.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            v.push("--dns".to_string());
+            v.push(server.to_string());
+        }
+    }
     // Audit X-N3b: forward the attempt env INTO the container. The backend
     // applies SpawnRequest.env only to the `docker` client process, so
     // without these flags credentials/proxies/managed env never reached

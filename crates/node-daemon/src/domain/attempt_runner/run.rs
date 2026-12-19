@@ -300,8 +300,13 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
             provider_429_retry_policy();
         let mut rate_limit_retries = 0u32;
         let res = loop {
-            let res = crate::drive_acp_session(&cfg, &client, &assignment, &ws.path, sink.clone())
-                .await?;
+            let session =
+                crate::drive_acp_session(&cfg, &client, &assignment, &ws.path, sink.clone()).await;
+            // The ACP process has exited at this point; remove its named
+            // sandbox for successes, failures, retries, and infrastructure
+            // errors alike. The worktree remains available for finalization.
+            crate::sandbox::remove_sandbox_container(&assignment.attempt_id).await;
+            let res = session?;
             if !res.rate_limited || rate_limit_retries >= max_rate_limit_retries {
                 break res;
             }

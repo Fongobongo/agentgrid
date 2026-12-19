@@ -1070,7 +1070,8 @@ fn main() -> Result<()> {
             );
         }
         tracing::warn!(
-            "UNSAFE UNATTENDED MODE ACTIVE: no sandbox, permissions bypassed; \
+            sandbox = ?sandbox::SandboxKind::from_env(),
+            "UNSAFE UNATTENDED MODE ACTIVE: tool permissions are auto-approved inside the configured sandbox; \
              this node is flagged in the control plane"
         );
     }

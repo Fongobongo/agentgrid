@@ -116,9 +116,11 @@ pub async fn supervise_adapter(
             // "the profile ceiling was hit" differently from "the agent
             // died" (e.g. never auto-retry an OOM).
             let oom = crate::sandbox::inspect_container_oom(attempt_id).await;
-            if oom.is_some() {
-                crate::sandbox::remove_sandbox_container(attempt_id).await;
-            }
+            // Named containers are retained until their terminal outcome is
+            // known so OOM inspection can distinguish an OOM kill from an
+            // ordinary exit. Remove them for every outcome so projects never
+            // leave stopped per-attempt containers behind.
+            crate::sandbox::remove_sandbox_container(attempt_id).await;
             (c, oom.map(|reason| format!("resource_limit:{reason}")))
         }
         BoundedExit::TimedOut => {
