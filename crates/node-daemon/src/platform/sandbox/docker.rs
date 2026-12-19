@@ -15,7 +15,7 @@ pub async fn inspect_container_oom(attempt_id: &str) -> Option<String> {
     }
     let runtime =
         std::env::var("AGENTGRID_SANDBOX_RUNTIME").unwrap_or_else(|_| "docker".to_string());
-    let name = container_name(attempt_id);
+    let name = project_container().unwrap_or_else(|| container_name(attempt_id));
     let out = tokio::process::Command::new(&runtime)
         .args(["inspect", "-f", "{{.State.OOMKilled}}", &name])
         .output()
@@ -57,6 +57,11 @@ pub async fn remove_sandbox_container(attempt_id: &str) {
     }
     let runtime =
         std::env::var("AGENTGRID_SANDBOX_RUNTIME").unwrap_or_else(|_| "docker".to_string());
+    if let Some(name) = project_container() {
+        let _ = tokio::process::Command::new(&runtime)
+            .args(["stop", "-t", "1", &name]).output().await;
+        return;
+    }
     let name = container_name(attempt_id);
     match tokio::process::Command::new(&runtime)
         .args(["rm", "-f", &name])
@@ -409,7 +414,7 @@ pub async fn cleanup_orphan_containers() {
     // by both docker ("Invalid filter") and podman 5.x ("invalid filter").
     let label = format!("label=agentgrid.node={node_id}");
     let out = match tokio::process::Command::new(&runtime)
-        .args(["ps", "-aq", "--filter", &label])
+        .args(["ps", "-a", "--filter", &label, "--format", "{{.ID}} {{.Label \"agentgrid.project\"}}"])
         .output()
         .await
     {
@@ -427,8 +432,14 @@ pub async fn cleanup_orphan_containers() {
         return;
     }
     let ids: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .map(|s| s.to_string())
+        .lines()
+        .filter_map(|line| {
+            let (id, project) = line.split_once(' ')?;
+            if project.is_empty() { Some(id.to_string()) } else {
+                let _ = std::process::Command::new(&runtime).args(["stop", "-t", "1", id]).output();
+                None
+            }
+        })
         .collect();
     if ids.is_empty() {
         return;

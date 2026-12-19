@@ -42,6 +42,8 @@ pub const GATEWAY_CA_IN_CONTAINER: &str = "/etc/agentgrid/gateway-ca.pem";
 
 mod bwrap;
 mod docker;
+mod project;
+pub use project::*;
 mod systemd;
 
 pub use bwrap::*;
@@ -248,6 +250,9 @@ pub fn sandbox_prefix(
                 container_env,
                 limits,
             );
+            if let Some(command) = project::project_command(prefix.clone(), image_ref(), program) {
+                return command;
+            }
             prefix.push(image_ref());
             prefix.push(program.into());
             ("docker".into(), prefix)
@@ -491,6 +496,10 @@ pub fn sandbox_command(
                 container_env,
                 limits,
             );
+            if let Some((bin, mut command)) = project::project_command(out.clone(), image_ref(), program) {
+                command.extend(args.iter().cloned());
+                return (bin, command);
+            }
             out.push(image_ref());
             out.push(program.to_string());
             out.extend(args.iter().cloned());

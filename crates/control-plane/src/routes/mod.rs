@@ -550,7 +550,7 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
         )
         .route(
             "/v1/repositories/{id}",
-            axum::routing::patch(repositories::update_repository),
+            axum::routing::patch(repositories::update_repository).delete(repositories::delete_repository),
         )
         .route("/v1/node/enroll", axum::routing::post(nodes::enroll))
         // Pull-based join: the new host fetches the script, the installer and
@@ -576,6 +576,7 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
         )
         .route("/v1/node/poll", axum::routing::post(events::poll))
         .route("/v1/node/ws", axum::routing::get(crate::ws::node_ws))
+        .route("/v1/node/project-ids", axum::routing::get(repositories::project_ids))
         .route("/v1/node/heartbeat", axum::routing::post(nodes::heartbeat))
         .route(
             "/v1/node/attempts/{id}/cancel",

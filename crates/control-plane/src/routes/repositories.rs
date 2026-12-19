@@ -160,3 +160,27 @@ pub async fn update_repository(
         .map(Json)
         .ok_or(StatusCode::NOT_FOUND)
 }
+
+pub async fn project_ids(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<std::collections::BTreeMap<String, String>>, StatusCode> {
+    state.store.project_ids().await.map(Json).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+pub async fn delete_repository(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    if auth.role != agentgrid_common::ROLE_ADMIN {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    match state.store.delete_repository(&id).await {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(StatusCode::NOT_FOUND),
+        Err(e) => {
+            tracing::error!("delete repository failed: {e}");
+            Err(StatusCode::CONFLICT)
+        }
+    }
+}

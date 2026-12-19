@@ -1264,6 +1264,11 @@ export function createRepository(body: {
   return postJson("/v1/repositories", body);
 }
 
+export async function deleteRepository(id: string): Promise<void> {
+  const r = await req("DELETE", `/v1/repositories/${encodeURIComponent(id)}`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
 export async function updateRepository(
   id: string,
   patch: {

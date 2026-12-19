@@ -149,6 +149,9 @@ pub async fn run_validation(
     ));
 
     let verdict = wait_bounded(&mut child, timeout, attempt_id, client.clone(), cancel_url).await?;
+    if crate::sandbox::project_container().is_some() {
+        crate::sandbox::remove_sandbox_container(attempt_id).await;
+    }
     // Bounded reap (same discipline as the ACP path): a killed child in
     // uninterruptible disk sleep survives SIGKILL and would park the
     // validation — and with it the whole attempt — forever.

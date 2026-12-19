@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   deleteProjectEnv,
+  deleteRepository,
   getProjectEnv,
   getProjectPrompt,
   listRepos,
@@ -88,6 +89,25 @@ export default function Projects() {
     }
   };
 
+  const remove = async () => {
+    const project = repos?.find((r) => r.name === selected);
+    if (!project || !window.confirm(`Delete project ${project.name} and its agent containers?`)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await deleteRepository(project.id);
+      setRepos((current) => current?.filter((r) => r.id !== project.id) ?? []);
+      setSelected("");
+      setRaw("");
+      setPromptText("");
+      setNotice(`Project ${project.name} deleted.`);
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const clear = async () => {
     if (!selected) return;
     setBusy(true);
@@ -145,6 +165,9 @@ export default function Projects() {
           </table>
           <div style={{ flex: 1, minWidth: 320 }}>
             <h3>{selected || "Select a project"}</h3>
+            <button type="button" disabled={busy || !selected} onClick={remove}>
+              Delete project
+            </button>
             <label>
               Environment (one KEY=VALUE per line)
               <textarea

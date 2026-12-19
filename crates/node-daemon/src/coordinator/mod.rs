@@ -40,6 +40,9 @@ pub async fn run_transport(cfg: Config, cred: SavedCredential) -> Result<()> {
                 .unwrap_or_else(|_| Client::new())
         }
     };
+    if cfg.sandbox == crate::sandbox::SandboxKind::Docker {
+        tokio::spawn(crate::sandbox::reap_deleted_projects(cfg.clone(), client.clone()));
+    }
     let sem = Arc::new(Semaphore::new(cfg.max_concurrency as usize));
 
     // Startup recovery: redeliver durable completions, reap orphaned artifact

@@ -75,6 +75,15 @@ fn provider_429_backoff(retry: u32, exponential: bool, max_secs: u64) -> Duratio
 }
 
 pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) -> Result<()> {
+    if cfg.sandbox == sandbox::SandboxKind::Docker {
+        if let Some(lease) = sandbox::lease_project(&cfg, &client, &assignment.repository).await? {
+            return sandbox::with_project(lease, run_attempt_inner(cfg, client, assignment)).await;
+        }
+    }
+    run_attempt_inner(cfg, client, assignment).await
+}
+
+async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) -> Result<()> {
     /// Reclaim the worktree + branch on an early exit AFTER prepare_workspace
     /// but BEFORE the normal finalize path (ack-rejected / adapter-missing).
     /// Without this those paths leaked the worktree dir/gitlink to the 24 h
@@ -128,14 +137,13 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
             Err(e) => tracing::warn!("upstream {sha} changes.patch fetch error: {e}"),
         }
     }
+    let workspace_override = sandbox::project_workspace();
     let ws = tokio::task::spawn_blocking(move || {
-        git::prepare_workspace(
-            &repo_root,
-            &ws_root,
-            &prep_assignment,
-            &upstream,
-            &upstream_patches,
-        )
+        if workspace_override.is_some() {
+            git::prepare_workspace_at(&repo_root, &ws_root, &prep_assignment, &upstream, &upstream_patches, workspace_override)
+        } else {
+            git::prepare_workspace(&repo_root, &ws_root, &prep_assignment, &upstream, &upstream_patches)
+        }
     })
     .await??;
     tracing::info!(attempt_id = %assignment.attempt_id, git = ws.is_git, "starting attempt");

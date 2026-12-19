@@ -811,10 +811,21 @@ pub fn prepare_workspace(
     upstream_commits: &[String],
     upstream_patches: &[(String, Vec<u8>)],
 ) -> Result<Workspace> {
+    prepare_workspace_at(repository_root, workspace_root, assignment, upstream_commits, upstream_patches, None)
+}
+
+pub fn prepare_workspace_at(
+    repository_root: &Path,
+    workspace_root: &Path,
+    assignment: &Assignment,
+    upstream_commits: &[String],
+    upstream_patches: &[(String, Vec<u8>)],
+    workspace_override: Option<PathBuf>,
+) -> Result<Workspace> {
     // Hardening P2 item 35: periodically refresh quota metrics from disk.
     update_quota_metrics(repository_root, workspace_root);
 
-    let ws = workspace_root.join(&assignment.attempt_id);
+    let ws = workspace_override.unwrap_or_else(|| workspace_root.join(&assignment.attempt_id));
     std::fs::create_dir_all(&ws)?;
     if assignment.git_url.is_empty() {
         // Project assembly: a plain-dir worktree that must become a repo —

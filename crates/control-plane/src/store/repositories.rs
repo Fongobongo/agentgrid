@@ -54,6 +54,35 @@ impl Store {
         })
     }
 
+    pub async fn project_ids(&self) -> Result<std::collections::BTreeMap<String, String>> {
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT name, id FROM repositories")
+            .fetch_all(&self.pool).await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    pub async fn delete_repository(&self, id: &str) -> Result<bool> {
+        let mut tx = self.write_txn().await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tasks WHERE repository = (SELECT name FROM repositories WHERE id = ?) AND status IN ('queued','assigned','running','validating')",
+        ).bind(id).fetch_one(&mut *tx).await?;
+        anyhow::ensure!(active == 0, "project has active tasks");
+        // A newly registered project with the same name must not inherit
+        // the deleted project's settings or chat selections.
+        for statement in [
+            "DELETE FROM project_environments WHERE repository = (SELECT name FROM repositories WHERE id = ?)",
+            "DELETE FROM project_agent_models WHERE repository = (SELECT name FROM repositories WHERE id = ?)",
+            "DELETE FROM project_toolchains WHERE repository = (SELECT name FROM repositories WHERE id = ?)",
+            "DELETE FROM telegram_chat_projects WHERE repository = (SELECT name FROM repositories WHERE id = ?)",
+            "UPDATE project_selection SET repository = '' WHERE repository = (SELECT name FROM repositories WHERE id = ?)",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(statement)).bind(id).execute(&mut *tx).await?;
+        }
+        let result = sqlx::query("DELETE FROM repositories WHERE id = ?")
+            .bind(id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() != 0)
+    }
+
     pub async fn update_repository(
         &self,
         id: &str,
