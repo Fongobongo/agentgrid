@@ -144,7 +144,7 @@ fn omp_args(prompt: &str, unsafe_unattended: bool) -> (Vec<String>, Option<PathB
     // unsafe unattended execution; the node's Docker sandbox confines that
     // execution to the mounted worktree.
     if unsafe_unattended {
-        args.push("--yolo".into());
+        args.push("--approval-mode=yolo".into());
     }
     let config = omp_provider_config();
     if let Some(path) = config.as_ref() {

@@ -561,6 +561,15 @@ fn adapter_env_from_config(data_dir: &Path) -> Vec<(String, String)> {
             saved.push((key, value));
         }
     }
+    // The subprocess receives a clean environment, including Docker exec.
+    // Forward the operator's acknowledged unattended setting explicitly.
+    if agentgrid_adapters::unsafe_unattended_from_env()
+        && agentgrid_adapters::unsafe_ack_from_env()
+        && sandbox::unsafe_env_guard(sandbox::SandboxKind::from_env()).is_empty()
+    {
+        saved.retain(|(key, _)| key != "AGENTGRID_UNSAFE_UNATTENDED");
+        saved.push(("AGENTGRID_UNSAFE_UNATTENDED".into(), "1".into()));
+    }
     saved
 }
 
