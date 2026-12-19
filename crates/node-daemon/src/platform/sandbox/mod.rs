@@ -4,8 +4,8 @@
 //! can be confined to a container (Docker/Podman/microVM), a systemd
 //! transient scope (cgroups v2) or an unprivileged user namespace
 //! (bubblewrap, ADR 0022) instead of sharing the node's full environment. The
-//! default `NoSandbox` runs the agent directly in the worktree (legacy
-//! behavior). Configured via `AGENTGRID_SANDBOX`
+//! default is Docker; an explicit `none` runs directly in the worktree.
+//! Configured via `AGENTGRID_SANDBOX`
 //! (`none` | `docker` | `systemd` | `bwrap`) and `AGENTGRID_SANDBOX_IMAGE`.
 //!
 //! `sandbox_command` returns the `(program, args)` to spawn: either the raw
@@ -84,7 +84,7 @@ impl SandboxKind {
     /// into "run the agent directly on the host", which is the one outcome this
     /// setting exists to prevent (finding 16).
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
-        let value = raw.unwrap_or_default().trim().to_ascii_lowercase();
+        let value = raw.unwrap_or("docker").trim().to_ascii_lowercase();
         match value.as_str() {
             "" | "none" | "off" => Ok(SandboxKind::None),
             "docker" | "podman" => Ok(SandboxKind::Docker),
@@ -134,13 +134,13 @@ pub fn check_startup_config(unsafe_acknowledged: bool) -> anyhow::Result<()> {
         let production = agentgrid_common::deploy_env_fail_closed().is_production();
         if production {
             anyhow::bail!(
-                "no sandbox is configured (AGENTGRID_SANDBOX is unset or 'none') with \
+                "no sandbox is configured (AGENTGRID_SANDBOX is explicitly disabled) with \
                  AGENTGRID_ENV=production: attempts would run directly on the host; \
                  set docker, systemd or bwrap"
             );
         }
         tracing::warn!(
-            "AGENTGRID_SANDBOX is unset: attempts run directly on the host with no \
+            "AGENTGRID_SANDBOX is disabled: attempts run directly on the host with no \
              isolation — set docker, systemd or bwrap"
         );
     }

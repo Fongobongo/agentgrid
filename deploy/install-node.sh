@@ -22,6 +22,8 @@ REPOS="$DATA_DIR/repos"
 # release tarball dir (default: ./bin relative to this script) holding the
 # prebuilt binaries + checksums.txt.
 ADAPTERS="mock"
+SANDBOX="${AGENTGRID_SANDBOX:-docker}"
+SANDBOX_IMAGE="${AGENTGRID_SANDBOX_IMAGE:-agentgrid-agent-runtime:local}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STAGING="$SCRIPT_DIR/bin"
 
@@ -65,8 +67,25 @@ for b in agentgrid-node-daemon "${adapter_list[@]/#/adapter-}"; do
 done
 command -v systemctl >/dev/null 2>&1 || { echo "systemd required"; exit 1; }
 
+# The default agent runtime is a separate image, built from the checkout
+# when available. Release-only installations may supply a prebuilt image.
+if [[ "$SANDBOX" == docker ]]; then
+  command -v docker >/dev/null 2>&1 || { echo "Docker is required for the default sandbox"; exit 1; }
+  docker info >/dev/null 2>&1 || { echo "Docker daemon is unavailable"; exit 1; }
+  if ! docker image inspect "$SANDBOX_IMAGE" >/dev/null 2>&1; then
+    if [[ -f "$SCRIPT_DIR/../Dockerfile.agent-sandbox" ]]; then
+      AGENTGRID_AGENT_SANDBOX_IMAGE="$SANDBOX_IMAGE" "$SCRIPT_DIR/build-agent-sandbox.sh"
+    else
+      docker pull "$SANDBOX_IMAGE" || { echo "Supply a prebuilt AgentGrid agent runtime image using AGENTGRID_SANDBOX_IMAGE"; exit 1; }
+    fi
+  fi
+fi
+
 echo ">> creating user + directories"
 if ! id agentgrid >/dev/null 2>&1; then useradd -r -m -d "$DATA_DIR" agentgrid; fi
+if [[ "$SANDBOX" == docker ]]; then
+  usermod -aG docker agentgrid
+fi
 mkdir -p "$WORKSPACE" "$REPOS" "$DATA_DIR/data" "$DATA_DIR/artifacts"
 chown -R agentgrid:agentgrid "$DATA_DIR"
 
@@ -93,6 +112,8 @@ Group=agentgrid
 ExecStart=$BIN_DIR/agentgrid-node-daemon
 Restart=on-failure
 RestartSec=5
+Environment=AGENTGRID_SANDBOX=$SANDBOX
+Environment=AGENTGRID_SANDBOX_IMAGE=$SANDBOX_IMAGE
 Environment=AGENTGRID_SERVER=$SERVER
 Environment=AGENTGRID_NODE_NAME=$NAME
 Environment=AGENTGRID_DATA_DIR=$DATA_DIR/data

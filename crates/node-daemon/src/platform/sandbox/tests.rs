@@ -11,7 +11,7 @@ static ENV_LOCK: Mutex<()> = Mutex::new(());
 /// "no sandbox" — that is the one setting a typo must never weaken.
 #[test]
 fn an_unknown_sandbox_value_is_an_error_not_none() {
-    assert_eq!(SandboxKind::parse(None), Ok(SandboxKind::None));
+    assert_eq!(SandboxKind::parse(None), Ok(SandboxKind::Docker));
     assert_eq!(SandboxKind::parse(Some("")), Ok(SandboxKind::None));
     assert_eq!(SandboxKind::parse(Some("none")), Ok(SandboxKind::None));
     assert_eq!(SandboxKind::parse(Some("off")), Ok(SandboxKind::None));
@@ -1212,7 +1212,7 @@ fn sandbox_kind_parses_systemd_aliases() {
         assert_eq!(SandboxKind::from_env(), SandboxKind::Systemd, "{v}");
     }
     std::env::remove_var("AGENTGRID_SANDBOX");
-    assert_eq!(SandboxKind::from_env(), SandboxKind::None);
+    assert_eq!(SandboxKind::from_env(), SandboxKind::Docker);
 }
 
 #[test]

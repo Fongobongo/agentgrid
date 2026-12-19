@@ -165,6 +165,14 @@ Only the `claude` adapter is wired end-to-end today (see
        # commit it; every attempt then appends the file as a "Project brain"
        # block to the prompt (absent file = no block, never a hard dependency)
 
+Docker is the default agent sandbox for every registered project. Build its
+runtime image on each Docker-capable node with `deploy/build-agent-sandbox.sh` (or
+set `AGENTGRID_SANDBOX_IMAGE` to a prebuilt equivalent). Project containers survive
+individual tasks and are removed after the project is deleted in the control
+plane. For provider APIs, configure the node egress policy as appropriate, e.g.
+`AGENTGRID_SANDBOX_NETWORK=unrestricted`. Explicit sandbox overrides remain
+available for nodes using other isolation backends.
+
 By default the adapter runs **without** permission bypass, so an unattended
 run will pause at the first interactive prompt. For unattended operation use a
 sandbox (`AGENTGRID_SANDBOX=docker`) plus the explicit opt-in

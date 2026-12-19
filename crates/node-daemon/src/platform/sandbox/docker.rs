@@ -3,15 +3,10 @@
 use super::*;
 
 pub async fn inspect_container_oom(attempt_id: &str) -> Option<String> {
-    let sandbox = std::env::var("AGENTGRID_SANDBOX").unwrap_or_default();
-    if sandbox.is_empty() || sandbox == "none" {
-        return None;
-    }
-    if matches!(
-        sandbox.trim().to_ascii_lowercase().as_str(),
-        "systemd" | "systemd-scope" | "cgroups"
-    ) {
-        return inspect_scope_oom(attempt_id).await;
+    match SandboxKind::from_env() {
+        SandboxKind::None | SandboxKind::Bwrap => return None,
+        SandboxKind::Systemd => return inspect_scope_oom(attempt_id).await,
+        SandboxKind::Docker => {}
     }
     let runtime =
         std::env::var("AGENTGRID_SANDBOX_RUNTIME").unwrap_or_else(|_| "docker".to_string());
@@ -44,16 +39,13 @@ pub async fn inspect_container_oom(attempt_id: &str) -> Option<String> {
 /// `SandboxKind` from). Failures only warn: the startup orphan sweep
 /// remains the backstop.
 pub async fn remove_sandbox_container(attempt_id: &str) {
-    let sandbox = std::env::var("AGENTGRID_SANDBOX").unwrap_or_default();
-    if matches!(
-        sandbox.trim().to_ascii_lowercase().as_str(),
-        "systemd" | "systemd-scope" | "cgroups"
-    ) {
-        kill_scope_unit(attempt_id).await;
-        return;
-    }
-    if sandbox.is_empty() || sandbox == "none" {
-        return;
+    match SandboxKind::from_env() {
+        SandboxKind::None | SandboxKind::Bwrap => return,
+        SandboxKind::Systemd => {
+            kill_scope_unit(attempt_id).await;
+            return;
+        }
+        SandboxKind::Docker => {}
     }
     let runtime =
         std::env::var("AGENTGRID_SANDBOX_RUNTIME").unwrap_or_else(|_| "docker".to_string());
@@ -388,7 +380,7 @@ pub(super) fn docker_run_head(
 /// `AGENTGRID_SANDBOX_IMAGE_DIGEST` is set and the image is a bare tag.
 pub(crate) fn image_ref() -> String {
     let image =
-        std::env::var("AGENTGRID_SANDBOX_IMAGE").unwrap_or_else(|_| "ubuntu:24.04".to_string());
+        std::env::var("AGENTGRID_SANDBOX_IMAGE").unwrap_or_else(|_| "agentgrid-agent-runtime:local".to_string());
     if image.contains('@') {
         return image;
     }
