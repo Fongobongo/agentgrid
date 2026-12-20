@@ -77,7 +77,16 @@ fn translate(line: &str, saw_error: &mut bool) -> Vec<Value> {
             if reason == "error" || reason == "aborted" {
                 *saw_error = true;
             }
-            vec![json!({"type":"result", "payload":{"text":text, "is_error":*saw_error}})]
+            // The final event can contain the complete plan even when
+            // intermediate text was streamed as partial fragments.
+            let mut out = Vec::new();
+            if !*saw_error {
+                out.extend(agentgrid_adapters::plan_blocks(text)
+                    .into_iter()
+                    .map(|plan| json!({"type":"plan", "payload":{"text":plan}})));
+            }
+            out.push(json!({"type":"result", "payload":{"text":text, "is_error":*saw_error}}));
+            out
         }
         "error" => {
             *saw_error = true;
