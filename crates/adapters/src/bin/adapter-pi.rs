@@ -208,6 +208,15 @@ fn assistant_text(msg: &serde_json::Value) -> String {
         .unwrap_or_default()
 }
 
+fn assistant_error(message: &serde_json::Value) -> Option<&str> {
+    message.get("errorMessage").and_then(|v| v.as_str()).filter(|v| !v.is_empty())
+        .or_else(|| match message.get("stopReason").and_then(|v| v.as_str()) {
+            Some("error") => Some("assistant stopped with an error"),
+            Some("aborted") => Some("assistant aborted"),
+            _ => None,
+        })
+}
+
 /// Running aggregate over agent_end usage (when present).
 #[derive(Default)]
 struct Usage {
@@ -224,7 +233,7 @@ fn add_usage(u: &mut Usage, message: &serde_json::Value) {
 }
 
 /// Translate one Pi `--mode json` event line into agentgrid events.
-fn translate(line: &str, saw_error: &mut bool, usage: &mut Usage) -> Vec<serde_json::Value> {
+fn translate(line: &str, terminal_error: &mut bool, usage: &mut Usage) -> Vec<serde_json::Value> {
     let mut out = Vec::new();
     let v: serde_json::Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -243,9 +252,8 @@ fn translate(line: &str, saw_error: &mut bool, usage: &mut Usage) -> Vec<serde_j
         "tool_execution_end" => {
             let name = v.get("toolName").and_then(|x| x.as_str()).unwrap_or("");
             let is_err = v.get("isError").and_then(|x| x.as_bool()).unwrap_or(false);
-            if is_err {
-                *saw_error = true;
-            }
+            // Tool errors are part of the agent's feedback loop. The
+            // model may correct the call and finish successfully.
             out.push(json!({ "type": "tool_call", "payload": {
                 "name": name, "result": v.get("result").cloned().unwrap_or(serde_json::Value::Null),
                 "error": is_err } }));
@@ -253,9 +261,10 @@ fn translate(line: &str, saw_error: &mut bool, usage: &mut Usage) -> Vec<serde_j
         "message_end" | "message_update" => {
             if let Some(m) = v.get("message") {
                 if m.get("role").and_then(|x| x.as_str()) == Some("assistant") {
-                    if let Some(error) = m.get("errorMessage").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
-                        if t == "message_end" {
-                            *saw_error = true;
+                    if t == "message_end" {
+                        let error = assistant_error(m);
+                        *terminal_error = error.is_some();
+                        if let Some(error) = error {
                             out.push(json!({ "type": "error", "payload": { "text": error } }));
                         }
                     }
@@ -273,15 +282,20 @@ fn translate(line: &str, saw_error: &mut bool, usage: &mut Usage) -> Vec<serde_j
             // Emit a result event with the last assistant text + aggregate
             // usage into a single progress event.
             if let Some(msgs) = v.get("messages").and_then(|x| x.as_array()) {
+                // Only the final assistant message determines whether the
+                // run recovered from earlier provider or tool failures.
+                if let Some(last) = msgs.iter().rev().find(|m| m.get("role").and_then(|x| x.as_str()) == Some("assistant")) {
+                    let error = assistant_error(last);
+                    if let Some(error) = error {
+                        if !*terminal_error {
+                            out.push(json!({ "type": "error", "payload": { "text": error } }));
+                        }
+                    }
+                    *terminal_error = error.is_some();
+                }
                 let mut answer = String::new();
                 for m in msgs.iter().rev() {
                     if m.get("role").and_then(|x| x.as_str()) == Some("assistant") {
-                        if let Some(error) = m.get("errorMessage").and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
-                            if !*saw_error {
-                                out.push(json!({ "type": "error", "payload": { "text": error } }));
-                            }
-                            *saw_error = true;
-                        }
                         add_usage(usage, m);
                         if answer.is_empty() {
                             let t = assistant_text(m);
@@ -366,10 +380,10 @@ pub fn main() {
 
     let stdout = child.stdout.take().unwrap();
     let reader = BufReader::new(stdout);
-    let mut saw_error = false;
+    let mut terminal_error = false;
     let mut usage = Usage::default();
     for line in reader.lines().map_while(Result::ok) {
-        for ev in translate(&line, &mut saw_error, &mut usage) {
+        for ev in translate(&line, &mut terminal_error, &mut usage) {
             emit_event(ev);
         }
     }
@@ -383,7 +397,7 @@ pub fn main() {
     };
     let _ = err_thread.join();
     let code = status.code().unwrap_or(1);
-    std::process::exit(if saw_error && code == 0 { 1 } else { code });
+    std::process::exit(if terminal_error && code == 0 { 1 } else { code });
 }
 
 #[cfg(test)]
@@ -415,8 +429,9 @@ mod tests {
         let bad = json!({"type":"tool_execution_end","toolCallId":"b","toolName":"bash",
                          "result":{},"isError":true})
         .to_string();
-        translate(&bad, &mut err, &mut u);
-        assert!(err);
+        let evs = translate(&bad, &mut err, &mut u);
+        assert_eq!(evs[0]["payload"]["error"], true);
+        assert!(!err, "tool failures can be recovered by the agent");
     }
 
     #[test]
