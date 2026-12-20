@@ -159,12 +159,10 @@ async fn probe_one(
             http.post(&url).bearer_auth(token).json(&body),
             provider,
         );
-        // NVIDIA hosted inference can queue longer than the ordinary
-        // 30-second probe deadline. Match the requested server poll window
-        // with a slightly longer client timeout.
+        // Let NVIDIA finish its server-side poll before the ordinary
+        // 30-second inference probe deadline.
         if provider.eq_ignore_ascii_case("nvidia") {
-            request = request.header("NVCF-POLL-SECONDS", "120")
-                .timeout(Duration::from_secs(150));
+            request = request.header("NVCF-POLL-SECONDS", "25");
         }
         let response = request
         .send()
