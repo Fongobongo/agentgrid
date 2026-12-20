@@ -155,10 +155,18 @@ async fn probe_one(
         })
     };
     let out = async {
-        let response = client_headers(
+        let mut request = client_headers(
             http.post(&url).bearer_auth(token).json(&body),
             provider,
-        )
+        );
+        // NVIDIA hosted inference can queue longer than the ordinary
+        // 30-second probe deadline. Match the requested server poll window
+        // with a slightly longer client timeout.
+        if provider.eq_ignore_ascii_case("nvidia") {
+            request = request.header("NVCF-POLL-SECONDS", "120")
+                .timeout(Duration::from_secs(150));
+        }
+        let response = request
         .send()
         .await?
         .error_for_status()?;
@@ -169,7 +177,8 @@ async fn probe_one(
     let value = match out {
         Ok(v) => v,
         Err(e) => {
-            let msg: String = scrub(&e.to_string(), token).chars().take(500).collect();
+            let detail = if e.is_timeout() { format!("request timed out: {e}") } else { e.to_string() };
+            let msg: String = scrub(&detail, token).chars().take(500).collect();
             return (latency, false, Some(msg));
         }
     };

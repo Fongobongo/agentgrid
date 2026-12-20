@@ -63,13 +63,16 @@ fn yaml_string(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into())
 }
 
-/// Build an ephemeral OMP provider overlay from the selected CP task values.
-/// The API token itself is never written to disk; only its environment key is.
-fn omp_provider_config() -> Option<PathBuf> {
-    let route = std::env::var("MODEL").ok()?;
-    let (provider, model) = route.split_once('/')?;
+/// Build OMP's model registry from the selected CP task values. Keep a
+/// separate registry per route so sessions and model metadata persist within
+/// the project container without overwriting another provider's settings.
+/// Only the environment variable name is written, never the API token.
+fn omp_provider_config(route: &str) -> std::io::Result<Option<PathBuf>> {
+    let Some((provider, model)) = route.split_once('/') else {
+        return Ok(None);
+    };
     if provider.is_empty() || model.is_empty() {
-        return None;
+        return Ok(None);
     }
     let stem: String = provider
         .chars()
@@ -97,9 +100,22 @@ fn omp_provider_config() -> Option<PathBuf> {
         "nvidia" => ("NVIDIA_API_KEY".to_string(), "NVIDIA_BASE_URL".to_string()),
         _ => (format!("{stem}_API_KEY"), format!("{stem}_BASE_URL")),
     };
-    let base_url = std::env::var(&base_key).ok()?;
-    if base_url.trim().is_empty() {
-        return None;
+    let base_url = std::env::var("AGENTGRID_PROVIDER_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var(&base_key).ok().filter(|v| !v.trim().is_empty()));
+    let Some(base_url) = base_url else {
+        return Ok(None);
+    };
+    let api_key = if std::env::var("AGENTGRID_PROVIDER_API_KEY")
+        .is_ok_and(|v| !v.trim().is_empty())
+    {
+        "AGENTGRID_PROVIDER_API_KEY".to_string()
+    } else {
+        api_key
+    };
+    if !std::env::var(&api_key).is_ok_and(|v| !v.trim().is_empty()) {
+        return Err(std::io::Error::other(format!("missing API key environment variable {api_key} for {provider}")));
     }
     let api = match provider.to_ascii_lowercase().as_str() {
         "anthropic" => "anthropic-messages",
@@ -127,17 +143,34 @@ fn omp_provider_config() -> Option<PathBuf> {
         yaml_string(model),
         yaml_string(&format!("{provider}/{model}")),
     );
-    let path = std::env::temp_dir().join(format!("agentgrid-omp-model-{}.yml", std::process::id()));
-    std::fs::write(&path, config).ok()?;
+    let fingerprint = agentgrid_common::sha256_hex(config.as_bytes());
+    let root = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".omp")
+        .join("agentgrid-models")
+        .join(fingerprint);
+    std::fs::create_dir_all(&root)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
     }
-    Some(path)
+    // models.yml is loaded by the active agent directory. --config only
+    // loads general config.yml settings and cannot register a model.
+    let path = root.join("models.yml");
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_nanos();
+    let temporary = root.join(format!(".models-{}-{nonce}.tmp", std::process::id()));
+    std::fs::write(&temporary, config)?;
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(Some(root))
 }
 
-fn omp_args(prompt: &str, unsafe_unattended: bool) -> (Vec<String>, Option<PathBuf>) {
+fn omp_args(prompt: &str, unsafe_unattended: bool) -> std::io::Result<(Vec<String>, Option<PathBuf>)> {
     let mut args = vec!["--mode".into(), "json".into(), "-p".into()];
     // OMP's approval prompt cannot be answered by AgentGrid's wrapper stream.
     // Permit it to run tools only when the node operator explicitly enables
@@ -146,19 +179,18 @@ fn omp_args(prompt: &str, unsafe_unattended: bool) -> (Vec<String>, Option<PathB
     if unsafe_unattended {
         args.push("--approval-mode=yolo".into());
     }
-    let config = omp_provider_config();
-    if let Some(path) = config.as_ref() {
-        args.push("--config".into());
-        args.push(path.display().to_string());
-    }
+    let mut config = None;
     if let Ok(model) = std::env::var("MODEL") {
-        if !model.trim().is_empty() {
+        let model = model.trim();
+        if !model.is_empty() {
+            let model = model.strip_prefix("ag-").unwrap_or(model);
+            config = omp_provider_config(model)?;
             args.push("--model".into());
-            args.push(model);
+            args.push(model.to_string());
         }
     }
     args.push(prompt.to_string());
-    (args, config)
+    Ok((args, config))
 }
 
 /// Text content of an assistant message (concatenate content blocks of the
@@ -301,12 +333,21 @@ pub fn main() {
     let unsafe_unattended = agentgrid_adapters::unsafe_unattended_from_env();
     agentgrid_adapters::warn_unsafe("adapter-pi", unsafe_unattended, false);
     let (args, omp_config) = if is_omp {
-        omp_args(&prompt, unsafe_unattended)
+        match omp_args(&prompt, unsafe_unattended) {
+            Ok(value) => value,
+            Err(error) => {
+                emit_event(json!({ "type": "error", "payload": { "text": format!("OMP model registration failed: {error}") } }));
+                std::process::exit(1);
+            }
+        }
     } else {
         (pi_args(&prompt), None)
     };
     let mut cmd = Command::new(&bin);
     cmd.args(&args);
+    if let Some(directory) = omp_config.as_ref() {
+        cmd.env("PI_CODING_AGENT_DIR", directory);
+    }
     let mut child = match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -341,9 +382,6 @@ pub fn main() {
         }
     };
     let _ = err_thread.join();
-    if let Some(path) = omp_config {
-        let _ = std::fs::remove_file(path);
-    }
     let code = status.code().unwrap_or(1);
     std::process::exit(if saw_error && code == 0 { 1 } else { code });
 }
