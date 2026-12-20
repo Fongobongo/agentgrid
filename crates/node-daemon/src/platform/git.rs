@@ -593,12 +593,9 @@ fn git_out_bytes(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     if !out.status.success() {
         anyhow::bail!("git {:?} failed", args);
     }
-    let mut v = out.stdout;
-    // Mirror git_out's trim of a single trailing newline.
-    if v.last() == Some(&b'\n') {
-        v.pop();
-    }
-    Ok(v)
+    // A Git patch is a byte stream, including its terminating newline.
+    // Removing it makes an otherwise valid patch fail as corrupt.
+    Ok(out.stdout)
 }
 
 /// Plan 2.5: initialize worktree submodules. The fast path (no
@@ -956,6 +953,20 @@ pub fn prepare_workspace_at(
     let _flock = RepoFlock::acquire(repository_root, repo, std::time::Duration::from_secs(60))?;
     REPO_LOCK_WAIT_MS.fetch_add(lock_started.elapsed().as_millis() as u64, Ordering::Relaxed);
 
+    // A mirror's wildcard fetch refspec includes locally-created agent
+    // branches. Protect them from pruning while other attempts are running.
+    let protected_refspec = "^refs/heads/agent/*";
+    let protect_agent_branches = |mirror: &Path| -> Result<()> {
+        let configured = git_out(mirror, &["config", "--get-all", "remote.origin.fetch"])?;
+        if !configured.lines().any(|line| line == protected_refspec) {
+            git(mirror, &["config", "--add", "remote.origin.fetch", protected_refspec])?;
+        }
+        Ok(())
+    };
+    if repo_dir.join("HEAD").exists() {
+        protect_agent_branches(&repo_dir)?;
+    }
+
     // Stage 2.3 (bare mirror): keep a single bare `--mirror` clone per repo so
     // the shared clone has no working tree and no HEAD to mutate — attempts no
     // longer `checkout -B` a branch into the shared clone (which flapped HEAD
@@ -995,6 +1006,7 @@ pub fn prepare_workspace_at(
                 }
                 std::fs::create_dir_all(repository_root)?;
                 git(repository_root, &["clone", "--mirror", "--", gurl, repo])?;
+                protect_agent_branches(&repo_dir)?;
                 // Hardening P2 item 35: check repo cache quota after clone.
                 if let Ok(size) = dir_size(repository_root) {
                     check_repo_cache_quota(size)?;
@@ -1117,34 +1129,25 @@ pub fn prepare_workspace_at(
     // network in the sandbox, bad URL) the prepare fails closed with a
     // clear error naming submodules.
     init_worktree_submodules(&ws)?;
-    // Stage 8 / line 239 / line 240: land upstream worker commits into
-    // this worktree before the agent runs.
-    //  - Integrator: cherry-pick *each* upstream worker commit so the worktree
-    //    starts from the integrated worker changes (an integration branch).
-    //  - Verifier: cherry-pick its (usually single) upstream worker commit so
-    //    the worktree starts at the worker's tree on top of the base — letting
-    //    the verifier read the worker's change for the verdict, without ever
-    //    seeing the worker's private transcripts (ADR: handoffs reference
-    //    commits, not logs; isolation holds because the worktree only has the
-    //    commit, never the worker's logs).
-    // Each upstream SHA is fetched (best-effort, may already be in the mirror)
-    // and cherry-picked onto the new branch. A conflicting commit aborts the
-    // cherry-pick and surfaces to the agent via a non-zero prep error; no
-    // partial state is committed (the worktree stays on the clean
-    // `start_point`).
+    // Land upstream changes before a dependent worker or verifier runs.
+    // Merge related histories so cumulative worker changes remain intact.
+    // Unrelated or unavailable commits use the producer's binary patch.
     if !upstream_commits.is_empty() {
-        apply_upstream(
+        if let Err(error) = apply_upstream(
             ws.to_str().unwrap_or(""),
             Some(&repo_dir),
             upstream_commits,
             upstream_patches,
-        )?;
+        ) {
+            cleanup_workspace(&ws, Some(&repo_dir), Some(&branch));
+            return Err(error);
+        }
     }
 
     /// Land upstream worker outputs into a worktree before the agent runs.
     /// Shared by the linked-worktree path (integrator/verifier/collector on a
     /// mirror) and the scaffold path (fresh `git init`, no mirror): each SHA is
-    /// cherry-picked when its object is reachable, else the worker's
+    /// merged when its history is reachable and related, else the worker's
     /// `changes.patch` artifact is applied with `git apply --3way`. `repo_dir`
     /// is the mirror to fetch from (`None` = standalone repo, fetch skipped —
     /// every SHA falls through to its patch).
@@ -1157,7 +1160,7 @@ pub fn prepare_workspace_at(
         for sha in upstream_commits {
             validate_token(sha)?;
             // Best-effort: ensure the commit object is present in the local
-            // mirror so cherry-pick can resolve it. Stage 8 / line 257:
+            // mirror so the merge can resolve it. Stage 8 / line 257:
             // without a shared Git remote the SHA may never arrive — fall
             // back to the worker's `changes.patch` artifact fetched from the
             // control plane and applied with `git apply --3way`. Standalone
@@ -1175,45 +1178,60 @@ pub fn prepare_workspace_at(
                 .status()
                 .map(|s| s.success())
                 .unwrap_or(false);
-            if have_obj {
-                let cp = git_cmd()
-                    .args([
-                        "-c",
-                        "user.name=agentgrid",
-                        "-c",
-                        "user.email=agentgrid@agentgrid",
-                        "cherry-pick",
-                        sha,
-                    ])
+            let patch = upstream_patches.iter().find(|(s, _)| s == sha);
+            // Merge related histories so a dependent worker's cumulative
+            // changes and ancestry are retained. Git naturally ignores an
+            // already-integrated ancestor.
+            let related = have_obj && git_cmd()
+                .args(["merge-base", "HEAD", sha])
+                .current_dir(ws_path)
+                .output()
+                .map(|out| out.status.success())
+                .unwrap_or(false);
+            if related {
+                let merged = git_cmd()
+                    .args(["-c", "user.name=agentgrid", "-c", "user.email=agentgrid@agentgrid",
+                        "merge", "--no-edit", sha])
                     .current_dir(ws_path)
                     .output()?;
-                if !cp.status.success() {
-                    // Plan 1.2 (#11): deterministic auto-resolve pass before
-                    // giving up. Only touches trivial patterns; anything still
-                    // conflicted keeps the old bail-out (LLM/manual path).
+                if !merged.status.success() {
                     if resolve_trivial_conflicts(ws_path)? {
+                        // The resolver stages files; finish the merge to keep
+                        // the parent relationship for downstream workers.
+                        git(Path::new(ws_path), &["-c", "user.name=agentgrid", "-c",
+                            "user.email=agentgrid@agentgrid", "commit", "--no-edit"])?;
                         continue;
                     }
-                    let _ = git_cmd()
-                        .args(["cherry-pick", "--abort"])
-                        .current_dir(ws_path)
-                        .status();
-                    anyhow::bail!(
-                        "integrator cherry-pick of upstream commit {sha} conflicted; \
-                         merged branches need manual resolution or non-conflicting workers"
-                    );
+                    let _ = git_cmd().args(["merge", "--abort"]).current_dir(ws_path).status();
+                    anyhow::bail!("upstream merge of {sha} conflicted: {}", String::from_utf8_lossy(&merged.stderr));
                 }
                 continue;
             }
-            // SHA not reachable via the shared remote: apply the worker's
-            // binary patch artifact fetched from the control plane.
-            let Some(patch) = upstream_patches.iter().find(|(s, _)| s == sha) else {
-                tracing::warn!(
-                    "integrator: upstream commit {sha} not reachable and no \
-                     changes.patch artifact available; skipping this upstream"
-                );
+            // An empty artifact from an unrelated root commit is a verified
+            // no-op. Related commits above are still merged: their ancestry
+            // may record intentional deletions of earlier worker output.
+            if patch.is_some_and(|(_, bytes)| bytes.is_empty()) {
                 continue;
+            }
+            // Older root commits and cross-node commits without shared
+            // history must be applied as the producer's base-relative patch.
+            let Some(patch) = patch else {
+                anyhow::bail!("upstream commit {sha} has no shared history and no changes.patch artifact");
             };
+            // A cumulative artifact may already have landed through another
+            // dependency. Reverse-check it before applying.
+            let mut reverse = git_cmd()
+                .args(["apply", "--reverse", "--check", "-"])
+                .current_dir(ws_path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            use std::io::Write;
+            let _ = reverse.stdin.take().unwrap().write_all(&patch.1);
+            if reverse.wait()?.success() {
+                continue;
+            }
             let mut ap = git_cmd()
                 .args(["apply", "--3way", "--whitespace=nowarn", "-"])
                 .current_dir(ws_path)
@@ -1222,7 +1240,6 @@ pub fn prepare_workspace_at(
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .map_err(|e| anyhow::anyhow!("git apply spawn: {e}"))?;
-            use std::io::Write;
             {
                 let mut stdin = ap.stdin.take().unwrap();
                 stdin.write_all(&patch.1)?;
@@ -1238,7 +1255,7 @@ pub fn prepare_workspace_at(
                 );
             }
             // `git apply --3way` implies `--index`: the landed patch sits
-            // STAGED but uncommitted, and the NEXT upstream's cherry-pick
+            // STAGED but uncommitted, and the next upstream merge
             // refuses on a dirty index ("Your index contains uncommitted
             // changes"). Whenever a cross-host patch precedes a local
             // commit — exactly the collector-on-the-other-node assemble

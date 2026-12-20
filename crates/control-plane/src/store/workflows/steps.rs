@@ -483,15 +483,11 @@ impl Store {
         let Some(step_row) = step_row else {
             return Ok(Vec::new());
         };
-        // Both Integrator and Verifier depend on upstream worker commits:
-        // Integrator cherry-picks *all* upstream worker commits to integrate
-        // them; Verifier (usually a single upstream worker) cherry-picks its
-        // single upstream worker commit so its worktree starts at the worker's
-        // tree on top of the base — letting it review/read the worker's change
-        // without ever seeing the worker's private transcripts (ADR: handoffs
-        // reference commits, not logs). Non-workflow / no-deps steps yield [].
+        // Workers with dependencies, integrators, collectors and verifiers
+        // all need the upstream changes in their worktree. Architects only
+        // consume the front model's text handoff.
         let role: String = step_row.try_get("role").unwrap_or_default();
-        if !matches!(role.as_str(), "integrator" | "verifier" | "collector") {
+        if !matches!(role.as_str(), "worker" | "integrator" | "verifier" | "collector") {
             // An architect with dependencies consumes the front model's
             // *prompt* handoff, not its worktree. Cherry-picking that upstream
             // commit would try to merge a no-op base commit and fail.

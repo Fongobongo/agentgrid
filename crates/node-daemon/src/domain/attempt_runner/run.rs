@@ -127,8 +127,16 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
         );
         match client.get(&url).send().await {
             Ok(r) if r.status().is_success() => match r.bytes().await {
-                Ok(b) if !b.is_empty() => upstream_patches.push((sha.clone(), b.to_vec())),
-                _ => tracing::warn!("upstream {sha} changes.patch empty; will rely on git fetch"),
+                Ok(b) => {
+                    let mut patch = b.to_vec();
+                    // Older nodes stripped the final newline from git diff.
+                    // Restore it for previously published patch artifacts.
+                    if !patch.is_empty() && patch.last() != Some(&b'\n') {
+                        patch.push(b'\n');
+                    }
+                    upstream_patches.push((sha.clone(), patch));
+                }
+                Err(e) => tracing::warn!("upstream {sha} changes.patch read failed: {e}"),
             },
             Ok(r) => tracing::warn!(
                 "upstream {sha} changes.patch fetch status {}; will rely on git fetch",
