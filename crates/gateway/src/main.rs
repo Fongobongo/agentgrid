@@ -392,8 +392,6 @@ struct AnswerState {
     last_log: Option<String>,
 }
 
-/// Only announce a long-running agent after it has been quiet for a few
-/// seconds: quick turns must stay one message, long ones get an interim note.
 /// How long the gateway waits before giving up on a task. The old fixed
 /// 300 s cap made Telegram say "still running (timed out)" while the task
 /// itself kept working for 16 minutes and eventually succeeded. Never give
@@ -414,15 +412,6 @@ fn fallback_wait_secs() -> u64 {
         .and_then(|v| v.parse().ok())
         .unwrap_or(3600)
         .clamp(60, 7200)
-}
-
-fn should_send_progress(
-    elapsed: Duration,
-    terminal: bool,
-    already_sent: bool,
-    has_text: bool,
-) -> bool {
-    has_text && !terminal && !already_sent && elapsed >= Duration::from_secs(5)
 }
 
 impl AnswerState {
@@ -903,7 +892,6 @@ impl ControlPlane {
         adapter: &str,
         model: Option<&str>,
         repo: &str,
-        progress: Option<&(Arc<reqwest::Client>, String, i64)>,
     ) -> Result<String> {
         let mut req =
             CreateTaskRequest::new(prompt.to_string(), repo.to_string(), adapter.to_string());
@@ -928,7 +916,7 @@ impl ControlPlane {
         }
         let v: serde_json::Value = r.json().await.unwrap_or_default();
         let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
-        self.await_task_answer(id, progress).await
+        self.await_task_answer(id).await
     }
 
     /// Project chat: brain plans, executors implement. Models are resolved by
@@ -1090,7 +1078,6 @@ impl ControlPlane {
                     &front_adapter,
                     front_model.as_deref(),
                     repo,
-                    progress,
                 )
                 .await?;
             match parse_front_verdict(&verdict) {
@@ -1115,7 +1102,6 @@ impl ControlPlane {
                             &front_adapter,
                             front_model.as_deref(),
                             repo,
-                            progress,
                         )
                         .await?;
                     enriched.push_str(&format!("\n\ncode research ({q}):\n{found}\n"));
@@ -1127,7 +1113,6 @@ impl ControlPlane {
                             &front_adapter,
                             front_model.as_deref(),
                             repo,
-                            progress,
                         )
                         .await?;
                     enriched.push_str(&format!("\n\nweb research ({q}):\n{found}\n"));
@@ -1497,6 +1482,7 @@ impl ControlPlane {
                 | "mass_hash"
                 | "resource_usage"
                 | "model_fallback"
+                | "reasoning"
         )
     }
 
@@ -1595,14 +1581,9 @@ impl ControlPlane {
     /// Poll the task until it reaches a terminal state (or timeout), returning
     /// the best available answer text: the `result` event payload if the adapter
     /// emitted one, else the last `log`/`error` line, else the final status.
-    /// `progress` is `(client, chat sendMessage URL, chat id)`. A long agent
-    /// run used to leave the user staring at silence for minutes: send its
-    /// first real stdout as an interim notice, then the final answer.
-    async fn await_task_answer(
-        &self,
-        task_id: &str,
-        progress: Option<&(Arc<reqwest::Client>, String, i64)>,
-    ) -> Result<String> {
+    /// Ordinary chat and internal research are silent while running; the
+    /// Telegram typing action supplies progress until the final answer.
+    async fn await_task_answer(&self, task_id: &str) -> Result<String> {
         let started = std::time::Instant::now();
         let mut deadline: Option<std::time::Instant> = None;
         // Audit X-G2: resume by sequence cursor instead of re-reading the
@@ -1611,7 +1592,6 @@ impl ControlPlane {
         // double-counted).
         let mut last_seq: i64 = 0;
         let mut acc = AnswerState::default();
-        let mut progress_sent = false;
         loop {
             let status = self
                 .get(&format!("/v1/tasks/{}", enc(task_id)))
@@ -1649,18 +1629,6 @@ impl ControlPlane {
             }
             acc.add(&arr);
             let terminal = matches!(st, "succeeded" | "failed" | "cancelled");
-            if should_send_progress(
-                started.elapsed(),
-                terminal,
-                progress_sent,
-                acc.last_log.is_some(),
-            ) {
-                if let (Some((client, url, chat)), Some(text)) = (progress, acc.last_log.as_ref()) {
-                    let notice = format!("… {text}");
-                    send_telegram_text(client, url, *chat, &notice, None).await;
-                    progress_sent = true;
-                }
-            }
             if terminal {
                 break Ok(acc.best(task_id, &st));
             }
@@ -2811,7 +2779,7 @@ create one with:\n  /new <adapter> [repository]\n\
                     match ctl.append_message(&cid, &content).await {
                         Ok(task_id) => {
                             let reply = ctl
-                                .await_task_answer(&task_id, progress)
+                                .await_task_answer(&task_id)
                                 .await
                                 .unwrap_or_else(|e| e.to_string());
                             reply
@@ -3773,40 +3741,6 @@ mod tests {
             acc.best("t", "succeeded"),
             "Фоновый анализ завершён. Вот полная картина."
         );
-    }
-
-    #[test]
-    fn progress_notice_only_for_long_nonterminal_runs() {
-        assert!(!should_send_progress(
-            Duration::from_secs(2),
-            false,
-            false,
-            true
-        ));
-        assert!(should_send_progress(
-            Duration::from_secs(6),
-            false,
-            false,
-            true
-        ));
-        assert!(!should_send_progress(
-            Duration::from_secs(6),
-            true,
-            false,
-            true
-        ));
-        assert!(!should_send_progress(
-            Duration::from_secs(6),
-            false,
-            true,
-            true
-        ));
-        assert!(!should_send_progress(
-            Duration::from_secs(6),
-            false,
-            false,
-            false
-        ));
     }
 
     #[test]

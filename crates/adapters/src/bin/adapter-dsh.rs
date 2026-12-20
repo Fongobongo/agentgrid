@@ -28,7 +28,14 @@ fn translate(line: &str, saw_error: &mut bool) -> Vec<Value> {
     };
     let text = v.get("text").and_then(Value::as_str).unwrap_or("");
     match kind {
-        "text" | "thinking" => {
+        "thinking" => {
+            if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({"type":"log", "payload":{"text":text,"kind":"reasoning"}})]
+            }
+        }
+        "text" => {
             if text.is_empty() {
                 Vec::new()
             } else {
