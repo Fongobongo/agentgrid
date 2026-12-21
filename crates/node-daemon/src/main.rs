@@ -21,6 +21,7 @@ mod channels;
 mod coordinator;
 mod domain;
 mod io;
+mod opencode_proxy;
 mod platform;
 mod settings;
 mod setup_adapters;
@@ -1278,6 +1279,7 @@ async fn amain() -> Result<()> {
     let cred = load_or_enroll(&cfg).await?;
     crate::config::stash_credential(&cred);
     sandbox::set_node_id(&cred.node_id);
+    opencode_proxy::start().await?;
 
     // Peer relay (opt-in, `AGENTGRID_RELAY_LISTEN`): this node carries other
     // nodes' control-plane traffic, for peers that cannot reach the control

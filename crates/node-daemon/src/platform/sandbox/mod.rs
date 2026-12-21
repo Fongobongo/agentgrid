@@ -250,12 +250,36 @@ pub fn sandbox_prefix(
                 container_env,
                 limits,
             );
-            if let Some(command) = project::project_command(prefix.clone(), image_ref(), program) {
-                return command;
+            let socket = crate::opencode_proxy::docker_socket(program, container_env, network_mode);
+            let entry = if let Some(path) = socket {
+                // docker_run_head ends with the option terminator. Include the
+                // mount before fingerprinting a reusable project container.
+                prefix.splice(
+                    prefix.len() - 1..prefix.len() - 1,
+                    [
+                        "-v".into(),
+                        format!("{}:/agentgrid-opencode.sock:ro", path.display()),
+                    ],
+                );
+                "node"
+            } else {
+                program
+            };
+            let (bin, mut args) = project::project_command(prefix.clone(), image_ref(), entry)
+                .unwrap_or_else(|| {
+                    prefix.push(image_ref());
+                    prefix.push(entry.into());
+                    ("docker".into(), prefix)
+                });
+            if socket.is_some() {
+                args.extend([
+                    "-e".into(),
+                    include_str!("../../opencode_socket.cjs").into(),
+                    "--".into(),
+                    program.into(),
+                ]);
             }
-            prefix.push(image_ref());
-            prefix.push(program.into());
-            ("docker".into(), prefix)
+            (bin, args)
         }
         // Plan 6.11: workdir/env are already the daemon's own — the scope
         // only adds the cgroup boundary, so unlike docker there is no

@@ -139,6 +139,44 @@ Anything on stderr is forwarded to the daemon log. Use it for diagnostics
   claude adapter's safety ladder. Binary overridable via
   `AGENTGRID_CODEX_BIN`; model via `CODEX_MODEL`.
 
+### Using the OpenCode v2 daemon with DSH
+
+The optional node proxy exposes one free route, `deepseek-v4.1-flash-free`.
+The assigned adapter stays `dsh`. Each request runs the node user's
+`opencode run --archived --agent ag-bridge` in a fresh temporary directory.
+The CLI connects to its background service and starts it on demand.
+The generated agent denies all host tool actions. The OpenCode service
+can retain archived messages in its own local database. Use a dedicated
+node account and treat that database as sensitive.
+
+1. Install OpenCode v2 on the node's PATH. Check that `opencode models`
+   includes `opencode/deepseek-v4.1-flash-free`.
+2. Set `AGENTGRID_OPENCODE_PROXY_LISTEN` to a loopback address such as
+   `127.0.0.1:19481`. Run the catalog probe on the same host. For Docker,
+   the node mounts only the proxy socket into unrestricted DSH containers
+   using this provider. A small Node.js relay inside the container forwards
+   loopback connections to the socket. Restricted and offline containers
+   never get that mount.
+3. Set `AGENTGRID_OPENCODE_PROXY_TOKEN` to a random secret of at least
+   32 characters in the node's protected environment and restart the node.
+   The proxy is disabled when the listen setting is absent.
+4. Add a free catalog entry with provider `opencode-local`, model
+   `deepseek-v4.1-flash-free`, base URL `http://<address>:<port>/v1`
+   and the proxy token. Activate the entry for sealed delivery to DSH.
+   Verify the inference probe before adding it to the front fallback chain.
+   Ensure every eligible node can reach the intended endpoint.
+
+Both `GET /v1/models` and `POST /v1/chat/completions` require bearer
+authentication. The proxy supports text messages, normal and SSE responses,
+and automatic or disabled function selection. It translates a single JSON
+function request into a declared DSH tool call. This is a prompt-based
+translation. Tool results return in the next message history. Model sampling
+parameters and arbitrary OpenAI extensions are not forwarded. Limits are
+two concurrent completions, 120 seconds each, and 1 MiB per request.
+Quota errors before the first text part return HTTP 429 so the normal
+fallback policy can run. To disable, remove the route from the chain,
+disable the catalog entry, unset both node variables and restart the node.
+
 ### Codex configuration ("configurator")
 
 codex reads `$CODEX_HOME/config.toml` per attempt. CP-managed adapter env
