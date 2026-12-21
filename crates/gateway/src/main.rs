@@ -408,6 +408,9 @@ fn enc(seg: &str) -> String {
 /// generic `task … succeeded` reply instead.
 #[derive(Default)]
 struct AnswerState {
+    attempt: Option<String>,
+    rate_limited: bool,
+    invalid_result: bool,
     answer: Option<String>,
     first_log: Option<String>,
     last_log: Option<String>,
@@ -437,6 +440,43 @@ fn fallback_wait_secs() -> u64 {
 
 impl AnswerState {
     fn add(&mut self, events: &[serde_json::Value]) {
+        // Sequence numbers restart on fallback. Only the latest attempt can answer.
+        let mut start = 0;
+        for (i, event) in events.iter().enumerate() {
+            if let Some(id) = event["attempt_id"].as_str() {
+                if self.attempt.as_deref() != Some(id) {
+                    *self = Self {
+                        attempt: Some(id.to_owned()),
+                        ..Self::default()
+                    };
+                    start = i;
+                }
+            }
+        }
+        let events = &events[start..];
+        for e in events {
+            let payload = &e["payload"];
+            let text = payload["text"]
+                .as_str()
+                .or_else(|| payload.as_str())
+                .unwrap_or("");
+            match e["type"].as_str() {
+                Some("stderr" | "error" | "result")
+                    if text.contains("RATE_LIMIT")
+                        || text.contains("HTTP 429")
+                        || text.contains("429 Too Many Requests") =>
+                {
+                    self.rate_limited = true
+                }
+                _ => {}
+            }
+            if e["type"] == "error"
+                || (e["type"] == "result"
+                    && (payload["is_error"] == true || text.trim().is_empty()))
+            {
+                self.invalid_result = true;
+            }
+        }
         let (answer, first, last) = ControlPlane::scan_task_events(events);
         if answer.is_some() {
             self.answer = answer;
@@ -449,16 +489,39 @@ impl AnswerState {
         }
     }
 
-    fn best(&self, task_id: &str, status: &str) -> String {
-        self.answer.clone().unwrap_or_else(|| {
-            // The agent's last real stdout is its answer to the user; earlier
-            // lines are progress commentary ("I'll take a look…").
-            self.last_log
-                .clone()
-                .or_else(|| self.first_log.clone())
-                .unwrap_or_else(|| format!("task {task_id} {status}"))
-        })
+    fn finish(&self, task_id: &str, status: &str) -> Result<String> {
+        if status == "cancelled" {
+            bail!("Задача {task_id} отменена.");
+        }
+        if status != "succeeded" || self.invalid_result {
+            if self.rate_limited {
+                bail!("Модель временно недоступна из-за лимита запросов (HTTP 429). Повторите позже или выберите другую модель. Задача {task_id}.");
+            }
+            bail!("Задача {task_id} завершилась без корректного ответа ({status}).");
+        }
+        self.answer
+            .as_ref()
+            .or(self.last_log.as_ref())
+            .or(self.first_log.as_ref())
+            .filter(|text| !text.trim().is_empty())
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Пустой ответ модели для задачи {task_id}."))
     }
+}
+
+// The shared parser treats unmarked text as a brief. A Telegram chat must
+// have an explicit, nonempty decision before authorizing an assembly.
+fn project_verdict(text: &str) -> Result<FrontVerdict> {
+    let (tag, body) = text.split_once(':').unwrap_or_default();
+    if body.trim().is_empty()
+        || !matches!(
+            tag.trim().to_ascii_uppercase().as_str(),
+            "ANSWER" | "NEED_INFO" | "SUFFICIENT" | "SEARCH_CODE" | "SEARCH_WEB"
+        )
+    {
+        bail!("Модель не вернула решение по запросу. Сборка не запущена.");
+    }
+    Ok(parse_front_verdict(text))
 }
 
 impl ControlPlane {
@@ -1112,8 +1175,9 @@ impl ControlPlane {
         // asked back in chat, and the next turn re-runs the gate with the
         // answer already in the conversation history.
         let front_model = front.clone();
-        let mut enriched = goal.clone();
-        for _round in 0..3 {
+        let mut enriched = goal;
+        let mut searches = 0;
+        let brief = loop {
             let verdict = self
                 .gate_task(
                     &assembly_front_gate_prompt(&enriched),
@@ -1122,7 +1186,7 @@ impl ControlPlane {
                     repo,
                 )
                 .await?;
-            match parse_front_verdict(&verdict) {
+            match project_verdict(&verdict)? {
                 FrontVerdict::Answer(answer) => {
                     let answer = answer.trim().to_string();
                     return self.project_reply(cid, answer).await;
@@ -1131,9 +1195,9 @@ impl ControlPlane {
                     let question = format!("Need more info before planning: {q}");
                     return self.project_reply(cid, question).await;
                 }
-                FrontVerdict::Sufficient(brief) => {
-                    enriched = brief;
-                    break;
+                FrontVerdict::Sufficient(brief) => break brief,
+                FrontVerdict::SearchCode(_) | FrontVerdict::SearchWeb(_) if searches >= 3 => {
+                    bail!("Модель исчерпала попытки поиска. Сборка не запущена.");
                 }
                 FrontVerdict::SearchCode(q) => {
                     let found = self
@@ -1158,12 +1222,13 @@ impl ControlPlane {
                     enriched.push_str(&format!("\n\nweb research ({q}):\n{found}\n"));
                 }
             }
-        }
+            searches += 1;
+        };
 
         let r = self
             .post("/v1/assembly")
             .json(&serde_json::json!({
-                "goal": enriched,
+                "goal": brief,
                 "repository": repo,
                 "auto_push": !repo.is_empty(),
                 "adapter": worker_adapter,
@@ -1577,13 +1642,7 @@ impl ControlPlane {
                 })
                 .unwrap_or_else(|| payload.to_string());
             match ty {
-                "result" => {
-                    answer = Some(if text.is_empty() || text == "null" {
-                        format!("done ({})", payload)
-                    } else {
-                        text
-                    })
-                }
+                "result" if !text.trim().is_empty() && text != "null" => answer = Some(text),
                 "error" => answer = Some(format!("error: {text}")),
                 "log" | "stdout" if !Self::is_internal_log(&text) => {
                     if first_log.is_none() {
@@ -1618,67 +1677,53 @@ impl ControlPlane {
             .to_string())
     }
 
-    /// Poll the task until it reaches a terminal state (or timeout), returning
-    /// the best available answer text: the `result` event payload if the adapter
-    /// emitted one, else the last `log`/`error` line, else the final status.
-    /// Ordinary chat and internal research are silent while running; the
-    /// Telegram typing action supplies progress until the final answer.
+    /// Never pass a status, timeout or partial output to the project gate.
     async fn await_task_answer(&self, task_id: &str) -> Result<String> {
         let started = std::time::Instant::now();
-        let mut deadline: Option<std::time::Instant> = None;
-        // Audit X-G2: resume by sequence cursor instead of re-reading the
-        // whole event list and skipping positionally — a trimmed or windowed
-        // events response used to desync the skip counter (events skipped or
-        // double-counted).
-        let mut last_seq: i64 = 0;
+        let mut cursor = 0;
         let mut acc = AnswerState::default();
         loop {
             let status = self
                 .get(&format!("/v1/tasks/{}", enc(task_id)))
                 .send()
                 .await?
+                .error_for_status()?
                 .json::<serde_json::Value>()
-                .await
-                .ok();
-            let st = status
-                .as_ref()
-                .and_then(|v| v.get("status"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            // Set the wait bound from the task's own timeout, not a fixed
-            // 300 s: long agents must not be declared timed out mid-run.
-            if deadline.is_none() && !st.is_empty() {
-                let task_timeout = status
-                    .as_ref()
-                    .and_then(|v| v.get("timeout_secs").and_then(|x| x.as_i64()));
-                deadline = Some(started + wait_deadline(task_timeout, fallback_wait_secs()));
-            }
-            let events = self
-                .get(&format!(
-                    "/v1/tasks/{}/events?after_sequence={last_seq}",
-                    enc(task_id)
-                ))
-                .send()
-                .await?
-                .json::<serde_json::Value>()
-                .await
-                .unwrap_or(serde_json::Value::Array(vec![]));
-            let arr = events.as_array().cloned().unwrap_or_default();
-            for e in arr.iter() {
-                last_seq = last_seq.max(e.get("sequence").and_then(|v| v.as_i64()).unwrap_or(0));
-            }
-            acc.add(&arr);
+                .await?;
+            let st = status["status"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("missing task status"))?;
+            let timeout = wait_deadline(status["timeout_secs"].as_i64(), fallback_wait_secs());
             let terminal = matches!(st, "succeeded" | "failed" | "cancelled");
-            if terminal {
-                break Ok(acc.best(task_id, &st));
+            // Ingest IDs are monotonic across retries. Drain all terminal pages
+            // before deciding, including stderr arriving after a result.
+            loop {
+                let events: Vec<serde_json::Value> = self
+                    .get(&format!(
+                        "/v1/tasks/{}/events?after_ingest={cursor}&limit=100",
+                        enc(task_id)
+                    ))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                if let Some(last) = events.last() {
+                    cursor = last["ingest_id"]
+                        .as_u64()
+                        .filter(|id| *id > cursor)
+                        .ok_or_else(|| anyhow::anyhow!("invalid event cursor"))?;
+                    acc.add(&events);
+                }
+                if !terminal || events.len() < 100 {
+                    break;
+                }
             }
-            if deadline.is_some_and(|d| std::time::Instant::now() > d) {
-                break Ok(acc.answer.clone().unwrap_or_else(|| {
-                    format!(
-                        "task {task_id} still {st} after the wait window; \
-                         use /show {task_id} for progress"
-                    )
-                }));
+            if terminal {
+                return acc.finish(task_id, st);
+            }
+            if started.elapsed() > timeout {
+                bail!("Истекло время ожидания задачи {task_id}. Проверить статус: /show {task_id}");
             }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
@@ -2825,7 +2870,7 @@ create one with:\n  /new <adapter> [repository]\n\
                         return ctl
                             .project_chat(&cid, &conversation, &content, progress)
                             .await
-                            .unwrap_or_else(|e| format!("assembly failed: {e:#}"));
+                            .unwrap_or_else(|e| format!("Ошибка обработки запроса: {e:#}"));
                     }
                     match ctl.append_message(&cid, &content).await {
                         Ok(task_id) => {
@@ -3759,6 +3804,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn failed_gate_never_turns_a_quota_error_into_a_build() {
+        let mut acc = AnswerState::default();
+        acc.add(&[serde_json::json!({"attempt_id":"a","type":"result","payload":{"is_error":false,"text":""}})]);
+        acc.add(&[serde_json::json!({"attempt_id":"a","type":"stderr","payload":{"text":"dsh: RATE_LIMIT: 429: private details"}})]);
+        let error = acc.finish("t", "failed").unwrap_err().to_string();
+        assert!(error.contains("429") && !error.contains("private details"));
+        assert!(acc.finish("t", "succeeded").is_err());
+        acc.add(&[serde_json::json!({"attempt_id":"b","type":"result","payload":{"text":"ANSWER: docs/PLAN.md"}})]);
+        assert!(acc.finish("t", "cancelled").is_err());
+        assert!(acc.finish("t", "failed").is_err());
+        assert_eq!(
+            acc.finish("t", "succeeded").unwrap(),
+            "ANSWER: docs/PLAN.md"
+        );
+    }
+
+    #[test]
+    fn only_a_tagged_brief_can_start_project_assembly() {
+        for text in [
+            "",
+            "done ({})",
+            "error: agent_failed",
+            "SUFFICIENT: ",
+            "task t failed",
+        ] {
+            assert!(project_verdict(text).is_err());
+        }
+        assert!(matches!(
+            project_verdict("SUFFICIENT: implement").unwrap(),
+            FrontVerdict::Sufficient(_)
+        ));
+        assert!(matches!(
+            project_verdict("ANSWER: docs/PLAN.md").unwrap(),
+            FrontVerdict::Answer(_)
+        ));
+    }
+
+    #[test]
     fn project_gate_sees_previous_plan_and_current_request_once() {
         let page: ListResponse<ConversationMessage> = serde_json::from_value(serde_json::json!({
             "items": [
@@ -3869,7 +3952,7 @@ mod tests {
             serde_json::json!({"type":"stdout","payload":{"text":"Фоновый анализ завершён. Вот полная картина."}}),
         ]);
         assert_eq!(
-            acc.best("t", "succeeded"),
+            acc.finish("t", "succeeded").unwrap(),
             "Фоновый анализ завершён. Вот полная картина."
         );
     }
@@ -3886,7 +3969,10 @@ mod tests {
             "payload": {"text": "Связь есть — я на связи."}
         })]);
         acc.add(&[]); // final poll, cursor past the last event
-        assert_eq!(acc.best("t-1", "succeeded"), "Связь есть — я на связи.");
+        assert_eq!(
+            acc.finish("t-1", "succeeded").unwrap(),
+            "Связь есть — я на связи."
+        );
 
         let mut acc2 = AnswerState::default();
         acc2.add(&[serde_json::json!({
@@ -3896,7 +3982,7 @@ mod tests {
             "type": "result", "payload": {"text": "done"}
         })]);
         acc2.add(&[]);
-        assert_eq!(acc2.best("t-2", "succeeded"), "done");
+        assert_eq!(acc2.finish("t-2", "succeeded").unwrap(), "done");
     }
 
     #[test]
