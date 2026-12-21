@@ -13,6 +13,19 @@ fn decode(v: &str) -> Vec<i64> {
     serde_json::from_str::<Vec<i64>>(v).unwrap_or_default()
 }
 
+/// Keep provider identity intact: DSH stores provider/model after a retry and
+/// the gateway sends `ag-provider/model` initially. Shared by fallback
+/// advancement and by runtime-failure attribution so both see the same model.
+fn model_matches_entry(model: &str, entry: &CatalogEntry) -> bool {
+    model == entry.model
+        || model == format!("agentgrid-{}/{}", entry.id, entry.model)
+        || model.split_once('/').is_some_and(|(provider, id)| {
+            id == entry.model
+                && (provider == entry.provider
+                    || provider.strip_prefix("ag-") == Some(entry.provider.as_str()))
+        })
+}
+
 impl Store {
     /// Replace a role's ordered chain. Unknown, disabled or unprobed entries
     /// are rejected so a fallback cannot make a failing agent worse.
@@ -109,7 +122,7 @@ impl Store {
             .try_get::<String, _>("adapter_env_overrides")
             .unwrap_or_else(|_| "{}".into());
 
-        let mut req = agentgrid_common::CreateTaskRequest::new(prompt, repository, adapter);
+        let mut req = agentgrid_common::CreateTaskRequest::new(prompt, repository, &adapter);
         req.opencode_override = override_json
             .as_deref()
             .and_then(|s| serde_json::from_str::<agentgrid_common::OpencodeOverride>(s).ok());
@@ -130,7 +143,7 @@ impl Store {
                     .find(|(k, _)| k.contains("MODEL"))
                     .map(|(_, v)| v.as_str())
             });
-        let Some(entry) = self.next_fallback(&role, current).await? else {
+        let Some(entry) = self.next_fallback(&role, current, &adapter).await? else {
             return Ok(None);
         };
         // Clear the failed model so apply_catalog_entry can replace it.
@@ -168,6 +181,7 @@ impl Store {
         &self,
         role: &str,
         current_model: Option<&str>,
+        adapter: &str,
     ) -> Result<Option<CatalogEntry>> {
         let mut first = None;
         let mut passed_current = false;
@@ -175,21 +189,16 @@ impl Store {
             let Some(entry) = self.model_catalog_entry(id).await? else {
                 continue;
             };
-            // DSH stores provider/model after a retry and the gateway sends
-            // ag-provider/model initially. Keep provider identity intact so a
-            // different provider serving the same upstream model is eligible.
-            let is_current = current_model.is_some_and(|model| {
-                model == entry.model
-                    || model == format!("agentgrid-{}/{}", entry.id, entry.model)
-                    || model.split_once('/').is_some_and(|(provider, id)| {
-                        id == entry.model
-                            && (provider == entry.provider
-                                || provider.strip_prefix("ag-") == Some(entry.provider.as_str()))
-                    })
-            });
+            let is_current = current_model
+                .is_some_and(|model| model_matches_entry(model, &entry));
             if is_current {
                 passed_current = true;
-            } else if entry.enabled && entry.probe_status == "ok" {
+            } else if entry.enabled
+                && entry.probe_status == "ok"
+                && !self
+                    .route_is_blocked(adapter, &entry.provider, &entry.model, &entry.base_url)
+                    .await?
+            {
                 if passed_current {
                     return Ok(Some(entry));
                 }
@@ -197,5 +206,55 @@ impl Store {
             }
         }
         Ok(first)
+    }
+
+    /// The model an attempt actually used, before `rotate_task_model` rewrites
+    /// the task for its retry. Callers must capture this before rotation.
+    pub(crate) async fn task_current_model(
+        &self,
+        task_id: &str,
+        tx: &mut sqlx::SqliteConnection,
+    ) -> Result<Option<String>> {
+        let row = sqlx::query(
+            "SELECT opencode_override, adapter_env_overrides FROM tasks WHERE id = ?",
+        )
+        .bind(task_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let override_model: Option<String> = row
+            .try_get::<Option<String>, _>("opencode_override")
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str::<agentgrid_common::OpencodeOverride>(&s).ok())
+            .and_then(|o| o.model);
+        if override_model.is_some() {
+            return Ok(override_model);
+        }
+        let env_json: String = row
+            .try_get::<String, _>("adapter_env_overrides")
+            .unwrap_or_else(|_| "{}".into());
+        let env: BTreeMap<String, String> =
+            serde_json::from_str(&env_json).unwrap_or_default();
+        Ok(env
+            .iter()
+            .find(|(k, _)| k.contains("MODEL"))
+            .map(|(_, v)| v.clone()))
+    }
+
+    /// Resolve the catalog entry behind a model string with the same identity
+    /// rules as fallback advancement. Used to attribute real task failures.
+    pub(crate) async fn catalog_entry_for_model(
+        &self,
+        model: &str,
+    ) -> Result<Option<CatalogEntry>> {
+        for entry in self.list_model_catalog().await? {
+            if model_matches_entry(model, &entry) {
+                return Ok(Some(entry));
+            }
+        }
+        Ok(None)
     }
 }

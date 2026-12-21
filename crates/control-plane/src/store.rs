@@ -108,6 +108,8 @@ mod learnings;
 mod maintenance;
 #[path = "store/internal/model_catalog.rs"]
 pub(crate) mod model_catalog;
+#[path = "store/internal/model_route_health.rs"]
+pub(crate) mod model_route_health;
 // Plan 6.7: pure zstd-compression decision (routes tests prove the 30%
 // floor + round-trip without touching the store internals) and the opened
 // streaming-artifact handle the download handlers consume.

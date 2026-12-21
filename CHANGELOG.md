@@ -57,6 +57,37 @@
   counter. Manual `POST /probe` never retires. The front/input role now uses
   the `dsh` adapter (DeepSeek Harness headless CLI) by default, overridable
   with `AGENTGRID_GATEWAY_FRONT_ADAPTER`.
+- **AgentRouter routes in `dsh` now use the probe's wire protocol.** The CP
+  probe targets `/v1/messages` with a RooCode client identity, while DeepSeek
+  Harness used `chat/completions` and overwrote `User-Agent` on every provider
+  request. For `agentrouter.org` / `agentrouter.ai` routes `adapter-dsh` now
+  configures `anthropic-messages` on `/v1/messages` (dropping the catalog's
+  trailing `/v1`) and preloads a Node hook through `NODE_OPTIONS --require`
+  that restores the RooCode identity on AgentRouter requests only. The preload
+  removes its own flag from `NODE_OPTIONS`/`execArgv` before DSH spawns tools,
+  so build/test Node tools do not inherit it; other routes and existing
+  options are preserved. The hook's behaviour is covered by a test that runs
+  it in a real Node process; an opt-in `real_agentrouter` test performs a live
+  request when a provider key and the DSH CLI are available.
+- **Runtime provider failures now feed back into the model catalog.** A
+  successful probe used to keep a model in role selection and fallback chains
+  even when real tasks consistently got `401`/`429`. On a failed attempt whose
+  error/stderr events show an auth or rate-limit rejection, the CP marks the
+  selected entry `probe_status=error` (so `next_fallback` and `selected_model`
+  skip it), increments `probe_failures`, retires after three strikes, and
+  writes a `model_catalog/runtime_failure` audit note. The daily probe remains
+  the recovery path.
+- **Model route health (migration 0127).** A successful endpoint probe does not
+  prove that a specific adapter works with a model. Each real task outcome is
+  now recorded per `(adapter, provider, model, base_url)` with
+  `adapter_probe_status`, failure count, latency, a bounded error history and a
+  15-minute block after provider failures. Blocked routes are excluded from
+  fallback chains, expire automatically (the next task rechecks them), and can
+  be rechecked or re-timed from the Control Plane UI and
+  `GET/POST /v1/model-catalog/route-health`. Client identity headers and
+  AgentRouter hosts now come from one shared module in `agentgrid-common`, used
+  by the CP probe, node env injection, the DSH route patch and the Node
+  preload.
 - **Local speech-to-text for Telegram voice.** Migration 0118 adds an STT
   catalog (Handy-style presets plus `ai-sage/GigaAM-v4`), global/per-chat
   selection, and `GET/POST /v1/stt/models`, `GET/PUT /v1/stt/selection`,

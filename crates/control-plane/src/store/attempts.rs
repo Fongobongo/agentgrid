@@ -319,6 +319,18 @@ impl Store {
         // Cancellation is never auto-retried. The attempt row stays failed
         // (audit trail); the budget is the total number of attempts.
         let mut auto_retry_prompt: Option<String> = None;
+        // Capture the model BEFORE rotate_task_model rewrites the task, so a
+        // runtime provider failure is attributed to the model that actually
+        // ran and not to the fallback picked for the next attempt.
+        let mut used_model: Option<String> = None;
+        let mut used_adapter = String::new();
+        if task_target != TaskStatus::Cancelled {
+            used_model = self.task_current_model(&task_id, &mut tx).await?;
+            used_adapter = sqlx::query_scalar("SELECT adapter FROM tasks WHERE id = ?")
+                .bind(&task_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        }
         if task_target == TaskStatus::Failed {
             let row = sqlx::query("SELECT max_attempts, prompt FROM tasks WHERE id = ?")
                 .bind(&task_id)
@@ -433,6 +445,62 @@ impl Store {
             .await?;
         }
         tx.commit().await?;
+
+        // Real-task provider failures are stronger evidence than the daily
+        // probe: the probe uses a different endpoint, so a model that probes
+        // ok can still 401/429 in an adapter run. Post-commit, because the
+        // catalog write uses its own transaction (nested writes would block).
+        if let Some(model) = used_model {
+            if let Some(entry) = self.catalog_entry_for_model(&model).await? {
+                if success {
+                    // A real successful run re-proves the exact
+                    // adapter/provider/model combination and unblocks it.
+                    self.record_route_outcome(
+                        &used_adapter,
+                        &entry.provider,
+                        &entry.model,
+                        &entry.base_url,
+                        true,
+                        None,
+                        None,
+                        0,
+                    )
+                    .await?;
+                } else if let Some((kind, reason)) =
+                    super::events::provider_failure_text(&self.pool, attempt_id).await?
+                {
+                    let retired = self.record_runtime_failure(entry.id, &reason).await?;
+                    self.record_route_outcome(
+                        &used_adapter,
+                        &entry.provider,
+                        &entry.model,
+                        &entry.base_url,
+                        false,
+                        Some(&kind),
+                        Some(&reason),
+                        0,
+                    )
+                    .await?;
+                    tracing::warn!(
+                        "{} runtime provider failure for {}/{}/{} ({kind}): {}",
+                        if retired { "retired" } else { "skipped" },
+                        used_adapter,
+                        entry.provider,
+                        entry.model,
+                        reason
+                    );
+                    let _ = self
+                        .audit(
+                            "model_catalog",
+                            Some(&entry.id.to_string()),
+                            "runtime_failure",
+                            Some(&reason),
+                            None,
+                        )
+                        .await;
+                }
+            }
+        }
 
         // Plan 2.5 (#22b): stamp the eval-case artifact on a free pool
         // connection AFTER commit so a failed case write can never wedge

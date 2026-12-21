@@ -400,6 +400,22 @@ enabled per tier with `GET/PUT /v1/model-catalog/check/settings`
 latency and redacted errors in the catalog view. Paid models are never probed
 by the daily job unless `check_paid` is explicitly enabled.
 
+A probe proves the endpoint answers, not that a particular adapter works with
+it. When a real task fails with a provider `401`/`429` (auth rejected or rate
+limited), the control plane marks that catalog entry `probe_status=error` and
+records the redacted reason, so role selection and the fallback chain skip it
+on the next task. Three consecutive runtime failures retire it just like three
+failed daily checks; a later successful probe reactivates it. The reason is
+also written to `task_events` as a `model_catalog/runtime_failure` audit note.
+
+The **Model route health** section of the catalog page tracks the same signal
+per `(adapter, provider, model, base_url)` combination, not just per catalog
+entry. Each outcome records `adapter_probe_status`, a failure count, a bounded
+error history and a temporary block (15 minutes by default). Blocked routes are
+skipped by fallback chains; the block expires on its own and the next task
+rechecks the route. Operators can recheck or change the cooldown from the UI or
+via `GET/POST /v1/model-catalog/route-health`.
+
 CRUD and selection are served by `GET/POST /v1/model-catalog`,
 `PUT/DELETE /v1/model-catalog/{id}` and `PUT /v1/model-catalog/selection`
 (admin-only). Tokens are encrypted at rest under `AGENTGRID_JWT_SECRET` (like

@@ -62,7 +62,7 @@ fn client_headers(builder: reqwest::RequestBuilder, provider: &str) -> reqwest::
         out = out.header(name, value);
     }
     if agentgrid_common::needs_roo_identity(provider) {
-        out = out.header("anthropic-version", "2023-06-01");
+        out = out.header("anthropic-version", agentgrid_common::ANTHROPIC_VERSION);
     }
     out
 }

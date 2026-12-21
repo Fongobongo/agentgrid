@@ -684,6 +684,76 @@ pub async fn activate_entry(
     Ok(Json(view(&state, &entry)))
 }
 
+/// `GET /v1/model-catalog/route-health` — real-task health per
+/// adapter/provider/model/base_url, with a bounded error history per route.
+pub async fn list_route_health(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    let routes = state
+        .store
+        .list_route_health()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut out = Vec::new();
+    for route in routes {
+        let errors = state
+            .store
+            .route_health_errors(route.id, 5)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut value = serde_json::to_value(route).unwrap_or_default();
+        value["errors"] = serde_json::json!(errors);
+        out.push(value);
+    }
+    Ok(Json(serde_json::json!({"routes": out})))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CooldownRequest {
+    pub secs: i64,
+}
+
+/// `POST /v1/model-catalog/route-health/{id}/cooldown` — operator override of
+/// the block period used after the next provider failure.
+pub async fn set_route_cooldown(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(id): Path<i64>,
+    Json(req): Json<CooldownRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    if !state
+        .store
+        .set_route_cooldown(id, req.secs)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(serde_json::json!({"cooldown_secs": req.secs.clamp(30, 86400)})))
+}
+
+/// `POST /v1/model-catalog/route-health/{id}/recheck` — drop the temporary
+/// block so the next task rechecks this exact adapter/provider/model route.
+pub async fn recheck_route(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(id): Path<i64>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    admin(&auth)?;
+    if !state
+        .store
+        .recheck_route(id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(serde_json::json!({"rechecked": true})))
+}
+
 pub async fn reactivate_model(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthedUser>,

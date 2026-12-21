@@ -822,6 +822,11 @@ fn start_background(state: Arc<AppState>) {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             loop {
                 if state.ha.is_leader() {
+                    // Expired route blocks become `untested` so the next task
+                    // rechecks them; failure history is kept for the UI.
+                    if let Err(e) = state.store.expire_route_blocks().await {
+                        tracing::warn!("route block expiry failed: {e}");
+                    }
                     let settings = state.store.check_settings().await.unwrap_or(
                         crate::store::model_catalog::CheckSettings {
                             check_free: true,

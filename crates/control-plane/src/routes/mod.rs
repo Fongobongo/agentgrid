@@ -220,6 +220,18 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
                 .delete(model_catalog::delete_fallbacks),
         )
         .route(
+            "/v1/model-catalog/route-health",
+            axum::routing::get(model_catalog::list_route_health),
+        )
+        .route(
+            "/v1/model-catalog/route-health/{id}/recheck",
+            axum::routing::post(model_catalog::recheck_route),
+        )
+        .route(
+            "/v1/model-catalog/route-health/{id}/cooldown",
+            axum::routing::post(model_catalog::set_route_cooldown),
+        )
+        .route(
             "/v1/model-catalog/probe-ok",
             axum::routing::get(model_catalog::probe_ok_models),
         )

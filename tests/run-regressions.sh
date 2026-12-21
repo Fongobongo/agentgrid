@@ -37,6 +37,8 @@ run test --locked -p agentgrid-control-plane --lib project_toolchains_are_whitel
 run test --locked -p agentgrid-node-daemon toolchain::tests
 echo "== provider identity spoofing (RooCode headers for agentrouter) =="
 run test --locked -p agentgrid-common client_identity
+echo "== DSH restores the RooCode identity for AgentRouter routes =="
+run test --locked -p agentgrid-adapters --bin adapter-dsh
 echo "== plan step can request a specialized worker role (role:<name>) =="
 run test --locked -p agentgrid-control-plane --lib plan_step_can_request_a_specific_worker_role
 echo "== explicit worker model applies in brain/executor runs =="
@@ -45,6 +47,8 @@ echo "== input gate verdicts (sufficient / search / need info) =="
 run test --locked -p agentgrid-common front_gate_verdicts
 echo "== per-role fallback chains rotate a failed task to the next model =="
 run test --locked -p agentgrid-control-plane --lib fallback_tests
+echo "== route health: blocks, history and cooldown recheck =="
+run test --locked -p agentgrid-control-plane --lib route_health_tests
 run test --locked -p agentgrid-gateway chat_reply_ignores_model_fallback_audit_notes
 echo "== task timeout is configurable, not hardcoded =="
 run test --locked -p agentgrid-control-plane --lib timeout_tests

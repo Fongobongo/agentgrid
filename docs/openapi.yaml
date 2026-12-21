@@ -2385,6 +2385,49 @@ paths:
         '400': { description: Invalid name }
         '409': { description: Project already registered }
         '403': { description: Admin only }
+  /v1/model-catalog/route-health:
+    get:
+      summary: Real-task health per adapter/provider/model route
+      description: >
+        Reports the adapter probe status, failure count, temporary block
+        deadline and a bounded error history observed in actual agent runs.
+        Blocked routes are skipped by fallback chains until the block expires.
+      responses:
+        '200': { description: '{ routes: [{ id, adapter, provider, model, base_url, adapter_probe_status, failures, blocked_until, errors: [...] }] }' }
+        '403': { description: Admin only }
+  /v1/model-catalog/route-health/{id}/recheck:
+    post:
+      summary: Clear a route block so the next task rechecks it
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { description: '{ rechecked: true }' }
+        '404': { description: Unknown route }
+        '403': { description: Admin only }
+  /v1/model-catalog/route-health/{id}/cooldown:
+    post:
+      summary: Set the block duration after a provider failure on this route
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [secs]
+              properties:
+                secs: { type: integer, minimum: 30, maximum: 86400, default: 900 }
+      responses:
+        '200': { description: '{ cooldown_secs }' }
+        '404': { description: Unknown route }
+        '403': { description: Admin only }
   /v1/model-catalog/probe-ok:
     get:
       summary: Probe-verified catalog entries for chat/UI model pickers

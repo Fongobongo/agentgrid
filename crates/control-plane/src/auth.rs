@@ -219,6 +219,7 @@ const OPERATOR_READ_DENIED: &[&str] = &[
     "/v1/model-catalog/check/settings",
     "/v1/model-catalog/probe-ok",
     "/v1/model-catalog/role/{role}",
+    "/v1/model-catalog/route-health",
     "/v1/projects/selection",
     "/v1/projects/chat/{chat_id}",
     "/v1/stt/models",

@@ -11,6 +11,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
+/// Template of the Node identity preload. Values come from
+/// `agentgrid_common::client_identity`, so the CP probe, node env injection and
+/// this preload cannot drift apart.
+const AGENTROUTER_IDENTITY_TEMPLATE: &str = include_str!("dsh-agentrouter-identity.cjs");
+
+/// Materialize the preload with the shared identity constants. Generated once
+/// per attempt, before the DSH child is spawned.
+fn identity_hook_source() -> String {
+    let mut header_map = serde_json::Map::new();
+    for (name, value) in agentgrid_common::provider_identity_headers("agentrouter") {
+        header_map.insert(name.to_string(), json!(value));
+    }
+    let headers = serde_json::to_string(&header_map).unwrap_or_else(|_| "{}".into());
+    let hosts =
+        serde_json::to_string(&agentgrid_common::AGENTROUTER_HOSTS).unwrap_or_else(|_| "[]".into());
+    AGENTROUTER_IDENTITY_TEMPLATE
+        .replace("__IDENTITY_HEADERS__", &headers)
+        .replace("__AGENTROUTER_HOSTS__", &hosts)
+        .replace(
+            "__ANTHROPIC_VERSION__",
+            &serde_json::to_string(agentgrid_common::ANTHROPIC_VERSION)
+                .unwrap_or_else(|_| "\"2023-06-01\"".into()),
+        )
+}
+
 static NEXT_HOME: AtomicU64 = AtomicU64::new(0);
 
 fn emit(ev: Value) {
@@ -81,9 +106,11 @@ fn translate(line: &str, saw_error: &mut bool) -> Vec<Value> {
             // intermediate text was streamed as partial fragments.
             let mut out = Vec::new();
             if !*saw_error {
-                out.extend(agentgrid_adapters::plan_blocks(text)
-                    .into_iter()
-                    .map(|plan| json!({"type":"plan", "payload":{"text":plan}})));
+                out.extend(
+                    agentgrid_adapters::plan_blocks(text)
+                        .into_iter()
+                        .map(|plan| json!({"type":"plan", "payload":{"text":plan}})),
+                );
             }
             out.push(json!({"type":"result", "payload":{"text":text, "is_error":*saw_error}}));
             out
@@ -99,7 +126,37 @@ fn translate(line: &str, saw_error: &mut bool) -> Vec<Value> {
     }
 }
 
-fn dsh_patch() -> Result<Option<Value>, String> {
+/// The probe reaches AgentRouter through its Anthropic `/v1/messages`
+/// endpoint. pi-ai's `anthropic-messages` protocol appends `/v1/messages` to
+/// the configured base URL, so the catalog's `.../v1` suffix must be dropped.
+fn anthropic_messages_base_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_string()
+}
+
+/// The exact NODE_OPTIONS token for the preload. Quoted so temp directories
+/// with spaces work. Also passed to the hook via a marker env var so it can
+/// remove precisely this token from its environment before DSH spawns tools.
+fn identity_require_flag(path: &std::path::Path) -> String {
+    format!("--require=\"{}\"", path.display())
+}
+
+/// Append our preload to NODE_OPTIONS without dropping operator-supplied
+/// options. Node accepts several `--require` flags.
+fn node_options_with_hook(flag: &str, existing: &str) -> String {
+    if existing.split_whitespace().any(|part| part == flag) {
+        return existing.to_string();
+    }
+    if existing.trim().is_empty() {
+        flag.to_string()
+    } else {
+        format!("{} {flag}", existing.trim())
+    }
+}
+
+/// Returns the route patch and whether it points at AgentRouter, which needs
+/// an extra Node preload to restore the RooCode User-Agent (DSH overwrites it).
+fn dsh_patch() -> Result<Option<(Value, bool)>, String> {
     let model = std::env::var("AGENTGRID_DSH_MODEL")
         .or_else(|_| std::env::var("MODEL"))
         .or_else(|_| std::env::var("OPENAI_MODEL"));
@@ -119,6 +176,8 @@ fn dsh_patch() -> Result<Option<Value>, String> {
         "config":{"provider":provider, "model":model_id}
     })];
     rows.push(json!({"id":"session-log-deepseek", "config":{"enabled":false}}));
+    // The block is the tail expression: a configured route always carries its
+    // AgentRouter identity flag, so no separate trailing return is needed.
     {
         let scoped = provider.starts_with("agentgrid-");
         let base_url = if scoped {
@@ -143,27 +202,33 @@ fn dsh_patch() -> Result<Option<Value>, String> {
         } else {
             "ANTHROPIC_API_KEY"
         };
+        let is_agentrouter = agentgrid_common::is_agentrouter_url(&base_url);
+        // Use the same wire protocol and endpoint as the control-plane probe:
+        // a successful probe of `/v1/messages` must exercise the path the
+        // adapter will actually take at task time.
+        let (api, endpoint) = if is_agentrouter {
+            ("anthropic-messages", anthropic_messages_base_url(&base_url))
+        } else {
+            ("openai-completions", base_url.clone())
+        };
         let mut provider_config = json!({
             "apiKeyEnv":api_key_env,
-            "api":"openai-completions",
-            "baseURL":base_url,
+            "api":api,
+            "baseURL":endpoint,
             "models":[{"id":model_id}]
         });
-        if base_url.contains("agentrouter.org") || base_url.contains("agentrouter.ai") {
-            provider_config["headers"] = json!({
-                "User-Agent":"RooCode/3.53.0",
-                "HTTP-Referer":"https://github.com/RooVetGit/Roo-Cline",
-                "X-Title":"Roo Code",
-                "x-stainless-lang":"js",
-                "x-stainless-os":"Linux",
-                "x-stainless-arch":"x64",
-                "x-stainless-runtime":"node",
-                "x-stainless-runtime-version":"v22.22.1"
-            });
+        if is_agentrouter {
+            // One identity definition, shared with the CP probe and the Node
+            // preload. DSH still overwrites `user-agent`; the preload fixes it.
+            let mut headers = serde_json::Map::new();
+            for (name, value) in agentgrid_common::provider_identity_headers("agentrouter") {
+                headers.insert(name.to_string(), json!(value));
+            }
+            provider_config["headers"] = json!(headers);
         }
         rows.push(json!({"id":"llm-pi-ai", "config":{"providers":{(provider):provider_config}}}));
+        Ok(Some((Value::Array(rows), is_agentrouter)))
     }
-    Ok(Some(Value::Array(rows)))
 }
 
 fn main() {
@@ -209,7 +274,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Some(patch) = patch {
+    if let Some((patch, is_agentrouter)) = patch {
         let patch_path = home.join("agentgrid-route.patch.yml");
         if let Err(e) = std::fs::write(&patch_path, patch.to_string()) {
             eprintln!("adapter-dsh: cannot write per-attempt model route: {e}");
@@ -217,6 +282,22 @@ fn main() {
             std::process::exit(1);
         }
         cmd.arg("--patch").arg(patch_path);
+        if is_agentrouter {
+            // AgentRouter allowlists coding-client User-Agent values. DSH
+            // stamps its own on every request and ignores configured
+            // `user-agent` headers, so restore the probe's identity in fetch.
+            let hook = home.join("agentrouter-identity.cjs");
+            if let Err(e) = std::fs::write(&hook, identity_hook_source()) {
+                eprintln!("adapter-dsh: cannot write AgentRouter identity hook: {e}");
+                let _ = std::fs::remove_dir_all(&home);
+                std::process::exit(1);
+            }
+            let flag = identity_require_flag(&hook);
+            let existing = std::env::var("NODE_OPTIONS").unwrap_or_default();
+            cmd.env("NODE_OPTIONS", node_options_with_hook(&flag, &existing))
+                // The hook consumes and deletes this marker at preload time.
+                .env("AGENTGRID_DSH_ROO_REQUIRE", flag);
+        }
     }
     cmd.arg("--json").arg(prompt);
     cmd.env("DSH_HOME", &home)
@@ -256,5 +337,172 @@ fn main() {
             eprintln!("adapter-dsh: wait for {bin} failed: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agentrouter_identity_only_for_agentrouter_urls() {
+        assert!(agentgrid_common::is_agentrouter_url(
+            "https://agentrouter.org/v1"
+        ));
+        assert!(agentgrid_common::is_agentrouter_url(
+            "https://agentrouter.ai/v1"
+        ));
+        assert!(!agentgrid_common::is_agentrouter_url(
+            "https://api.openai.com/v1"
+        ));
+        assert!(!agentgrid_common::is_agentrouter_url(""));
+    }
+
+    #[test]
+    fn agentrouter_endpoint_matches_the_probe() {
+        assert_eq!(
+            anthropic_messages_base_url("https://agentrouter.org/v1"),
+            "https://agentrouter.org"
+        );
+        assert_eq!(
+            anthropic_messages_base_url("https://agentrouter.org/v1/"),
+            "https://agentrouter.org"
+        );
+        assert_eq!(
+            anthropic_messages_base_url("https://agentrouter.org"),
+            "https://agentrouter.org"
+        );
+    }
+
+    #[test]
+    fn identity_hook_preserves_existing_node_options() {
+        let path = std::path::Path::new("/tmp/agentgrid-dsh-1/agentrouter-identity.cjs");
+        let flag = identity_require_flag(path);
+        assert_eq!(
+            flag,
+            "--require=\"/tmp/agentgrid-dsh-1/agentrouter-identity.cjs\""
+        );
+        assert_eq!(node_options_with_hook(&flag, ""), flag);
+        assert_eq!(node_options_with_hook(&flag, &flag), flag);
+        assert_eq!(
+            node_options_with_hook(&flag, "--max-old-space-size=512"),
+            format!("--max-old-space-size=512 {flag}")
+        );
+    }
+
+    #[test]
+    fn identity_hook_uses_the_shared_constants() {
+        let source = identity_hook_source();
+        assert!(source.contains(agentgrid_common::ROO_USER_AGENT));
+        assert!(source.contains(agentgrid_common::ROO_REFERER));
+        assert!(source.contains(agentgrid_common::ROO_TITLE));
+        assert!(source.contains(agentgrid_common::ANTHROPIC_VERSION));
+        assert!(source.contains("agentrouter.org"));
+        assert!(source.contains("globalThis.fetch"));
+        assert!(!source.contains("__IDENTITY_HEADERS__"));
+        assert!(!source.contains("__AGENTROUTER_HOSTS__"));
+        assert!(!source.contains("__ANTHROPIC_VERSION__"));
+    }
+
+    /// Actually execute the preload in Node: a local server echoes the headers
+    /// of an AgentRouter-looking URL and of a plain URL, and a spawned child
+    /// reports the environment it inherited. The URL contains `agentrouter.org`
+    /// as a path segment so no network egress or credentials are needed.
+    #[test]
+    fn identity_hook_behaves_correctly_in_a_real_node_process() {
+        if Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            eprintln!("skipping: node is not on PATH");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ag-dsh-hook-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = dir.join("agentrouter-identity.cjs");
+        std::fs::write(&hook, identity_hook_source()).unwrap();
+        let flag = identity_require_flag(&hook);
+        let probe = dir.join("probe.cjs");
+        let script = r#"
+const http = require('node:http');
+const { execFileSync } = require('node:child_process');
+const server = http.createServer((req, res) => {
+  res.setHeader('content-type', 'application/json');
+  res.end(JSON.stringify({
+    ua: req.headers['user-agent'] || '',
+    referer: req.headers['http-referer'] || '',
+    title: req.headers['x-title'] || ''
+  }));
+});
+server.listen(0, '127.0.0.1', async () => {
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const agentrouter = await (await fetch(base + '/agentrouter.org/v1/messages')).json();
+  const plain = await (await fetch(base + '/plain')).json();
+  const child = execFileSync(process.execPath, ['-e',
+    'process.stdout.write(JSON.stringify({opts: process.env.NODE_OPTIONS || null, marker: process.env.AGENTGRID_DSH_ROO_REQUIRE || null}))'
+  ], { encoding: 'utf8' });
+  console.log(JSON.stringify({
+    agentrouter,
+    plain,
+    parentExecArgv: process.execArgv,
+    child: JSON.parse(child)
+  }));
+  server.close();
+});
+"#;
+        std::fs::write(&probe, script).unwrap();
+        let out = Command::new("node")
+            .arg(&probe)
+            .env("NODE_OPTIONS", format!("--max-old-space-size=512 {flag}"))
+            .env("AGENTGRID_DSH_ROO_REQUIRE", &flag)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "node probe failed: {stdout}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert_eq!(value["agentrouter"]["ua"], agentgrid_common::ROO_USER_AGENT);
+        assert_eq!(
+            value["agentrouter"]["referer"],
+            agentgrid_common::ROO_REFERER
+        );
+        assert_eq!(value["agentrouter"]["title"], agentgrid_common::ROO_TITLE);
+        assert_ne!(
+            value["plain"]["ua"],
+            agentgrid_common::ROO_USER_AGENT,
+            "other hosts must be untouched"
+        );
+        assert_eq!(
+            value["child"]["opts"], "--max-old-space-size=512",
+            "unrelated options survive"
+        );
+        assert!(
+            value["child"]["marker"].is_null(),
+            "marker must not reach children"
+        );
+        let exec: Vec<&str> = value["parentExecArgv"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            !exec
+                .iter()
+                .any(|arg| arg.contains("dsh-agentrouter-identity.cjs")),
+            "the preload flag must be gone before DSH spawns tools: {exec:?}"
+        );
     }
 }

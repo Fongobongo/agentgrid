@@ -1836,6 +1836,48 @@ export function getCatalogCheckStatus(): Promise<CatalogCheckStatus> {
   return getJson<CatalogCheckStatus>("/v1/model-catalog/check/status");
 }
 
+/** Health of a concrete adapter/provider/model route in real agent runs. */
+export interface RouteErrorView {
+  id: number;
+  route_id: number;
+  kind: string;
+  error: string;
+  occurred_at: string;
+}
+
+export interface RouteHealthView {
+  id: number;
+  adapter: string;
+  provider: string;
+  model: string;
+  base_url: string;
+  adapter_probe_status: "untested" | "ok" | "error" | string;
+  last_error: string | null;
+  failures: number;
+  last_ok_at: string | null;
+  last_error_at: string | null;
+  blocked_until: string | null;
+  cooldown_secs: number;
+  probe_latency_ms: number | null;
+  probed_at: string | null;
+  updated_at: string;
+  errors: RouteErrorView[];
+}
+
+export function listRouteHealth(): Promise<{ routes: RouteHealthView[] }> {
+  return getJson<{ routes: RouteHealthView[] }>("/v1/model-catalog/route-health");
+}
+
+export async function recheckRoute(id: number): Promise<void> {
+  const r = await req("POST", `/v1/model-catalog/route-health/${id}/recheck`);
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
+export async function setRouteCooldown(id: number, secs: number): Promise<void> {
+  const r = await req("POST", `/v1/model-catalog/route-health/${id}/cooldown`, { secs });
+  if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
+}
+
 export async function addDiscoveredModel(id: number): Promise<CatalogEntryView> {
   const r = await req("POST", `/v1/model-catalog/discovered/${id}/add`);
   if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));

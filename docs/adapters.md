@@ -116,6 +116,17 @@ Anything on stderr is forwarded to the daemon log. Use it for diagnostics
   a Docker image can bundle a chosen version with `--build-arg
   DSH_VERSION=<version>`. For project-chat tasks, DSH also accepts AgentGrid's
   generic `MODEL` route and the configured `OPENAI_BASE_URL`/`OPENAI_API_KEY`.
+  AgentRouter routes are special: that gateway allowlists known coding-client
+  `User-Agent` values, while DSH stamps its own attribution header on every
+  request and discards a configured `user-agent`. For `agentrouter.org` /
+  `agentrouter.ai` base URLs the adapter therefore uses the same
+  `anthropic-messages` wire protocol and `/v1/messages` endpoint as the
+  control-plane probe (dropping the catalog's trailing `/v1`), and preloads a
+  small Node hook (via `NODE_OPTIONS --require`) that restores the same RooCode
+  identity. It touches only AgentRouter requests and removes
+  its own flag from `NODE_OPTIONS`/`execArgv` at preload time, so Node tools
+  spawned later by the agent do not inherit it; unrelated options and other
+  routes are preserved.
 - `adapter-pi` — wraps [pi](https://pkggo.dev/pi.mjs.dev/pi) via
   `pi --mode json -p "<prompt>"`; translates the documented
   `JsonAgentSessionEvent` stream (tool_execution_start/end → `tool_call`,

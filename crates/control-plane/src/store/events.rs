@@ -33,6 +33,58 @@ pub(crate) async fn latest_result_text(
     Ok(Some(trimmed))
 }
 
+/// Provider auth/rate-limit text from an attempt's error/stderr events. The
+/// daily probe exercises a different code path, so these real-task failures
+/// are the only evidence that a model actually works (or does not) in an
+/// adapter run. Kept narrow to avoid treating ordinary build output as one.
+pub(crate) async fn provider_failure_text(
+    pool: &sqlx::Pool<sqlx::Sqlite>,
+    attempt_id: &str,
+) -> Result<Option<(String, String)>> {
+    let rows = sqlx::query(
+        "SELECT payload FROM task_events WHERE attempt_id = ? \
+         AND type IN ('error', 'stderr') ORDER BY sequence",
+    )
+    .bind(attempt_id)
+    .fetch_all(pool)
+    .await?;
+    for row in rows {
+        let payload: String = row.try_get("payload").unwrap_or_default();
+        let text = serde_json::from_str::<serde_json::Value>(&payload)
+            .ok()
+            .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+            .unwrap_or(payload);
+        let lower = text.to_ascii_lowercase();
+        let rate_limited = lower.contains("rate_limit")
+            || lower.contains("rate limit")
+            || lower.contains("too many requests")
+            || lower.contains("overloaded")
+            || lower.contains("quota exceeded")
+            || lower.contains("http 429")
+            || lower.contains(": 429");
+        let auth_failed = lower.contains("auth: 401")
+            || lower.contains("http 401")
+            || lower.contains("unauthorized client")
+            || lower.contains("unauthenticated")
+            || lower.contains("invalid api key");
+        if rate_limited || auth_failed {
+            let (kind, label) = if rate_limited {
+                ("rate_limit", "rate limited")
+            } else {
+                ("auth", "authentication failed")
+            };
+            return Ok(Some((
+                kind.to_string(),
+                format!(
+                    "runtime provider {label}: {}",
+                    text.chars().take(300).collect::<String>()
+                ),
+            )));
+        }
+    }
+    Ok(None)
+}
+
 impl Store {
     pub async fn ingest_events(
         &self,

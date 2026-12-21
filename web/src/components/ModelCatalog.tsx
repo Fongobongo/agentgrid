@@ -9,10 +9,13 @@ import {
   deleteModelFallbacks,
   listModelCatalog,
   listModelFallbacks,
+  listRouteHealth,
   probeModels,
   reactivateCatalogEntry,
+  recheckRoute,
   runCatalogCheck,
   saveCatalogEntry,
+  setRouteCooldown,
   saveModelFallbacks,
   selectCatalogModels,
   updateCheckSettings,
@@ -21,6 +24,7 @@ import {
   type CatalogEntryInput,
   type CatalogEntryView,
   type CatalogSelection,
+  type RouteHealthView,
 } from "../api";
 import { ErrorBox, Loading } from "./util";
 
@@ -67,6 +71,7 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
   const [fallbackRoles, setFallbackRoles] = useState<Record<string, number[]>>({});
   const [fallbackRole, setFallbackRole] = useState("worker");
   const [fallbackIds, setFallbackIds] = useState("");
+  const [routes, setRoutes] = useState<RouteHealthView[]>([]);
 
   const load = () => {
     listModelCatalog()
@@ -126,12 +131,33 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
       .then(setSettings)
       .catch((e) => setError(e instanceof Error ? e : new Error(String(e))));
   };
+  const loadRoutes = () => {
+    listRouteHealth()
+      .then((d) => setRoutes(d.routes ?? []))
+      .catch((e) => setError(e instanceof Error ? e : new Error(String(e))));
+  };
   useEffect(() => {
     load();
     loadCheck();
     loadSettings();
     loadFallbacks();
+    loadRoutes();
   }, []);
+
+  const routeAction = async (id: number, action: "recheck" | "cooldown", secs?: number) => {
+    setError(null);
+    setBusy(true);
+    try {
+      if (action === "recheck") await recheckRoute(id);
+      else await setRouteCooldown(id, secs ?? 900);
+      setNotice(action === "recheck" ? "Route unblocked for recheck." : "Cooldown updated.");
+      loadRoutes();
+    } catch (e) {
+      setError(e instanceof Error ? e : new Error(String(e)));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const toggleSetting = async (key: keyof CheckSettings) => {
     if (!settings) return;
@@ -517,6 +543,58 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
             </tbody>
           </table>
         </>
+      )}
+
+      <h3>Model route health (real agent runs)</h3>
+      <p className="muted">
+        A successful endpoint probe does not prove the adapter works. This table
+        tracks each adapter/provider/model route from real tasks. A failed route
+        is temporarily excluded from fallback chains; blocks expire on their own
+        and the next task rechecks the route.
+      </p>
+      {routes.length === 0 ? (
+        <p className="muted">No route outcomes recorded yet.</p>
+      ) : (
+        <table className="grid">
+          <thead>
+            <tr>
+              <th>Adapter</th><th>Provider / model</th><th>Status</th><th>Failures</th>
+              <th>Blocked until</th><th>Last error</th><th>History</th><th />
+            </tr>
+          </thead>
+          <tbody>
+            {routes.map((r) => {
+              const blocked = !!r.blocked_until && Date.parse(r.blocked_until) > Date.now();
+              return (
+                <tr key={r.id}>
+                  <td>{r.adapter}</td>
+                  <td><code>{r.provider}/{r.model}</code></td>
+                  <td>
+                    <span className={`badge ${blocked ? "bad" : r.adapter_probe_status === "ok" ? "ok" : "idle"}`}>
+                      {blocked ? "blocked" : r.adapter_probe_status}
+                    </span>
+                  </td>
+                  <td>{r.failures}</td>
+                  <td>{blocked ? r.blocked_until : "—"}</td>
+                  <td>{r.last_error ?? "—"}</td>
+                  <td>
+                    {r.errors.length === 0 ? "—" : r.errors.map((e) => (
+                      <div key={e.id}><code>{e.kind}</code>: {e.error}</div>
+                    ))}
+                  </td>
+                  <td>
+                    <button disabled={busy} onClick={() => routeAction(r.id, "recheck")}>
+                      Recheck now
+                    </button>{" "}
+                    <button disabled={busy} onClick={() => routeAction(r.id, "cooldown", 300)}>
+                      Cooldown 5m
+                    </button>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       )}
 
       <h3>{editing === undefined ? "Add entry" : "Edit entry"}</h3>

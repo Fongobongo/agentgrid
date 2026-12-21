@@ -5,7 +5,7 @@ use super::*;
 
 use agentgrid_common::{CompleteAttemptRequest, CreateTaskRequest};
 
-async fn catalog(s: &Store, model: &str) -> i64 {
+pub(crate) async fn catalog(s: &Store, model: &str) -> i64 {
     let id = s
         .upsert_model_catalog(
             None,
@@ -126,6 +126,101 @@ async fn failed_task_rotates_to_next_model_in_its_role_chain() {
 }
 
 #[tokio::test]
+async fn runtime_provider_failure_skips_the_model_and_three_retire_it() {
+    let state = crate::AppState::open_temp_fresh().await.unwrap();
+    let s = &state.store;
+
+    let primary = catalog(s, "deepseek-v4.1-flash").await;
+    let secondary = catalog(s, "model-b:free").await;
+    s.set_role_fallbacks("front", &[primary, secondary])
+        .await
+        .unwrap();
+    s.set_model_catalog_selection(&crate::store::model_catalog::CatalogSelection {
+        front_id: Some(primary),
+        brain_id: None,
+        worker_id: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(s.selected_model("front").await.unwrap().unwrap().id, primary);
+
+    let (token, _) = s.create_enrollment_token().await.unwrap();
+    let node_id = s
+        .enroll_node(&agentgrid_common::EnrollRequest {
+            token,
+            name: "runtime-failure-node".into(),
+            adapters: vec!["dsh".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 2,
+            agent_version: "test".into(),
+            protocol_version: None,
+            permission_interception: "wrapper".into(),
+            public_key: None,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .node_id;
+
+    for attempt_no in 1..=3 {
+        let mut req = CreateTaskRequest::new("plan?", "demo", "dsh");
+        // No fallback_role: these tasks stay single-attempt so the loop does
+        // not leave earlier retries queued for later try_assign calls.
+        req.adapter_env_overrides.insert(
+            agentgrid_common::model_env_key("dsh").into(),
+            "test/deepseek-v4.1-flash".into(),
+        );
+        let task = s.create_task(&req).await.unwrap();
+        assert_eq!(task.max_attempts, 1);
+        let attempt = s.try_assign(&node_id).await.unwrap().unwrap();
+        s.ack_attempt(&attempt.attempt_id).await.unwrap();
+        s.ingest_events(
+            &attempt.attempt_id,
+            &agentgrid_common::IngestEventsRequest {
+                events: vec![agentgrid_common::IncomingEvent {
+                    sequence: 1,
+                    r#type: agentgrid_common::EventType::Error,
+                    payload: serde_json::json!({"text":"dsh: AUTH: 401: unauthorized client detected"}),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        s.complete_attempt(
+            &attempt.attempt_id,
+            &CompleteAttemptRequest {
+                exit_code: 1,
+                error_code: Some("agent_failed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let entry = s.model_catalog_entry(primary).await.unwrap().unwrap();
+        assert_eq!(entry.probe_status, "error", "attempt {attempt_no}");
+        assert_eq!(entry.probe_failures, attempt_no, "attempt {attempt_no}");
+        assert!(
+            s.selected_model("front").await.unwrap().is_none(),
+            "a runtime provider failure must remove the model from role selection"
+        );
+        assert_eq!(
+            s.next_fallback("front", Some("test/deepseek-v4.1-flash"), "dsh")
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            secondary
+        );
+    }
+    assert_eq!(
+        s.model_catalog_entry(primary).await.unwrap().unwrap().status,
+        "retired",
+        "three consecutive runtime failures retire the catalog entry"
+    );
+}
+
+#[tokio::test]
 async fn front_fallback_advances_past_provider_qualified_dsh_routes() {
     let state = crate::AppState::open_temp_fresh().await.unwrap();
     let s = &state.store;
@@ -160,7 +255,7 @@ async fn front_fallback_advances_past_provider_qualified_dsh_routes() {
         assert_eq!(task.adapter_env_overrides[key], expected);
     }
     assert_eq!(
-        s.next_fallback("front", Some("ag-test/deepseek-v4.1-flash-free"))
+        s.next_fallback("front", Some("ag-test/deepseek-v4.1-flash-free"), "dsh")
             .await
             .unwrap()
             .unwrap()

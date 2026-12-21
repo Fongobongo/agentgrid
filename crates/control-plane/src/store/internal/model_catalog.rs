@@ -619,6 +619,38 @@ impl Store {
         Ok(false)
     }
 
+    /// A real task (not the daily probe) failed because the provider rejected
+    /// the adapter's request with 401/429. Mark the entry unusable now so
+    /// `next_fallback` and role selection skip it, and count it toward the
+    /// same three-strike retirement as failed checks/probes. A later
+    /// successful daily probe reactivates it, so this is not permanent.
+    pub async fn record_runtime_failure(&self, id: i64, reason: &str) -> Result<bool> {
+        let Some(entry) = self.model_catalog_entry(id).await? else {
+            return Ok(false);
+        };
+        let failures = entry.probe_failures + 1;
+        self.write_one(
+            sqlx::query(
+                "UPDATE model_catalog SET probe_status = 'error', probe_error = ?, \
+                 probe_failures = ?, probed_at = ? WHERE id = ?",
+            )
+            .bind(reason.chars().take(500).collect::<String>())
+            .bind(failures)
+            .bind(super::now_iso())
+            .bind(id),
+        )
+        .await?;
+        if failures >= 3 {
+            self.retire_model(
+                id,
+                &format!("retired after 3 consecutive runtime provider failures: {reason}"),
+            )
+            .await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// A model missing from the provider's /models list is deferred, not
     /// removed immediately: three consecutive misses retire it.
     pub async fn record_check_failure(&self, id: i64, reason: &str) -> Result<bool> {

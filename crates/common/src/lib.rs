@@ -50,7 +50,8 @@ pub use approval::{
     next_approval, ApprovalEvent, ApprovalStatus, ApprovalView, InvalidApprovalTransition,
 };
 pub use client_identity::{
-    needs_roo_identity, provider_identity_headers, roo_identity_env, roo_identity_for_base_url,
+    is_agentrouter_url, needs_roo_identity, provider_identity_headers, roo_identity_env,
+    roo_identity_for_base_url, AGENTROUTER_HOSTS, ANTHROPIC_VERSION, ROO_REFERER, ROO_TITLE,
     ROO_USER_AGENT,
 };
 pub use cluster::{probe_decision, ClusterHandle, ClusterStep, ProbedExecutor};

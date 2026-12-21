@@ -9,6 +9,16 @@
 pub const ROO_USER_AGENT: &str = "RooCode/3.53.0";
 pub const ROO_REFERER: &str = "https://github.com/RooVetGit/Roo-Cline";
 pub const ROO_TITLE: &str = "Roo Code";
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// Hosts of the AgentRouter gateway. Single source for the CP probe, node
+/// env injection, adapters and the Node identity preload.
+pub const AGENTROUTER_HOSTS: [&str; 2] = ["agentrouter.org", "agentrouter.ai"];
+
+/// True when a base URL / request URL points at AgentRouter.
+pub fn is_agentrouter_url(url: &str) -> bool {
+    AGENTROUTER_HOSTS.iter().any(|host| url.contains(host))
+}
 
 /// True when the provider needs the RooCode identity.
 pub fn needs_roo_identity(provider: &str) -> bool {
@@ -52,9 +62,7 @@ pub fn roo_identity_env(provider: &str) -> Vec<(String, String)> {
 /// config but not the catalog row.
 pub fn roo_identity_for_base_url(base_url: Option<&str>) -> Vec<(String, String)> {
     match base_url {
-        Some(url) if url.contains("agentrouter.org") || url.contains("agentrouter.ai") => {
-            roo_identity_env("agentrouter")
-        }
+        Some(url) if is_agentrouter_url(url) => roo_identity_env("agentrouter"),
         _ => Vec::new(),
     }
 }
@@ -62,6 +70,14 @@ pub fn roo_identity_for_base_url(base_url: Option<&str>) -> Vec<(String, String)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agentrouter_hosts_are_shared() {
+        assert!(is_agentrouter_url("https://agentrouter.org/v1"));
+        assert!(is_agentrouter_url("https://agentrouter.ai/v1"));
+        assert!(!is_agentrouter_url("https://api.openai.com/v1"));
+        assert_eq!(ANTHROPIC_VERSION, "2023-06-01");
+    }
 
     #[test]
     fn only_agentrouter_gets_roo_identity() {
