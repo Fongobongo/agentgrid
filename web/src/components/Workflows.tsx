@@ -52,9 +52,15 @@ function layers(steps: StepProjection[]): StepProjection[][] {
 }
 
 function StepCard({ s, repoUrl }: { s: StepProjection; repoUrl?: string | null }) {
+  const publication = s.publication;
+  const pushed = publication?.status === 'pushed' && publication.sha === s.commit_sha;
   // Plan 3.3: diff link — https repo URLs get a /commit/<sha> page; anything
   // else (ssh/local remotes) falls back to showing the bare SHA.
-  const commitHref =
+  const commitHref = publication
+    ? pushed && publication.repository
+      ? `https://github.com/${publication.repository}/commit/${publication.sha}`
+      : null
+    :
     s.commit_sha && repoUrl && /^https?:\/\//.test(repoUrl)
       ? `${repoUrl.replace(/\.git$/, '').replace(/\/$/, '')}/commit/${s.commit_sha}`
       : null;
@@ -80,6 +86,19 @@ function StepCard({ s, repoUrl }: { s: StepProjection; repoUrl?: string | null }
         <div className="wf-line wf-result" title={s.result}>
           result: {s.result.length > 120 ? `${s.result.slice(0, 120)}…` : s.result}
         </div>
+      )}
+      {publication && (
+        <div className={pushed ? "wf-line" : "wf-line err"}>
+          {pushed ? `Pushed to ${publication.branch}`
+            : publication.status === "unsupported" ? "Push unavailable for this remote"
+            : `Push to ${publication.branch} not confirmed`}
+        </div>
+      )}
+      {s.has_patch && s.task_id && (
+        <a className="wf-line" download="changes.patch" onClick={e => e.stopPropagation()}
+          href={`/v1/tasks/${encodeURIComponent(s.task_id)}/artifacts/changes.patch`}>
+          Download patch
+        </a>
       )}
       {s.commit_sha && (
         <div className="wf-line">

@@ -1350,3 +1350,17 @@ button.secondary {
     }
   }
 }
+
+.push-settings {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  min-width: 0;
+  padding: 14px;
+  margin: 8px 0 16px;
+  gap: 10px;
+}
+.push-settings legend { padding: 0 6px; font-weight: 600; }
+.push-settings select { min-width: 0; max-width: 100%; }
+.push-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.push-actions span { font-size: 13px; }
+.newtask .form label.check { flex-direction: row; align-items: center; gap: 8px; }

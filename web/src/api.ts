@@ -465,6 +465,13 @@ export interface StepProjection {
   error_code?: string | null;
   started_at?: string | null;
   finished_at?: string | null;
+  has_patch?: boolean;
+  publication?: {
+    status: "pushed" | "failed" | "unsupported";
+    branch: string;
+    repository?: string | null;
+    sha: string;
+  };
   // Plan 3.3: step outcome surfaced without the CLI.
   prompt?: string | null;
   commit_sha?: string | null;
@@ -1961,4 +1968,16 @@ export async function updateTelegramIntegration(
   const r = await req("PUT", "/v1/integrations/telegram", body);
   if (!r.ok) throw new ApiError(r.status, await r.text().catch(() => ""));
   return r.json();
+}
+
+export type PushMode = "default" | "branch" | "off";
+
+export async function projectPushMode(repo: string, mode?: PushMode): Promise<PushMode> {
+  const path = `/v1/projects/${encodeURIComponent(repo)}/push-mode`;
+  const response = await reqOk(await req(mode === undefined ? "GET" : "PUT", path, mode));
+  const value: unknown = await response.json();
+  if (value !== "default" && value !== "branch" && value !== "off") {
+    throw new Error("Unknown project push mode. Reload the page to try again.");
+  }
+  return value;
 }

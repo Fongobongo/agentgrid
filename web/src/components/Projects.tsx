@@ -9,6 +9,7 @@ import {
   saveProjectEnv,
   saveProjectPrompt,
 } from "../api";
+import PushSettings from "./PushSettings";
 import { ErrorBox, Loading } from "./util";
 
 /** A project is a registered repository with its own non-secret environment.
@@ -44,6 +45,8 @@ export default function Projects() {
       .then((d) => setPromptText(d.system_prompt ?? ""))
       .catch((e) => setError(e instanceof Error ? e : new Error(String(e))));
   }, [selected]);
+
+  const project = repos?.find(r => r.name === selected);
 
   const parse = (): Record<string, string> | null => {
     const env: Record<string, string> = {};
@@ -126,8 +129,7 @@ export default function Projects() {
     <section>
       <h2>Projects</h2>
       <p className="muted">
-        A project is a registered repository with its own environment. Select a
-        project to edit the variables injected into every agent task in it.
+        Select a project to configure GitHub publication, environment variables and agent rules.
       </p>
       {error && <ErrorBox err={error} />}
       {notice && <p>{notice}</p>}
@@ -165,6 +167,7 @@ export default function Projects() {
           </table>
           <div style={{ flex: 1, minWidth: 320 }}>
             <h3>{selected || "Select a project"}</h3>
+            {project && <PushSettings key={project.id} repo={project} disabled={busy} />}
             <button type="button" disabled={busy || !selected} onClick={remove}>
               Delete project
             </button>

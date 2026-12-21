@@ -68,3 +68,24 @@ describe('getTaskEvents', () => {
     ]);
   });
 });
+
+describe('project push mode', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('loads the project mode and saves a JSON string', async () => {
+    const { projectPushMode } = await import('./api');
+    const fetch = vi.fn().mockResolvedValueOnce(new Response('"default"'))
+      .mockResolvedValueOnce(new Response('"branch"'));
+    vi.stubGlobal('fetch', fetch);
+    expect(await projectPushMode('my repo')).toBe('default');
+    expect(await projectPushMode('my repo', 'branch')).toBe('branch');
+    expect(fetch).toHaveBeenLastCalledWith('/v1/projects/my%20repo/push-mode',
+      expect.objectContaining({ method: 'PUT', body: '"branch"' }));
+  });
+
+  it('rejects an unknown mode', async () => {
+    const { projectPushMode } = await import('./api');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('"unknown"')));
+    await expect(projectPushMode('demo')).rejects.toThrow('Unknown project push mode');
+  });
+});

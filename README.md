@@ -341,7 +341,13 @@ the release branch and tag flow is in
 [`docs/release-process.md`](docs/release-process.md).
 
 
-### Telegram project assemblies
+### Project assemblies in the web UI and Telegram
+
+In **Platform → Projects**, select a repository and save its push mode under
+**Project push settings**. **Workflows → Assemble** uses the same setting.
+Select **Skip push for this run** to keep one result local. Collector publication
+is an explicit alternative that runs before final review. **Runs** shows the
+reported push outcome and offers a patch download when available.
 
 A Telegram project build or `/assemble` with a selected project requests automatic
 publication after final review. The node pushes the reviewed commit to the

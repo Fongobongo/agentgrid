@@ -65,6 +65,26 @@ describe('buildAssemblyBody', () => {
     });
   });
 
+  it.each(['default', 'branch'] as const)('requires review for project mode %s', pushMode => {
+    const body = buildAssemblyBody({ ...base, repository: 'demo', pushMode,
+      githubCreate: true, githubRepo: 'stale/target', githubIssue: '5' });
+    expect(body).toEqual({ goal: base.goal, repository: 'demo', auto_push: true,
+      post_merge_review: true, watchdog_after: 2, monitor_interval_secs: 0 });
+  });
+
+  it('keeps disabled, local, and collector runs separate from automatic push', () => {
+    const active = { ...base, repository: 'demo', pushMode: 'default' as const };
+    for (const body of [
+      buildAssemblyBody({ ...active, pushMode: 'off' }),
+      buildAssemblyBody({ ...active, pushMode: null }),
+      buildAssemblyBody({ ...active, repository: '' }),
+      buildAssemblyBody({ ...active, githubPush: true, githubRepo: 'acme/demo' }),
+    ]) {
+      expect(body).not.toHaveProperty('auto_push');
+      expect(body).not.toHaveProperty('post_merge_review');
+    }
+  });
+
   it('drops blank optionals', () => {
     const b = buildAssemblyBody({ ...base, adapter: '  ', githubRepo: ' ' });
     expect(b).toEqual({
