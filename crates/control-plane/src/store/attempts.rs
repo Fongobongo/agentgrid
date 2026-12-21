@@ -1137,10 +1137,59 @@ impl Store {
         Ok(false)
     }
 
+    // Build context from event text, never from a node-uploaded file. Exclude
+    // structured scheduler notes and provider metadata from retry prompts.
+    pub(super) async fn resume_digest(
+        &self,
+        attempt_id: &str,
+        prompt: &str,
+    ) -> Result<Option<String>> {
+        let query = prompt
+            .split_whitespace()
+            .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()))
+            .filter(|t| !t.is_empty())
+            .take(10)
+            .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        if query.is_empty() {
+            return Ok(None);
+        }
+        let rows: Vec<(String, f64)> = sqlx::query_as(
+            "SELECT json_extract(e.payload, '$.text'), bm25(events_fts) AS score \
+             FROM events_fts JOIN task_events e ON e.ingest_id = events_fts.rowid \
+             WHERE events_fts.attempt_id = ? AND payload_text MATCH ? \
+             AND e.type IN ('stdout','error','log') AND json_type(e.payload,'$.text')='text' \
+             AND json_extract(e.payload,'$.kind') IS NULL ORDER BY score, e.ingest_id LIMIT 3",
+        )
+        .bind(attempt_id)
+        .bind(query)
+        .fetch_all(&self.pool)
+        .await?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut digest = String::from("# Resume digest (BM25 top-3)\n\n");
+        for (frag, _score) in &rows {
+            // Cap each fragment at 1 KiB so pathological events cannot blow
+            // the retry prompt past the validation budget. Cut on a char
+            // boundary — a byte-index slice would panic mid-codepoint (any
+            // non-ASCII log line) and break the retry path.
+            let mut cap = frag.len().min(1024);
+            while !frag.is_char_boundary(cap) {
+                cap -= 1;
+            }
+            let frag = &frag[..cap];
+            digest.push_str("---\n");
+            digest.push_str(frag);
+            digest.push('\n');
+        }
+        Ok(Some(digest))
+    }
+
     /// Plan 2.10 (#21): scan `task_events` for the rows most relevant to the
     /// original prompt (BM25 over events_fts) and persist the digest as a
-    /// `resume-context-<task_id>.md` artifact on the LATEST attempt so the
-    /// retry assignment can fetch it without recomputing at poll time. The
+    /// `resume-context-<task_id>.md` diagnostic artifact on the latest attempt. The
     /// tracked metric (`tokens_avoided_bytes`) is the delta between the
     /// previous attempt's full event byte count and the size of the digest.
     /// When no events match yet (first try), no artifact is written.
@@ -1163,57 +1212,9 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
 
-        // Top-3 BM25 fragments. Porter stemming + fold handles case folding;
-        // quote the prompt tokens so FTS doesn't split on spaces.
-        let query = prompt
-            .split_whitespace()
-            .take(10)
-            .map(|t| format!("\"{}\"", t.trim_matches(|c: char| !c.is_alphanumeric())))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        if query.is_empty() {
+        let Some(digest) = self.resume_digest(&attempt_id, prompt).await? else {
             return Ok(());
-        }
-        // Top-3 BM25 fragments scoped to the previous attempt. FTS5
-        // column-scoped MATCH — `events_fts.attempt_id = ?` triggers the
-        // T.payload_text lookup on the content table (it failed when our
-        // migration used content = 'task_events'), but `attempt_id : 'foo'`
-        // against events_fts alone uses only the index-side rows. Two legs:
-        // MATCH for the ranking, then a JOIN-less WHERE on
-        // events_fts.attempt_id for the attempt filter.
-        //
-        // Note `attempt_id` is a reserved column on events_fts — FTS5
-        let rows: Vec<(String, f64)> = sqlx::query_as(
-            "SELECT payload_text, bm25(events_fts) AS score \
-             FROM events_fts \
-             WHERE events_fts.attempt_id = ? AND payload_text MATCH ? \
-             ORDER BY score LIMIT 3",
-        )
-        .bind(&attempt_id)
-        .bind(&query)
-        .fetch_all(&self.pool)
-        .await?;
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let mut digest = String::from("# Resume digest (BM25 top-3)\n\n");
-        for (frag, _score) in &rows {
-            // Cap each fragment at 1 KiB so pathological events cannot blow
-            // the retry prompt past the validation budget. Cut on a char
-            // boundary — a byte-index slice would panic mid-codepoint (any
-            // non-ASCII log line) and break the retry path.
-            let cap = frag
-                .char_indices()
-                .map(|(i, _)| i)
-                .take_while(|&i| i <= 1024)
-                .last()
-                .unwrap_or(0);
-            let frag = &frag[..cap];
-            digest.push_str("---\n");
-            digest.push_str(frag);
-            digest.push('\n');
-        }
+        };
         let digest_bytes = digest.len() as i64;
         let avoided = full_bytes.saturating_sub(digest_bytes);
         let name = format!("resume-context-{task_id}.md");

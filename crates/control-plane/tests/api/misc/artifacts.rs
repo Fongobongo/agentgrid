@@ -450,10 +450,19 @@ async fn repo_learnings_top_approved_reaches_prompt() {
     drop(task_id);
 }
 /// Plan 2.10 (#21): context ejector — events-FTS + BM25 against the original
-/// prompt + persist as a resume-context artifact; retry ships its name with
-/// the assignment so the next attempt can fetch it.
+/// prompt. Keep a diagnostic artifact and inline the worker context.
 #[tokio::test]
 async fn resume_digest_bm25_after_failure() {
+    check_resume_digest(None).await;
+}
+
+#[tokio::test]
+async fn resume_digest_front_preserves_research_without_internal_logs() {
+    check_resume_digest(Some("front".into())).await;
+}
+
+async fn check_resume_digest(role: Option<String>) {
+    let front = role.is_some();
     let state = AppState::open_temp().await.unwrap();
     state
         .store
@@ -472,9 +481,9 @@ async fn resume_digest_bm25_after_failure() {
     let task_view = state
         .store
         .create_task(&agentgrid_common::CreateTaskRequest {
-            fallback_role: None,
+            fallback_role: role,
             role_id: None,
-            prompt: "fix network race in server".into(),
+            prompt: "fix network race in server\ncode research: docs/PLAN.md".into(),
             repository: "demo".into(),
             adapter: "mock".into(),
             ..Default::default()
@@ -551,14 +560,21 @@ async fn resume_digest_bm25_after_failure() {
             .unwrap();
     assert!(avoided.is_some(), "tokens_avoided_bytes must be recorded");
 
-    // The next assignment must mention the digest name in the prompt.
     let a2 = state.store.try_assign(&node_id).await.unwrap().unwrap();
-    assert!(
-        a2.prompt
-            .contains(&format!("resume-context-{}.md", task_view.id)),
-        "retry prompt cites the digest; got: {}",
-        a2.prompt
-    );
+    if front {
+        assert_eq!(
+            a2.prompt,
+            "fix network race in server\ncode research: docs/PLAN.md"
+        );
+    } else {
+        assert!(a2
+            .prompt
+            .contains("> ERROR network race between node-A and node-B"));
+    }
+    assert!(!a2.prompt.contains(&name));
+    assert!(!a2.prompt.contains("artifacts endpoint"));
+    let replay = state.store.unacked_assignments(&node_id).await.unwrap();
+    assert_eq!(replay[0].prompt, a2.prompt);
 }
 /// Regression: the digest fragment cap cut at byte offset 1024, which panics
 /// on a char boundary when a BM25 fragment carries non-ASCII text (Cyrillic /

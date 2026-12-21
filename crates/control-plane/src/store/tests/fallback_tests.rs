@@ -74,6 +74,18 @@ async fn failed_task_rotates_to_next_model_in_its_role_chain() {
 
     let attempt = s.try_assign(&node_id).await.unwrap().unwrap();
     s.ack_attempt(&attempt.attempt_id).await.unwrap();
+    s.ingest_events(
+        &attempt.attempt_id,
+        &agentgrid_common::IngestEventsRequest {
+            events: vec![agentgrid_common::IncomingEvent {
+                sequence: 1,
+                r#type: agentgrid_common::EventType::Error,
+                payload: serde_json::json!({"text":"cannot do work: provider quota exceeded"}),
+            }],
+        },
+    )
+    .await
+    .unwrap();
     s.complete_attempt(
         &attempt.attempt_id,
         &CompleteAttemptRequest {
@@ -108,6 +120,8 @@ async fn failed_task_rotates_to_next_model_in_its_role_chain() {
     .unwrap();
     assert_eq!(notes, 1, "the model switch must be visible in the audit trail");
 
+    let retry = s.try_assign(&node_id).await.unwrap().unwrap();
+    assert_eq!(retry.prompt, "do work");
     let _ = primary;
 }
 

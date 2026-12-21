@@ -150,12 +150,41 @@ impl GatewayState {
     }
 }
 
+// Internal retry files are never a prerequisite for a Telegram user.
+fn requests_internal_artifact(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let internal = [
+        "resume-context-",
+        "artifacts endpoint",
+        "эндпоинт артефактов",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    internal
+        && [
+            "token",
+            "токен",
+            "api key",
+            "ключ доступа",
+            "base url",
+            "paste",
+            "provide",
+            "пришлите",
+            "предоставьте",
+            "вставьте",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
 fn project_transcript(messages: &[ConversationMessage], seq: i64, text: &str) -> String {
     // Limit only the history. Always include the complete current request once.
     let mut remaining = 24_000;
     let mut lines = Vec::new();
     for m in messages.iter().rev().filter(|m| m.seq < seq) {
-        if !matches!(m.role.as_str(), "user" | "assistant") {
+        if !matches!(m.role.as_str(), "user" | "assistant")
+            || (m.role == "assistant" && requests_internal_artifact(&m.content))
+        {
             continue;
         }
         let content: String = m.content.chars().take(remaining.min(6000)).collect();
@@ -520,6 +549,9 @@ fn project_verdict(text: &str) -> Result<FrontVerdict> {
         )
     {
         bail!("Модель не вернула решение по запросу. Сборка не запущена.");
+    }
+    if requests_internal_artifact(body) {
+        bail!("Ошибка восстановления контекста. Передавать данные доступа не нужно. Сборка не запущена.");
     }
     Ok(parse_front_verdict(text))
 }
@@ -3828,6 +3860,8 @@ mod tests {
             "error: agent_failed",
             "SUFFICIENT: ",
             "task t failed",
+            "NEED_INFO: To fetch resume-context-abc.md, please provide the artifacts endpoint base URL and auth token",
+            "ANSWER: Пришлите токен для загрузки resume-context-abc.md",
         ] {
             assert!(project_verdict(text).is_err());
         }
@@ -3845,6 +3879,7 @@ mod tests {
     fn project_gate_sees_previous_plan_and_current_request_once() {
         let page: ListResponse<ConversationMessage> = serde_json::from_value(serde_json::json!({
             "items": [
+                {"seq": 1000, "role": "assistant", "content": "Please provide auth token for resume-context-abc.md", "created_at": ""},
                 {"seq": 1001, "role": "user", "content": "Какие пункты?", "created_at": ""},
                 {"seq": 1002, "role": "assistant", "content": "docs/PLAN.md, этапы 1 и 2", "created_at": ""},
                 {"seq": 1003, "role": "user", "content": "Делай", "created_at": ""},
