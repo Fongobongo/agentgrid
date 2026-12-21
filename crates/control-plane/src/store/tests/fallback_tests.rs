@@ -110,3 +110,47 @@ async fn failed_task_rotates_to_next_model_in_its_role_chain() {
 
     let _ = primary;
 }
+
+#[tokio::test]
+async fn front_fallback_advances_past_provider_qualified_dsh_routes() {
+    let state = crate::AppState::open_temp_fresh().await.unwrap();
+    let s = &state.store;
+    let first = catalog(s, "deepseek-v4.1-flash-free").await;
+    let second = catalog(s, "deepseek-v4.1-flash").await;
+    let third = catalog(s, "deepseek-v4.1-flash:free").await;
+    let fourth = catalog(s, "deepseek-v4-flash:free").await;
+    s.set_role_fallbacks("front", &[first, second, third, fourth])
+        .await
+        .unwrap();
+    let mut req = CreateTaskRequest::new("plan?", "demo", "dsh");
+    req.fallback_role = Some("front".into());
+    let key = agentgrid_common::model_env_key("dsh");
+    req.adapter_env_overrides
+        .insert(key.into(), "ag-primary/deepseek-v4.1-flash".into());
+    let task = s.create_task(&req).await.unwrap();
+    assert_eq!(task.max_attempts, 5);
+
+    for expected in [
+        "test/deepseek-v4.1-flash-free",
+        "test/deepseek-v4.1-flash",
+        "test/deepseek-v4.1-flash:free",
+        "test/deepseek-v4-flash:free",
+    ] {
+        let mut tx = s.pool.begin().await.unwrap();
+        s.rotate_task_model(&task.id, &mut tx)
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit().await.unwrap();
+        let task = s.show_task(&task.id).await.unwrap().unwrap();
+        assert_eq!(task.adapter_env_overrides[key], expected);
+    }
+    assert_eq!(
+        s.next_fallback("front", Some("ag-test/deepseek-v4.1-flash-free"))
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        second
+    );
+}

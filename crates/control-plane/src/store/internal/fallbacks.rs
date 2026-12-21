@@ -124,13 +124,6 @@ impl Store {
             .opencode_override
             .as_ref()
             .and_then(|o| o.model.as_deref())
-            .map(|m| {
-                if catalog_chat {
-                    m.split_once('/').map_or(m, |(_, id)| id)
-                } else {
-                    m
-                }
-            })
             .or_else(|| {
                 req.adapter_env_overrides
                     .iter()
@@ -168,24 +161,41 @@ impl Store {
         Ok(Some(format!("{} ({})", entry.label, entry.model)))
     }
 
-    /// First chain entry whose model differs from the one that just failed.
+    /// Advance in configured order. If the primary is outside the chain,
+    /// start at its head. Wrap only after all later candidates are exhausted.
     /// Used by `complete_attempt` before it re-queues a task.
     pub async fn next_fallback(
         &self,
         role: &str,
         current_model: Option<&str>,
     ) -> Result<Option<CatalogEntry>> {
+        let mut first = None;
+        let mut passed_current = false;
         for id in self.role_fallbacks(role).await? {
             let Some(entry) = self.model_catalog_entry(id).await? else {
                 continue;
             };
-            if !entry.enabled || entry.probe_status != "ok" {
-                continue;
-            }
-            if Some(entry.model.as_str()) != current_model {
-                return Ok(Some(entry));
+            // DSH stores provider/model after a retry and the gateway sends
+            // ag-provider/model initially. Keep provider identity intact so a
+            // different provider serving the same upstream model is eligible.
+            let is_current = current_model.is_some_and(|model| {
+                model == entry.model
+                    || model == format!("agentgrid-{}/{}", entry.id, entry.model)
+                    || model.split_once('/').is_some_and(|(provider, id)| {
+                        id == entry.model
+                            && (provider == entry.provider
+                                || provider.strip_prefix("ag-") == Some(entry.provider.as_str()))
+                    })
+            });
+            if is_current {
+                passed_current = true;
+            } else if entry.enabled && entry.probe_status == "ok" {
+                if passed_current {
+                    return Ok(Some(entry));
+                }
+                first.get_or_insert(entry);
             }
         }
-        Ok(None)
+        Ok(first)
     }
 }
