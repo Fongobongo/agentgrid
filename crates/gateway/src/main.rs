@@ -538,22 +538,38 @@ impl AnswerState {
     }
 }
 
-// The shared parser treats unmarked text as a brief. A Telegram chat must
-// have an explicit, nonempty decision before authorizing an assembly.
-fn project_verdict(text: &str) -> Result<FrontVerdict> {
-    let (tag, body) = text.split_once(':').unwrap_or_default();
-    if body.trim().is_empty()
-        || !matches!(
-            tag.trim().to_ascii_uppercase().as_str(),
-            "ANSWER" | "NEED_INFO" | "SUFFICIENT" | "SEARCH_CODE" | "SEARCH_WEB"
-        )
-    {
-        bail!("Модель не вернула решение по запросу. Сборка не запущена.");
-    }
-    if requests_internal_artifact(body) {
+struct TaskAnswer {
+    text: String,
+    from_result: bool,
+}
+
+// The shared parser treats unmarked text as a brief. In project chat only
+// an explicit SUFFICIENT verdict may authorize an assembly. Plain prose
+// from a successful final result is a reply, never a command or log fallback.
+fn project_verdict(answer: &TaskAnswer) -> Result<FrontVerdict> {
+    let text = answer.text.trim();
+    if requests_internal_artifact(text) {
         bail!("Ошибка восстановления контекста. Передавать данные доступа не нужно. Сборка не запущена.");
     }
-    Ok(parse_front_verdict(text))
+    let (tag, body) = text.split_once(':').unwrap_or((text, ""));
+    let tag = tag.trim().to_ascii_uppercase();
+    if matches!(
+        tag.as_str(),
+        "ANSWER" | "NEED_INFO" | "SUFFICIENT" | "SEARCH_CODE" | "SEARCH_WEB"
+    ) {
+        if !body.trim().is_empty() {
+            return Ok(parse_front_verdict(text));
+        }
+    } else if answer.from_result
+        && !text.is_empty()
+        && !ControlPlane::is_internal_log(text)
+        && !matches!(tag.as_str(), "ERROR" | "FAILED")
+        && !text.starts_with("done (")
+        && !(text.starts_with("task ") && text.ends_with(" failed"))
+    {
+        return Ok(FrontVerdict::Answer(text.to_owned()));
+    }
+    bail!("Модель не вернула решение по запросу. Сборка не запущена.");
 }
 
 impl ControlPlane {
@@ -1037,7 +1053,7 @@ impl ControlPlane {
         adapter: &str,
         model: Option<&str>,
         repo: &str,
-    ) -> Result<String> {
+    ) -> Result<TaskAnswer> {
         let mut req =
             CreateTaskRequest::new(prompt.to_string(), repo.to_string(), adapter.to_string());
         req.fallback_role = Some("front".into());
@@ -1240,7 +1256,7 @@ impl ControlPlane {
                             repo,
                         )
                         .await?;
-                    enriched.push_str(&format!("\n\ncode research ({q}):\n{found}\n"));
+                    enriched.push_str(&format!("\n\ncode research ({q}):\n{}\n", found.text));
                 }
                 FrontVerdict::SearchWeb(q) => {
                     let found = self
@@ -1251,7 +1267,7 @@ impl ControlPlane {
                             repo,
                         )
                         .await?;
-                    enriched.push_str(&format!("\n\nweb research ({q}):\n{found}\n"));
+                    enriched.push_str(&format!("\n\nweb research ({q}):\n{}\n", found.text));
                 }
             }
             searches += 1;
@@ -1710,7 +1726,7 @@ impl ControlPlane {
     }
 
     /// Never pass a status, timeout or partial output to the project gate.
-    async fn await_task_answer(&self, task_id: &str) -> Result<String> {
+    async fn await_task_answer(&self, task_id: &str) -> Result<TaskAnswer> {
         let started = std::time::Instant::now();
         let mut cursor = 0;
         let mut acc = AnswerState::default();
@@ -1752,7 +1768,10 @@ impl ControlPlane {
                 }
             }
             if terminal {
-                return acc.finish(task_id, st);
+                return Ok(TaskAnswer {
+                    text: acc.finish(task_id, st)?,
+                    from_result: acc.answer.is_some(),
+                });
             }
             if started.elapsed() > timeout {
                 bail!("Истекло время ожидания задачи {task_id}. Проверить статус: /show {task_id}");
@@ -2909,6 +2928,7 @@ create one with:\n  /new <adapter> [repository]\n\
                             let reply = ctl
                                 .await_task_answer(&task_id)
                                 .await
+                                .map(|answer| answer.text)
                                 .unwrap_or_else(|e| e.to_string());
                             reply
                         }
@@ -3852,6 +3872,32 @@ mod tests {
         );
     }
 
+    fn final_verdict(text: &str) -> Result<FrontVerdict> {
+        project_verdict(&TaskAnswer {
+            text: text.into(),
+            from_result: true,
+        })
+    }
+
+    #[test]
+    fn untagged_final_result_is_a_reply_even_with_colons_and_nested_verdicts() {
+        for text in [
+            "Вижу файл плана.",
+            "Я прочитал `docs/PLAN.md` целиком.\n\n## Пункты: 1.1 и 1.2\nSUFFICIENT: пример",
+            "Ответ: могу выполнить пункты 1 и 2.",
+        ] {
+            assert_eq!(
+                final_verdict(text).unwrap(),
+                FrontVerdict::Answer(text.into())
+            );
+            assert!(project_verdict(&TaskAnswer {
+                text: text.into(),
+                from_result: false
+            })
+            .is_err());
+        }
+    }
+
     #[test]
     fn only_a_tagged_brief_can_start_project_assembly() {
         for text in [
@@ -3859,18 +3905,21 @@ mod tests {
             "done ({})",
             "error: agent_failed",
             "SUFFICIENT: ",
+            "ANSWER:",
+            "Пришлите токен для загрузки resume-context-abc.md",
+            "verification: skipped",
             "task t failed",
             "NEED_INFO: To fetch resume-context-abc.md, please provide the artifacts endpoint base URL and auth token",
             "ANSWER: Пришлите токен для загрузки resume-context-abc.md",
         ] {
-            assert!(project_verdict(text).is_err());
+            assert!(final_verdict(text).is_err());
         }
         assert!(matches!(
-            project_verdict("SUFFICIENT: implement").unwrap(),
+            final_verdict("SUFFICIENT: implement").unwrap(),
             FrontVerdict::Sufficient(_)
         ));
         assert!(matches!(
-            project_verdict("ANSWER: docs/PLAN.md").unwrap(),
+            final_verdict("ANSWER: docs/PLAN.md").unwrap(),
             FrontVerdict::Answer(_)
         ));
     }
