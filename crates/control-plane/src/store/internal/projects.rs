@@ -8,6 +8,31 @@ use anyhow::Result;
 use super::Store;
 
 impl Store {
+    pub async fn project_push_mode(&self, repository: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT push_mode FROM repositories WHERE name=?")
+                .bind(repository)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn set_project_push_mode(&self, repository: &str, mode: &str) -> Result<bool> {
+        anyhow::ensure!(
+            matches!(mode, "default" | "branch" | "off"),
+            "invalid push mode"
+        );
+        Ok(self
+            .write_one(
+                sqlx::query("UPDATE repositories SET push_mode=? WHERE name=?")
+                    .bind(mode)
+                    .bind(repository),
+            )
+            .await?
+            .rows_affected()
+            == 1)
+    }
+
     /// Languages the node must provide for this project's agents.
     pub async fn project_toolchains(&self, repository: &str) -> Result<Vec<String>> {
         let rows: Vec<(String,)> = sqlx::query_as(

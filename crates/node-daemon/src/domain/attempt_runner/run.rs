@@ -146,12 +146,44 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
         }
     }
     let workspace_override = sandbox::project_workspace();
-    let ws = tokio::task::spawn_blocking(move || {
-        if workspace_override.is_some() {
-            git::prepare_workspace_at(&repo_root, &ws_root, &prep_assignment, &upstream, &upstream_patches, workspace_override)
+    let docker = cfg.sandbox == sandbox::SandboxKind::Docker;
+    let (ws, _git_view, reviewed) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let ws = if workspace_override.is_some() {
+            git::prepare_workspace_at(
+                &repo_root,
+                &ws_root,
+                &prep_assignment,
+                &upstream,
+                &upstream_patches,
+                workspace_override,
+            )
         } else {
-            git::prepare_workspace(&repo_root, &ws_root, &prep_assignment, &upstream, &upstream_patches)
-        }
+            git::prepare_workspace(
+                &repo_root,
+                &ws_root,
+                &prep_assignment,
+                &upstream,
+                &upstream_patches,
+            )
+        }?;
+        let view = if docker {
+            match git::prepare_git_view(&ws) {
+                Ok(view) => view,
+                Err(error) => {
+                    git::cleanup_workspace(&ws.path, ws.repo_dir.as_deref(), ws.branch.as_deref());
+                    return Err(error.context("prepare sandbox Git history"));
+                }
+            }
+        } else {
+            None
+        };
+        let reviewed =
+            if prep_assignment.publication.is_some() && !prep_assignment.git_url.is_empty() {
+                Some(git::workspace_head(&ws)?)
+            } else {
+                None
+            };
+        Ok((ws, view, reviewed))
     })
     .await??;
     tracing::info!(attempt_id = %assignment.attempt_id, git = ws.is_git, "starting attempt");
@@ -510,6 +542,22 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
         )
         .await;
 
+        if exit_code == 0 && error_code.is_none() {
+            if let Err(e) = super::finish_assembly(
+                &cfg,
+                &assignment,
+                &sink,
+                cleanup_repo.as_deref(),
+                reviewed.as_deref(),
+                commit_sha.as_deref(),
+            )
+            .await
+            {
+                tracing::warn!("assembly finalization failed: {e}");
+                exit_code = 1;
+                error_code = Some("assembly_verification_failed".into());
+            }
+        }
         // Competitor-gap feature (GitHub write-back), ACP parity: same
         // best-effort semantics as the wrapper path — before cleanup, after
         // a clean finish.
@@ -1549,6 +1597,22 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
         .await;
     }
 
+    if code == 0 && error_code.is_none() {
+        if let Err(e) = super::finish_assembly(
+            &cfg,
+            &assignment,
+            &sink,
+            cleanup_repo.as_deref(),
+            reviewed.as_deref(),
+            commit_sha.as_deref(),
+        )
+        .await
+        {
+            tracing::warn!("assembly finalization failed: {e}");
+            code = 1;
+            error_code = Some("assembly_verification_failed".into());
+        }
+    }
     // Competitor-gap feature (GitHub write-back): on a successful git task
     // flagged `github_push`, push the agent branch, open a PR and comment on
     // the linked issue — BEFORE `cleanup_workspace` deletes the branch.

@@ -95,6 +95,7 @@ fn finish_assignment(
         max_tokens: f.max_tokens.map(|v| v.max(0) as u64),
         max_cost_cents: f.max_cost_cents.map(|v| v.max(0) as u64),
         workflow_role: f.workflow_role,
+        publication: None,
         role: f.role,
         project_prompt: f.project_prompt,
         toolchains: f.toolchains,
@@ -102,6 +103,31 @@ fn finish_assignment(
 }
 
 impl Store {
+    // Replayed assignments must carry the same upstreams and publication
+    // policy as their first delivery. Never grant a plan-defined verifier
+    // permission to publish an intermediate tree.
+    async fn attach_workflow_inputs(&self, assignment: &mut Assignment) -> Result<()> {
+        let refs = self.upstream_refs_for_task(&assignment.task_id).await?;
+        (assignment.upstream_commits, assignment.upstream_task_ids) = refs.into_iter().unzip();
+        if assignment.workflow_role.as_deref() == Some("verifier") {
+            assignment.publication = sqlx::query_as::<_, (String, String)>(
+                "SELECT w.id, w.push_mode FROM role_runs rr JOIN workflow_steps s ON s.id=rr.step_run_id \
+                 JOIN workflow_runs w ON w.id=s.run_id WHERE rr.task_id=? AND w.push_mode IN ('default','branch') \
+                 AND w.assembly=1 AND w.post_merge_review=1 AND w.status='running' \
+                 AND (s.step_id='verify' OR (s.repair_round>0 AND s.step_id='verify-r'||s.repair_round)) \
+                 AND NOT EXISTS (SELECT 1 FROM workflow_steps other WHERE other.run_id=w.id \
+                 AND other.id<>s.id AND other.status NOT IN ('succeeded','skipped'))",
+            )
+            .bind(&assignment.task_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|(run_id, mode)| agentgrid_common::AssemblyPublish {
+                run_id, separate_branch: mode == "branch",
+            });
+        }
+        Ok(())
+    }
+
     pub async fn try_assign(&self, node_id: &str) -> Result<Option<Assignment>> {
         Ok(self.try_assign_batch(node_id, 1).await?.into_iter().next())
     }
@@ -163,7 +189,7 @@ impl Store {
             };
             let repo_validation: Option<String> = c.try_get("repo_validation")?;
             let task_validation: Option<String> = c.try_get("task_validation")?;
-            out.push(finish_assignment(
+            let mut assignment = finish_assignment(
                 c.try_get("attempt_id")?,
                 c.try_get("fencing_token")?,
                 task_id,
@@ -207,7 +233,9 @@ impl Store {
                     project_prompt: self.project_prompt(&repository).await?.into(),
                     toolchains: self.project_toolchains(&repository).await?,
                 },
-            ));
+            );
+            self.attach_workflow_inputs(&mut assignment).await?;
+            out.push(assignment);
         }
         Ok(out)
     }
@@ -779,11 +807,7 @@ impl Store {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             let mut assignment = p.assignment;
-            let upstream_refs = self.upstream_refs_for_task(&assignment.task_id).await?;
-            let (upstream_commits, upstream_task_ids): (Vec<String>, Vec<String>) =
-                upstream_refs.into_iter().unzip();
-            assignment.upstream_commits = upstream_commits;
-            assignment.upstream_task_ids = upstream_task_ids;
+            self.attach_workflow_inputs(&mut assignment).await?;
             // Plan 2.8 (#19): prepend the top approved repo-learnings to the
             // attempt prompt. Small cap keeps the prompt from drowning; all
             // rows are `approved = 1` because the human-review gate lives in

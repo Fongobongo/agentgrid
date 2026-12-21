@@ -19,6 +19,42 @@ use std::collections::BTreeMap;
 
 use crate::{auth::AuthedUser, AppState};
 
+pub async fn get_push_mode(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+) -> Result<Json<String>, StatusCode> {
+    admin(&auth)?;
+    state
+        .store
+        .project_push_mode(&repository)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn set_push_mode(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+    Json(mode): Json<String>,
+) -> Result<Json<String>, StatusCode> {
+    admin(&auth)?;
+    if !matches!(mode.as_str(), "default" | "branch" | "off") {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !state
+        .store
+        .set_project_push_mode(&repository, &mode)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(mode))
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ToolchainsRequest {
     pub languages: Vec<String>,

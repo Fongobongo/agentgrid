@@ -70,6 +70,7 @@ pub struct EventSink {
     /// during this attempt; carried on the completion so an `expandable`
     /// architect step can pause its workflow run in `PlanReady`.
     plan: std::sync::Mutex<Option<String>>,
+    review_approved: AtomicBool,
     /// Per-task cost ceilings (autopilot safety): cumulative adapter-reported
     /// usage. `set_budget` installs them at attempt start; `budget_breach`
     /// reports the first breached ceiling. Strict `>`, mirroring
@@ -253,6 +254,7 @@ impl EventSink {
             dropped_bytes: AtomicU64::new(0),
             spool_full: AtomicBool::new(false),
             plan: std::sync::Mutex::new(None),
+            review_approved: AtomicBool::new(false),
             tokens_total: AtomicU64::new(0),
             cost_total: AtomicU64::new(0),
             last_cumulative_cost_cents: AtomicU64::new(0),
@@ -420,7 +422,19 @@ impl EventSink {
         }
     }
 
+    pub fn review_approved(&self) -> bool {
+        self.review_approved.load(Ordering::Acquire)
+    }
+
     pub async fn push(&self, ty: EventType, payload: Value) {
+        if ty == EventType::Result {
+            let approved = payload
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.trim() == "APPROVE")
+                && payload.get("is_error").and_then(Value::as_bool) != Some(true);
+            self.review_approved.store(approved, Ordering::Release);
+        }
         // Per-task cost ceilings: accumulate adapter-reported usage FIRST,
         // before the backpressure drop below — a dropped metric event is
         // still real spend, and the ceiling must count it (fail-closed
@@ -1010,6 +1024,19 @@ mod plan_capture_tests {
             String::new(),
             Arc::new(ob),
         )
+    }
+
+    #[tokio::test]
+    async fn only_an_explicit_final_result_can_approve_publication() {
+        let sink = test_sink("publication");
+        sink.push(EventType::Stdout, json!({"text":"APPROVE"})).await;
+        assert!(!sink.review_approved());
+        sink.push(EventType::Result, json!({"text":" APPROVE " })).await;
+        assert!(sink.review_approved());
+        sink.push(EventType::Result, json!({"text":"APPROVE", "is_error":true})).await;
+        assert!(!sink.review_approved());
+        sink.push(EventType::Result, json!({"text":"do not APPROVE"})).await;
+        assert!(!sink.review_approved());
     }
 
     /// Finding 4: the guard used to replace the tool call with a marker, so

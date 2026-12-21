@@ -370,6 +370,24 @@ pub(super) fn docker_run_head(
     // validate. `:ro` uses the same bind, no second mount needed.
     let suffix = if read_only_worktree { ":ro" } else { "" };
     v.push(format!("{}:/ag{suffix}", workdir.display()));
+    if let Some(view) = crate::git::git_view_path(workdir) {
+        // Both mounts are read-only even for workers. Host finalization
+        // still uses the original gitlink, never the container's view.
+        v.extend([
+            "-v".into(),
+            format!("{}:/agentgrid-git:ro", view.display()),
+            "-v".into(),
+            format!("{}/gitfile:/ag/.git:ro", view.display()),
+        ]);
+        for entry in [
+            "GIT_OPTIONAL_LOCKS=0",
+            "GIT_CONFIG_COUNT=1",
+            "GIT_CONFIG_KEY_0=safe.directory",
+            "GIT_CONFIG_VALUE_0=/ag",
+        ] {
+            v.extend(["--env".into(), entry.into()]);
+        }
+    }
     v.push("-w".to_string());
     v.push("/ag".to_string());
     v.push("--".to_string());

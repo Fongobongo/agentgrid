@@ -1340,6 +1340,10 @@ pub struct CreateWorkflowRunRequest {
 /// carries it from there.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AssemblyRequest {
+    /// Apply the registered project's publication mode after final review.
+    /// The default targets its main branch. No PR or repository creation.
+    #[serde(default)]
+    pub auto_push: bool,
     /// The goal in free text (required, non-empty, capped like a prompt).
     #[serde(default)]
     pub goal: String,
@@ -1443,6 +1447,8 @@ pub fn assembly_architect_prompt(goal: &str, adapter: &str) -> String {
          \n\
          Rules:\n\
          - cover the whole goal; keep steps parallel where possible;\n\
+         - for a small documentation-only change use one worker with a source-to-output check. \
+         The system will collect and review it. Avoid redundant reviews and builds;\n\
          - dependencies must be acyclic; every referenced id must exist;\n\
          - do NOT add a final merge/collect step: the system appends collection automatically."
     )
@@ -1453,7 +1459,10 @@ pub fn assembly_architect_prompt(goal: &str, adapter: &str) -> String {
 pub fn assembly_collector_prompt() -> String {
     "Assemble: upstream worker outputs are already merged into this worktree. \
      Verify the tree is coherent and complete (every part present, no conflicts \
-     left over), fix anything incoherent, and finish cleanly. Do not drop any part."
+     left over), fix anything incoherent, and finish cleanly. Do not drop any part. \
+     Inspect git diff agentgrid-base HEAD when available. For documentation-only changes \
+     verify content and links without compiling the project unless requested. \
+     Report changed and removed paths, checks performed and any limitations."
         .to_string()
 }
 
@@ -1545,6 +1554,9 @@ pub fn assembly_verifier_prompt(goal: &str) -> String {
     format!(
         "You planned this assembly. Verify the merged worktree against the \
          original goal: {goal}\n\
+         Use git diff agentgrid-base HEAD and git show agentgrid-base:<path> in Git worktrees. \
+         Check removed sources against the final content when consolidating files. \
+         Do not approve if a required check could not be completed.\n\
          If it is complete and coherent, reply APPROVE.\n\
          If not, emit ONLY a machine-readable YAML repair plan (same shape as \
          your original plan: id/prompt/depends_on/role/adapter) describing the \
@@ -1673,6 +1685,11 @@ pub struct StepProjection {
     /// Commit SHA of the latest attempt, if any — the diff target (plan 3.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
+    /// Node publication status and verified patch availability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<serde_json::Value>,
+    #[serde(default)]
+    pub has_patch: bool,
     /// Latest `result` event text of the step's task, truncated (plan 3.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,

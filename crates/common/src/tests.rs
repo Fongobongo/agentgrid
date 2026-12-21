@@ -197,6 +197,7 @@ fn dto_round_trip() {
             github_base_ref: None,
             github_create: false,
             workflow_role: None,
+            publication: None,
             max_tokens: None,
             max_cost_cents: None,
         }),

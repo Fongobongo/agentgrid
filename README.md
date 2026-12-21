@@ -341,6 +341,34 @@ the release branch and tag flow is in
 [`docs/release-process.md`](docs/release-process.md).
 
 
+### Telegram project assemblies
+
+A Telegram project build or `/assemble` with a selected project requests automatic
+publication after final review. The node pushes the reviewed commit to the
+registered GitHub repository's default branch (for example, `master` or `main`).
+It requires a successful read-only review with an explicit `APPROVE` result
+and an unchanged review commit. The node uses its GitHub token or existing
+Git credential helper. No force push or PR is involved.
+
+| Telegram command | Applies to new runs of project `demo` |
+| --- | --- |
+| `/project push demo` | Show the current mode |
+| `/project push demo default` | Push to the configured default branch |
+| `/project push demo branch` | Push to `assembly/<run-id>` |
+| `/project push demo off` | Keep results on the node |
+
+Admins can read or set the same mode with `GET` or `PUT /v1/projects/demo/push-mode`.
+The PUT body is a JSON string. API clients opt in with `auto_push: true` and
+`post_merge_review: true` on `POST /v1/assembly`. The explicit `github_push`
+collector and PR workflow is a separate option.
+
+The Telegram report distinguishes build success from publication. If the branch
+has diverged or access is denied, use the authenticated `changes.patch` link.
+The node keeps collected commits in its mirror under `refs/agentgrid/results/<task-id>`.
+Docker agents can inspect the most recent 32 commits and compare the merged
+tree with `agentgrid-base`. Git metadata is mounted read-only and the node
+records edits after the agent finishes.
+
 ### Model catalog (paid / free)
 
 **Platform → Model catalog** keeps two lists of model endpoints. Each entry

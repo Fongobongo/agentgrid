@@ -159,6 +159,8 @@ impl Store {
         // Bulk: latest attempt per task (window function picks MAX(number)).
         let task_ids: Vec<&String> = task_by_step.values().collect();
         struct AttRow {
+            id: String,
+            has_patch: bool,
             node_id: Option<String>,
             error_code: Option<String>,
             commit_sha: Option<String>,
@@ -166,8 +168,10 @@ impl Store {
         let mut atts: std::collections::HashMap<String, AttRow> = std::collections::HashMap::new();
         if !task_ids.is_empty() {
             let mut att_sql = String::from(
-                "SELECT task_id, node_id, error_code, commit_sha FROM (\
-                SELECT task_id, node_id, error_code, commit_sha, \
+                "SELECT id, task_id, node_id, error_code, commit_sha, \
+                EXISTS(SELECT 1 FROM artifacts ar WHERE ar.attempt_id=latest.id \
+                AND ar.name='changes.patch' AND ar.size_bytes>0) AS has_patch FROM (\
+                SELECT id, task_id, node_id, error_code, commit_sha, \
                        ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY number DESC) AS rn \
                 FROM attempts WHERE task_id IN (",
             );
@@ -177,7 +181,7 @@ impl Store {
                 }
                 att_sql.push('?');
             }
-            att_sql.push_str(")) WHERE rn = 1");
+            att_sql.push_str(")) AS latest WHERE rn = 1");
             let mut q = sqlx::query(sqlx::AssertSqlSafe(att_sql.as_str()));
             for tid in &task_ids {
                 q = q.bind(tid);
@@ -187,6 +191,8 @@ impl Store {
                 atts.insert(
                     tid,
                     AttRow {
+                        id: r.try_get("id")?,
+                        has_patch: r.try_get("has_patch")?,
                         node_id: r.try_get::<Option<String>, _>("node_id").ok().flatten(),
                         error_code: r.try_get::<Option<String>, _>("error_code").ok().flatten(),
                         commit_sha: r.try_get::<Option<String>, _>("commit_sha").ok().flatten(),
@@ -198,44 +204,56 @@ impl Store {
         let mut out = Vec::with_capacity(steps.len());
         for s in &steps {
             let task_id = task_by_step.get(&s.id).cloned();
-            let (node_id, verdict, error_code, commit_sha, result) = match &task_id {
-                Some(tid) => {
-                    let ts = self
-                        .get_task_status(tid)
-                        .await?
-                        .unwrap_or(agentgrid_common::TaskStatus::Queued);
-                    let att = atts.get(tid);
-                    let node_id = att.and_then(|a| a.node_id.clone());
-                    let error_code = att.and_then(|a| a.error_code.clone());
-                    let commit_sha = att.and_then(|a| a.commit_sha.clone());
-                    // Latest adapter `result` event of the newest attempt =
-                    // the step's outcome text (plan 3.3). Capped inside the
-                    // helper so a verbose agent cannot bloat the projection.
-                    let attempt_id: Option<String> = match att {
-                    Some(_) => sqlx::query_scalar(
-                        "SELECT id FROM attempts WHERE task_id = ? ORDER BY number DESC LIMIT 1",
-                    )
-                    .bind(tid)
-                    .fetch_optional(&self.pool)
-                    .await?,
-                    None => None,
-                };
-                    let mut result: Option<String> = None;
-                    if let Some(aid) = attempt_id {
-                        result = latest_result_text(&self.pool, &aid).await?;
+            let (node_id, verdict, error_code, commit_sha, result, publication, has_patch) =
+                match &task_id {
+                    Some(tid) => {
+                        let ts = self
+                            .get_task_status(tid)
+                            .await?
+                            .unwrap_or(agentgrid_common::TaskStatus::Queued);
+                        let att = atts.get(tid);
+                        let node_id = att.and_then(|a| a.node_id.clone());
+                        let error_code = att.and_then(|a| a.error_code.clone());
+                        let commit_sha = att.and_then(|a| a.commit_sha.clone());
+                        // Latest adapter `result` event of the newest attempt =
+                        // the step's outcome text (plan 3.3). Capped inside the
+                        // helper so a verbose agent cannot bloat the projection.
+                        let (result, publication) = if let Some(att) = att {
+                            let outcome = latest_result_text(&self.pool, &att.id).await?;
+                            let published: Option<String> = sqlx::query_scalar(
+                            "SELECT payload FROM task_events WHERE attempt_id=? AND type='status' \
+                             AND json_extract(payload,'$.kind')='assembly_publish' ORDER BY sequence DESC LIMIT 1",
+                        )
+                        .bind(&att.id)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                            (
+                                outcome,
+                                published.and_then(|p| serde_json::from_str(&p).ok()),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        let verdict = match ts {
+                            agentgrid_common::TaskStatus::Succeeded => "succeeded",
+                            agentgrid_common::TaskStatus::Failed => "failed",
+                            agentgrid_common::TaskStatus::Validating
+                            | agentgrid_common::TaskStatus::Running
+                            | agentgrid_common::TaskStatus::Assigned => "running",
+                            _ => "pending",
+                        };
+                        (
+                            node_id,
+                            verdict.to_string(),
+                            error_code,
+                            commit_sha,
+                            result,
+                            publication,
+                            att.is_some_and(|a| a.has_patch),
+                        )
                     }
-                    let verdict = match ts {
-                        agentgrid_common::TaskStatus::Succeeded => "succeeded",
-                        agentgrid_common::TaskStatus::Failed => "failed",
-                        agentgrid_common::TaskStatus::Validating
-                        | agentgrid_common::TaskStatus::Running
-                        | agentgrid_common::TaskStatus::Assigned => "running",
-                        _ => "pending",
-                    };
-                    (node_id, verdict.to_string(), error_code, commit_sha, result)
-                }
-                None => (None, "pending".to_string(), None, None, None),
-            };
+                    None => (None, "pending".to_string(), None, None, None, None, false),
+                };
             out.push(agentgrid_common::StepProjection {
                 step_id: s.step_id.clone(),
                 role: s.role,
@@ -251,6 +269,8 @@ impl Store {
                 finished_at: s.finished_at.clone(),
                 prompt: Some(s.prompt.clone()),
                 commit_sha,
+                publication,
+                has_patch,
                 result,
             });
         }
@@ -350,7 +370,10 @@ impl Store {
             .write_one(
                 sqlx::query(
                     "UPDATE workflow_steps SET monitor_task_id = ?, last_monitored_at = ? \
-                     WHERE id = ? AND monitor_task_id IS NULL",
+                     WHERE id = ? AND status = 'running' AND monitor_task_id IS NULL \
+                     AND triage_task_id IS NULL AND EXISTS (SELECT 1 FROM role_runs rr \
+                     JOIN tasks t ON t.id = rr.task_id WHERE rr.step_run_id = workflow_steps.id \
+                     AND t.status = 'running')",
                 )
                 .bind(task_id)
                 .bind(now)
@@ -361,10 +384,64 @@ impl Store {
             > 0)
     }
 
-    pub(crate) async fn clear_step_monitor(&self, step_run_id: &str) -> Result<()> {
+    /// Claim a live worker and request cancellation in the same transaction.
+    /// Retry through ordinary pending activation to preserve model, role,
+    /// dependencies and handoff, even after a scheduler restart.
+    pub(crate) async fn apply_monitor_decision(
+        &self,
+        step: &agentgrid_common::WorkflowStepRun,
+        monitor: &str,
+        corrected: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.write_txn().await?;
+        let retry = corrected.filter(|_| step.max_attempts.is_none_or(|m| step.attempts + 1 < m));
+        let status = if retry.is_some() {
+            "pending"
+        } else {
+            "blocked"
+        };
+        let row: Option<String> = sqlx::query_scalar(
+            "SELECT rr.task_id FROM role_runs rr JOIN workflow_steps s ON s.id=rr.step_run_id \
+             JOIN tasks t ON t.id=rr.task_id WHERE s.id=? AND s.monitor_task_id=? \
+             AND s.status='running' AND t.status='running'",
+        )
+        .bind(&step.id)
+        .bind(monitor)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(task) = row else { return Ok(()) };
+        sqlx::query("UPDATE attempts SET cancel_requested=1 WHERE task_id=? AND status='running'")
+            .bind(task)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE workflow_steps SET status=?, monitor_task_id=NULL, \
+             attempts=attempts+?, prompt=COALESCE(?,prompt), last_monitored_at=NULL, \
+             started_at=CASE WHEN ? THEN NULL ELSE started_at END, finished_at=? WHERE id=?",
+        )
+        .bind(status)
+        .bind(retry.is_some())
+        .bind(retry)
+        .bind(retry.is_some())
+        .bind(retry.is_none().then(now_iso))
+        .bind(&step.id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE role_runs SET status=?, task_id=CASE WHEN ? THEN NULL ELSE task_id END WHERE step_run_id=?")
+            .bind(status).bind(retry.is_some()).bind(&step.id).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn clear_step_monitor(
+        &self,
+        step_run_id: &str,
+        monitor_id: &str,
+    ) -> Result<()> {
         self.write_one(
-            sqlx::query("UPDATE workflow_steps SET monitor_task_id = NULL WHERE id = ?")
-                .bind(step_run_id),
+            sqlx::query("UPDATE workflow_steps SET monitor_task_id = NULL WHERE id = ? AND monitor_task_id = ?")
+                .bind(step_run_id)
+                .bind(monitor_id),
         )
         .await?;
         Ok(())

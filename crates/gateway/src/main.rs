@@ -550,23 +550,29 @@ impl ControlPlane {
         Ok(format!("cancel {id}: {}", r.status()))
     }
     /// One-button assembly: goal in, architect-planned multi-host build out.
-    /// Auto-approved (the gateway allowlist is trusted operators); merge-only
-    /// (no GitHub publish from chat — use `ag assemble` for that).
+    /// Use the selected project’s publication policy after final review.
     async fn assemble(
         &self,
+        chat_id: i64,
         adapter: &str,
         goal: &str,
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
     ) -> Result<String> {
+        let mut repo = self.chat_project(chat_id).await;
+        if repo.is_empty() {
+            repo = self.project_selection().await;
+        }
         let r = self
             .post("/v1/assembly")
             .json(&serde_json::json!({
                 "goal": goal,
+                "repository": (!repo.is_empty()).then_some(&repo),
+                "auto_push": !repo.is_empty(),
                 "adapter": adapter,
                 "auto_approve_plan": true,
                 "watchdog_after": 2,
                 "post_merge_review": true,
-                "monitor_interval_secs": 30,
+                "monitor_interval_secs": 90,
             }))
             .send()
             .await?;
@@ -656,11 +662,11 @@ impl ControlPlane {
                             .and_then(|v| v.as_str())
                             .is_some_and(|id| announced_steps.contains(id))
                         {
-                            step["result"] = serde_json::Value::Null;
+                            step["announced"] = true.into();
                         }
                     }
                 }
-                return Ok(fmt_run_summary(run_id, st, &proj));
+                return Ok(fmt_run_summary(run_id, st, &proj, &self.base));
             }
             if std::time::Instant::now() > deadline {
                 break Ok(format!("assembly run {run_id} still {st} (timed out)"));
@@ -1125,6 +1131,7 @@ impl ControlPlane {
             .json(&serde_json::json!({
                 "goal": enriched,
                 "repository": repo,
+                "auto_push": !repo.is_empty(),
                 "adapter": worker_adapter,
                 "front_adapter": front_adapter,
                 "front_model": front,
@@ -1134,7 +1141,7 @@ impl ControlPlane {
                 "auto_approve_plan": true,
                 "watchdog_after": 2,
                 "post_merge_review": true,
-                "monitor_interval_secs": 30,
+                "monitor_interval_secs": 90,
             }))
             .send()
             .await?;
@@ -2476,6 +2483,23 @@ async fn dispatch(
             }
         }
         "project" => match parts.next() {
+            Some("push") => {
+                let args: Vec<_> = parts.collect();
+                match args.as_slice() {
+                    [repo] | [repo, "default" | "branch" | "off"] => {
+                        let path = format!("/v1/projects/{}/push-mode", enc(repo));
+                        let req = match args.get(1) {
+                            Some(mode) => ctl.put(&path).json(mode),
+                            None => ctl.get(&path),
+                        };
+                        match req.send().await.and_then(|r| r.error_for_status()) {
+                            Ok(r) => format!("Публикация {repo} — {}", r.json::<String>().await.unwrap_or_default()),
+                            Err(e) => format!("Ошибка настройки публикации: {e}"),
+                        }
+                    }
+                    _ => "Usage: /project push <name> [default|branch|off]".into(),
+                }
+            }
             Some(kind) if kind == "toolchain" => {
                 let raw: Vec<&str> = parts.collect();
                 let repo = conv
@@ -2731,7 +2755,7 @@ async fn dispatch(
             let goal: String = parts.collect::<Vec<_>>().join(" ");
             match adapter {
                 Some(adapter) if !goal.is_empty() => ctl
-                    .assemble(adapter, &goal, progress)
+                    .assemble(chat_id, adapter, &goal, progress)
                     .await
                     .unwrap_or_else(|e| e.to_string()),
                 _ => "usage: /assemble <adapter> <goal...>".into(),
@@ -2792,7 +2816,7 @@ create one with:\n  /new <adapter> [repository]\n\
     }
 }
 
-const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [env <name> [KEY=VALUE ...]|toolchain <lang,...|none>|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
+const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [push <name> [default|branch|off]|env <name> [KEY=VALUE ...]|toolchain <lang,...|none>|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
 
 // ---- formatting ----
 
@@ -2884,7 +2908,7 @@ fn fmt_approvals(v: &serde_json::Value) -> String {
 
 /// Human text for an assembly run report: terminal status plus one line per
 /// step (`step_id role verdict`). Pure — unit-tested without a server.
-fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value) -> String {
+fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &str) -> String {
     let mut out = format!("assembly run {run_id}: {status}\n");
     let steps = proj
         .get("steps")
@@ -2895,17 +2919,63 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value) -> Stri
         out.push_str("(no steps yet)");
         return out;
     }
+    let mut steps = steps;
+    steps.sort_by(|a, b| a["started_at"].as_str().cmp(&b["started_at"].as_str()));
+    if let Some(final_step) = steps.iter().rev().find(|s| {
+        s["publication"].is_object()
+            || matches!(s["role"].as_str(), Some("collector" | "verifier"))
+                && s["has_patch"] == true
+    }) {
+        let publication = &final_step["publication"];
+        let branch = publication["branch"].as_str().unwrap_or("?");
+        let sha = final_step["commit_sha"].as_str().unwrap_or("?");
+        match publication["status"].as_str() {
+            Some("pushed") if publication["sha"] == sha => {
+                let repo = publication["repository"].as_str().unwrap_or("?");
+                out.push_str(&format!(
+                    "Отправлено в {branch} · https://github.com/{repo}/commit/{sha}\n"
+                ));
+            }
+            Some("failed") => out.push_str(&format!(
+                "⚠ Push в {branch} не удался. Проверьте права и актуальность ветки.\n"
+            )),
+            Some("unsupported") => {
+                out.push_str("Для проекта не настроен поддерживаемый адрес GitHub.\n")
+            }
+            _ => out.push_str("Публикация не подтверждена.\n"),
+        }
+        if let Some(task) = final_step["task_id"]
+            .as_str()
+            .filter(|_| final_step["has_patch"] == true)
+        {
+            out.push_str(&format!(
+                "Патч (требуется доступ к AgentGrid): {base}/v1/tasks/{}/artifacts/changes.patch\n",
+                enc(task)
+            ));
+        }
+    }
     for s in steps.iter().take(20) {
         let sid = s.get("step_id").and_then(|v| v.as_str()).unwrap_or("-");
         let role = s.get("role").and_then(|v| v.as_str()).unwrap_or("-");
         let verdict = s.get("verdict").and_then(|v| v.as_str()).unwrap_or("-");
         out.push_str(&format!("- {sid} [{role}] {verdict}\n"));
+        if let Some(error) = s["error_code"].as_str() {
+            out.push_str(&format!("  ⚠ {error}\n"));
+        }
+        if s["announced"] == true && !matches!(role, "worker" | "collector" | "verifier") {
+            continue;
+        }
         if let Some(result) = s
             .get("result")
             .and_then(|v| v.as_str())
             .filter(|v| !v.trim().is_empty())
         {
-            out.push_str(&format!("  Ответ {role}:\n{result}\n"));
+            let limit = if role == "collector" { 650 } else { 240 };
+            let mut short: String = result.chars().take(limit).collect();
+            if result.len() > short.len() {
+                short.push('…');
+            }
+            out.push_str(&format!("  {short}\n"));
         }
     }
     if steps.len() > 20 {
@@ -4003,16 +4073,32 @@ mod tests {
     }
 
     #[test]
+    fn assembly_summary_keeps_results_and_distinguishes_push_failure() {
+        let mut proj = serde_json::json!({"steps":[
+            {"step_id":"collect","role":"collector","announced":true,"result":"merged three plans"},
+            {"step_id":"verify","role":"verifier","task_id":"t1","has_patch":true,
+             "commit_sha":"abc","publication":{"sha":"abc","repository":"a/b","branch":"trunk","status":"failed"}}
+        ]});
+        let failed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag");
+        assert!(failed.contains("merged three plans"));
+        assert!(failed.contains("Push в trunk не удался"));
+        assert!(failed.contains("https://ag/v1/tasks/t1/artifacts/changes.patch"));
+        proj["steps"][1]["publication"]["status"] = "pushed".into();
+        let pushed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag");
+        assert!(pushed.contains("https://github.com/a/b/commit/abc"));
+    }
+
+    #[test]
     fn fmt_run_summary_lists_step_verdicts() {
         let proj = serde_json::json!({"steps": [
             {"step_id":"w1","role":"worker","verdict":"succeeded"},
             {"step_id":"c","role":"collector","verdict":"running"},
         ]});
-        let s = fmt_run_summary("wfr-1", "running", &proj);
+        let s = fmt_run_summary("wfr-1", "running", &proj, "http://localhost");
         assert!(s.contains("wfr-1"));
         assert!(s.contains("w1 [worker] succeeded"));
         assert!(s.contains("c [collector] running"));
-        let empty = fmt_run_summary("wfr-2", "pending", &serde_json::json!({}));
+        let empty = fmt_run_summary("wfr-2", "pending", &serde_json::json!({}), "");
         assert!(empty.contains("(no steps yet)"));
     }
 

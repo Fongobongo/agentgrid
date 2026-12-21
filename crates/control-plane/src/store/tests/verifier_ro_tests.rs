@@ -292,12 +292,13 @@ async fn auto_approve_plan_expands_without_human() {
         "manual path waits"
     );
 
-    // With the flag: the pausing tick still pauses (same-tick approval
-    // would skip the audit trail), but the NEXT tick expands and resumes.
+    // Auto-approval expands immediately so a gateway poll cannot report
+    // PlanReady as a request for manual approval. Activation follows next tick.
     let (s, run_id, node_id) = harness(true).await;
     let _ = s.tick_workflow_run(&run_id).await.unwrap();
-    let paused = s.get_workflow_run(&run_id).await.unwrap().unwrap();
-    assert_eq!(paused.status, WorkflowRunStatus::PlanReady);
+    let expanded = s.get_workflow_run(&run_id).await.unwrap().unwrap();
+    assert_eq!(expanded.status, WorkflowRunStatus::Running);
+    assert_eq!(s.get_workflow_run_steps(&run_id).await.unwrap().len(), 3);
     let _ = s.tick_workflow_run(&run_id).await.unwrap();
     let run = s.get_workflow_run(&run_id).await.unwrap().unwrap();
     assert_eq!(

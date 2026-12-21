@@ -958,8 +958,10 @@ pub fn prepare_workspace_at(
     let protected_refspec = "^refs/heads/agent/*";
     let protect_agent_branches = |mirror: &Path| -> Result<()> {
         let configured = git_out(mirror, &["config", "--get-all", "remote.origin.fetch"])?;
-        if !configured.lines().any(|line| line == protected_refspec) {
-            git(mirror, &["config", "--add", "remote.origin.fetch", protected_refspec])?;
+        for pattern in [protected_refspec, "^refs/agentgrid/results/*"] {
+            if !configured.lines().any(|line| line == pattern) {
+                git(mirror, &["config", "--add", "remote.origin.fetch", pattern])?;
+            }
         }
         Ok(())
     };
@@ -1326,6 +1328,90 @@ pub fn prepare_workspace_at(
         git_dir: Some(git_dir),
         git_config: None,
     })
+}
+
+/// Bind only an isolated, read-only snapshot of this worktree's history.
+/// A linked worktree's .git points outside /ag. Mounting the mirror there
+/// would also expose remote credentials, other tasks' refs and host config.
+static GIT_VIEWS: std::sync::LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub struct GitView(PathBuf);
+
+impl Drop for GitView {
+    fn drop(&mut self) {
+        GIT_VIEWS.lock().unwrap().remove(&self.0);
+    }
+}
+
+pub fn git_view_path(workdir: &Path) -> Option<PathBuf> {
+    GIT_VIEWS.lock().unwrap().get(workdir).cloned()
+}
+
+pub fn prepare_git_view(ws: &Workspace) -> Result<Option<GitView>> {
+    let (Some(dir), Some(repo)) = (&ws.git_dir, &ws.repo_dir) else {
+        return Ok(None);
+    };
+    if ws.git_config.is_some() {
+        return Ok(None); // Standalone .git already lives in the bind mount.
+    }
+    let head = git_scoped_out(dir, &ws.path, &["rev-parse", "HEAD"])?;
+    let base = ws.base_commit.as_deref().unwrap_or(&ws.default_branch);
+    let base = git_out(
+        repo,
+        &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+    )?;
+    // The daemon records this directory before any agent can write .git.
+    // Git removes the view together with the linked worktree's gitdir.
+    let view = dir.join("sandbox-git");
+    std::fs::create_dir(&view)?;
+    git(&view, &["init", "--quiet", "--bare"])?;
+    let src = repo.canonicalize()?;
+    let src = src.to_str().context("non-UTF8 mirror path")?;
+    git(
+        &view,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--depth=32",
+            "--",
+            src,
+            &format!("{head}:refs/heads/review"),
+            &format!("{base}:refs/heads/agentgrid-base"),
+        ],
+    )?;
+    git(&view, &["symbolic-ref", "HEAD", "refs/heads/review"])?;
+    git(&view, &["read-tree", "HEAD"])?;
+    git(&view, &["config", "core.bare", "false"])?;
+    std::fs::write(view.join("gitfile"), "gitdir: /agentgrid-git\n")?;
+    std::fs::write(
+        view.join("info/exclude"),
+        "agent-raw-output.log\nvalidation.log\nchanges.patch\n",
+    )?;
+    GIT_VIEWS.lock().unwrap().insert(ws.path.clone(), view);
+    Ok(Some(GitView(ws.path.clone())))
+}
+
+pub fn workspace_head(ws: &Workspace) -> Result<String> {
+    git_scoped_out(
+        ws.git_dir.as_deref().context("missing gitdir")?,
+        &ws.path,
+        &["rev-parse", "HEAD"],
+    )
+}
+
+pub fn retain_result(repo: &Path, task_id: &str, sha: &str) -> Result<()> {
+    validate_token(task_id)?;
+    git(
+        repo,
+        &[
+            "update-ref",
+            &format!("refs/agentgrid/results/{task_id}"),
+            sha,
+        ],
+    )
 }
 
 /// The git dir git itself recorded for a freshly added worktree: the `.git`

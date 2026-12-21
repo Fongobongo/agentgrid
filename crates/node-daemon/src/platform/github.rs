@@ -27,7 +27,7 @@ fn gh_client(proxy: Option<&str>) -> Result<reqwest::Client> {
 ///
 /// Audit X-N6: both the token channel and the argv inputs were unsafe.
 /// The token used to ride in the remote URL, which is world-readable via
-/// `/proc/<pid>/cmdline` to co-tenants — it now travels through a 0600
+/// `/proc/<pid>/cmdline` to co-tenants — it now travels through a 0700
 /// askpass helper fed by env instead. `github_repo`/`branch` come from task
 /// data, so they are validated up front (option-injection like
 /// `--upload-pack=...` and malformed `owner/name` shapes fail here, not in
@@ -38,7 +38,7 @@ pub fn push_branch(repo_dir: &Path, github_repo: &str, branch: &str, token: &str
     push_ref(repo_dir, &url, branch, token)
 }
 
-/// Push any refspec to `url` with the token fed through a 0600 askpass helper.
+/// Push any refspec to `url` with the token fed through a 0700 askpass helper.
 ///
 /// The helper exists because `https://x-access-token:<token>@…` in the URL puts
 /// the token in `git`'s argv, visible to any co-tenant reading
@@ -54,22 +54,33 @@ pub fn push_ref(repo_dir: &Path, url: &str, refspec: &str, token: &str) -> Resul
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    std::fs::create_dir_all(&ask_dir).context("create askpass dir")?;
+    std::fs::create_dir(&ask_dir).context("create askpass dir")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&ask_dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let helper = ask_dir.join("askpass.sh");
-    std::fs::write(&helper, "#!/bin/sh\necho \"$AGENTGRID_GH_ASKPASS_TOKEN\"\n")
+    std::fs::write(&helper, "#!/bin/sh\ncase \"$1\" in *Username*) echo x-access-token;; *) printf '%s\\n' \"$AGENTGRID_GH_ASKPASS_TOKEN\";; esac\n")
         .context("write askpass helper")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700))?;
     }
     let out = Command::new("git")
-        .args(["push", url, refspec])
+        .args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "push.followTags=false",
+            "push",
+            "--no-verify",
+            "--recurse-submodules=no",
+            "--",
+            url,
+            refspec,
+        ])
         .current_dir(repo_dir)
         .env("GIT_ASKPASS", &helper)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -83,6 +94,66 @@ pub fn push_ref(repo_dir: &Path, url: &str, refspec: &str, token: &str) -> Resul
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
+    Ok(())
+}
+
+/// Only publish back to the project's own GitHub repository. Never pass a
+/// node token to a task-supplied host, credential-bearing URL or local path.
+pub fn project_slug(url: &str) -> Option<&str> {
+    let path = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("git@github.com:"))
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))?
+        .trim_end_matches('/');
+    let slug = path.strip_suffix(".git").unwrap_or(path);
+    validate_push_target(slug, "main").ok()?;
+    (!slug.split('/').any(|p| matches!(p, "." | ".."))).then_some(slug)
+}
+
+pub fn push_reviewed(
+    mirror: &Path,
+    slug: &str,
+    sha: &str,
+    branch: &str,
+    token: Option<&str>,
+) -> Result<()> {
+    validate_push_target(slug, branch)?;
+    anyhow::ensure!(
+        matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid commit"
+    );
+    anyhow::ensure!(
+        Command::new("git")
+            .args(["check-ref-format", "--branch", branch])
+            .current_dir(mirror)
+            .output()?
+            .status
+            .success(),
+        "invalid branch"
+    );
+    let url = format!("https://github.com/{slug}.git");
+    let refspec = format!("{sha}:refs/heads/{branch}");
+    // An explicit URL avoids the mirror's remote.origin.mirror=true.
+    // Normal push rejects non-fast-forward updates. No force or fallback.
+    if let Some(token) = token.filter(|v| !v.is_empty()) {
+        return push_ref(mirror, &url, &refspec, token);
+    }
+    let status = Command::new("git")
+        .args([
+            "-c",
+            "push.followTags=false",
+            "push",
+            "--no-verify",
+            "--recurse-submodules=no",
+            "--",
+            &url,
+            &refspec,
+        ])
+        .current_dir(mirror)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?
+        .status;
+    anyhow::ensure!(status.success(), "project push failed");
     Ok(())
 }
 
@@ -521,5 +592,25 @@ mod tests {
         // report success.
         assert!(push_ref(&work, &url, "refs/notes/nope", "tok").is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn project_push_target_is_scoped_to_github() {
+    for url in [
+        "https://github.com/acme/demo.git",
+        "git@github.com:acme/demo",
+        "ssh://git@github.com/acme/demo/",
+    ] {
+        assert_eq!(project_slug(url), Some("acme/demo"));
+    }
+    for url in [
+        "/tmp/demo",
+        "https://github.com.evil/acme/demo",
+        "https://github.com/../demo",
+        "https://github.com/acme/demo?x",
+    ] {
+        assert!(project_slug(url).is_none());
     }
 }

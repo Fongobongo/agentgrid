@@ -2219,6 +2219,31 @@ paths:
         '200': { description: Updated selection }
         '400': { description: Unknown repository }
         '403': { description: Admin only }
+  /v1/projects/{repository}/push-mode:
+    parameters:
+      - name: repository
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get the project publication mode (admin)
+      responses:
+        '200':
+          description: Current mode
+          content:
+            application/json:
+              schema: { type: string, enum: [default, branch, 'off'] }
+    put:
+      summary: Set the publication mode for future reviewed assemblies (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: string, enum: [default, branch, 'off'] }
+      responses:
+        '200': { description: Mode updated }
+        '400': { description: Unknown mode }
+        '404': { description: Unknown project }
   /v1/projects/{repository}/toolchains:
     parameters:
       - name: repository

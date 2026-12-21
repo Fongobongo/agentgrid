@@ -171,6 +171,12 @@ pub struct PollRequest {
     pub protocol_version: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssemblyPublish {
+    pub run_id: String,
+    pub separate_branch: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Assignment {
     pub attempt_id: String,
@@ -313,6 +319,9 @@ pub struct Assignment {
     /// nodes/CPs ignore it safely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_role: Option<String>,
+    /// Present only on the system final review of an auto-publishing run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<AssemblyPublish>,
     /// Per-task cost ceilings (see `CreateTaskRequest`); enforced by the
     /// node mid-attempt. Optional + defaulted for N/N-1 safety.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -72,6 +72,7 @@ fn make_assignment(git_url: &str, default_branch: &str) -> Assignment {
         github_base_ref: None,
         github_create: false,
         workflow_role: None,
+        publication: None,
         max_tokens: None,
         max_cost_cents: None,
     }
@@ -737,6 +738,7 @@ fn parallel_prep_same_repo_does_not_race() {
                 github_base_ref: None,
                 github_create: false,
                 workflow_role: None,
+                publication: None,
                 max_tokens: None,
                 max_cost_cents: None,
             };
@@ -1660,4 +1662,79 @@ fn conflict_resolution_refuses_traversal_and_symlinked_parents() {
     assert!(safe_conflict_path(&ws, "sub/../plain.txt").is_none());
 
     std::fs::remove_dir_all(base).ok();
+}
+
+#[test]
+fn isolated_git_view_can_compare_deleted_sources_and_retains_result() {
+    let dir = std::env::temp_dir().join(format!("ag-view-{}", uuid::Uuid::new_v4()));
+    let origin = init_origin(&dir);
+    commit_file(&origin, "source.md", "old plan", "base");
+    let a = make_assignment(origin.to_str().unwrap(), "main");
+    let ws = prepare_workspace(&dir.join("repos"), &dir.join("ws"), &a, &[], &[]).unwrap();
+    // An unmodified worker also needs a view when HEAD equals the base.
+    let first = prepare_git_view(&ws).unwrap().unwrap();
+    let view = git_view_path(&ws.path).unwrap();
+    assert_eq!(
+        git_scoped_out(&view, &ws.path, &["show", "agentgrid-base:source.md"]).unwrap(),
+        "old plan"
+    );
+    assert_eq!(git_scoped_out(&view, &ws.path, &["remote"]).unwrap(), "");
+    drop(first);
+    std::fs::rename(ws.path.join("source.md"), ws.path.join("plan.md")).unwrap();
+    let repo = ws.repo_dir.clone().unwrap();
+    let path = ws.path.clone();
+    let branch = ws.branch.clone().unwrap();
+    let sha = finalize_workspace(ws, "agent@test").unwrap().unwrap();
+    retain_result(&repo, &a.task_id, &sha).unwrap();
+    cleanup_workspace(&path, Some(&repo), Some(&branch));
+    assert!(!view.exists());
+    git(&repo, &["fetch", "--prune", "origin"]).unwrap();
+    assert_eq!(
+        git_out(&repo, &["rev-parse", "refs/agentgrid/results/task-test"]).unwrap(),
+        sha
+    );
+    let next = make_attempt(origin.to_str().unwrap(), "main", "review", "review-task");
+    let ws = prepare_workspace(&dir.join("repos"), &dir.join("ws"), &next, &[sha], &[]).unwrap();
+    let _guard = prepare_git_view(&ws).unwrap().unwrap();
+    let view = git_view_path(&ws.path).unwrap();
+    assert_eq!(
+        git_scoped_out(&view, &ws.path, &["show", "HEAD:plan.md"]).unwrap(),
+        "old plan"
+    );
+    assert_eq!(
+        git_scoped_out(&view, &ws.path, &["show", "agentgrid-base:source.md"]).unwrap(),
+        "old plan"
+    );
+    assert_eq!(
+        git_scoped_out(&view, &ws.path, &["status", "--short"]).unwrap(),
+        ""
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn reviewed_push_respects_default_branch_separate_branch_and_non_fast_forward() {
+    let dir = std::env::temp_dir().join(format!("ag-push-{}", uuid::Uuid::new_v4()));
+    let origin = init_origin(&dir);
+    commit_file(&origin, "base", "a", "initial");
+    let base = git_out(&origin, &["rev-parse", "HEAD"]).unwrap();
+    let dst = dir.join("destination.git");
+    git(&dir, &["init", "--bare", "destination.git"]).unwrap();
+    let slug = "test/assembly";
+    // Redirect only this fixture's GitHub URL to the local bare repo.
+    git(&origin, &["config", &format!("url.{}.pushInsteadOf", dst.display()),
+        "https://github.com/test/assembly.git"]).unwrap();
+    let push = |sha: &str, branch: &str, token| {
+        crate::github::push_reviewed(&origin, slug, sha, branch, token)
+    };
+    push(&base, "trunk", None).unwrap();
+    commit_file(&origin, "new", "b", "next");
+    let next = git_out(&origin, &["rev-parse", "HEAD"]).unwrap();
+    push(&next, "assembly/wfr-test", Some("test")).unwrap();
+    assert_eq!(git_out(&dst, &["rev-parse", "trunk"]).unwrap(), base);
+    push(&next, "trunk", None).unwrap();
+    assert!(push(&base, "trunk", None).is_err());
+    assert!(push(&base, "trunk:master", None).is_err());
+    assert_eq!(git_out(&dst, &["rev-parse", "trunk"]).unwrap(), next);
+    std::fs::remove_dir_all(dir).unwrap();
 }

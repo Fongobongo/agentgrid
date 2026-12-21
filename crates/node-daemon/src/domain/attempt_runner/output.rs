@@ -31,6 +31,77 @@ use crate::profiles::{
 use crate::sandbox;
 use crate::validation::run_validation;
 
+/// Keep the assembled commit reachable even when push is unavailable. The
+/// review must explicitly approve the same commit the node prepared.
+pub(super) async fn finish_assembly(
+    cfg: &Config,
+    assignment: &Assignment,
+    sink: &EventSink,
+    repo: Option<&std::path::Path>,
+    reviewed: Option<&str>,
+    commit: Option<&str>,
+) -> Result<()> {
+    let publish = assignment.publication.as_ref();
+    if publish.is_none()
+        && !matches!(
+            assignment.workflow_role.as_deref(),
+            Some("collector" | "integrator")
+        )
+    {
+        return Ok(());
+    }
+    if publish.is_some() {
+        anyhow::ensure!(
+            assignment.read_only && sink.review_approved() && reviewed == commit,
+            "missing approval or changed review tree"
+        );
+    }
+    let (Some(repo), Some(sha)) = (repo, commit) else {
+        return Ok(());
+    };
+    if assignment.git_url.is_empty() {
+        return Ok(());
+    }
+    let mirror = repo.to_owned();
+    let task = assignment.task_id.clone();
+    let id = sha.to_owned();
+    tokio::task::spawn_blocking(move || git::retain_result(&mirror, &task, &id)).await??;
+    let Some(policy) = publish else { return Ok(()) };
+    let branch = if policy.separate_branch {
+        format!("assembly/{}", policy.run_id)
+    } else {
+        assignment.default_branch.clone()
+    };
+    let slug = crate::github::project_slug(&assignment.git_url);
+    let status = if let Some(slug) = slug {
+        let mirror = repo.to_owned();
+        let target = branch.clone();
+        let repo = slug.to_owned();
+        let id = sha.to_owned();
+        let token = cfg.github_token.clone();
+        let pushed = tokio::task::spawn_blocking(move || {
+            crate::github::push_reviewed(&mirror, &repo, &id, &target, token.as_deref())
+        })
+        .await?;
+        if pushed.is_ok() {
+            "pushed"
+        } else {
+            "failed"
+        }
+    } else {
+        "unsupported"
+    };
+    sink.push(
+        agentgrid_common::EventType::Status,
+        json!({
+            "kind":"assembly_publish", "status":status, "branch":branch, "repository":slug,
+            "sha":sha
+        }),
+    )
+    .await;
+    Ok(())
+}
+
 /// Backlog item 9 (sessions in git): attach the attempt's transcript to the
 /// commit it produced, as a git note.
 ///

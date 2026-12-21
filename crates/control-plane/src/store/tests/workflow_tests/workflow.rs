@@ -1368,6 +1368,25 @@ async fn upsert_discovered_skills_defaults_untrusted_and_preserves_operator_deci
 
 #[tokio::test]
 async fn front_monitor_checks_stalled_worker_and_clears_on_ok() {
+    check_monitor("OK: healthy").await;
+}
+
+#[tokio::test]
+async fn front_monitor_aborts_live_worker() {
+    check_monitor("ABORT: invalid goal").await;
+}
+
+#[tokio::test]
+async fn front_monitor_retries_with_corrected_prompt() {
+    check_monitor("RETRY: corrected goal").await;
+}
+
+#[tokio::test]
+async fn front_monitor_does_not_delay_completed_worker() {
+    check_monitor("worker_finished").await;
+}
+
+async fn check_monitor(reply: &str) {
     let s = temp_store().await;
     let steps = vec![step("w", &[], WorkflowRole::Worker)];
     let tpl = s
@@ -1408,12 +1427,37 @@ async fn front_monitor_checks_stalled_worker_and_clears_on_ok() {
     )
     .await
     .unwrap();
+    s.write_one(sqlx::query(
+        "UPDATE workflow_steps SET last_monitored_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 minutes') WHERE run_id=?",
+    ).bind(&run.id)).await.unwrap();
     let monitor_created = s.tick_workflow_run(&run.id).await.unwrap();
     assert_eq!(monitor_created.len(), 1, "one front-model health check");
     let monitor_task = monitor_created[0].clone();
     let view = s.show_task(&monitor_task).await.unwrap().unwrap();
     assert_eq!(view.adapter, "mock", "front adapter is used for monitoring");
     assert!(view.prompt.contains("watching one worker"));
+    assert!(
+        view.prompt.contains("running for 36"),
+        "elapsed since start: {}",
+        view.prompt
+    );
+    if reply == "worker_finished" {
+        s.write_one(
+            sqlx::query("UPDATE tasks SET status='succeeded' WHERE id=?").bind(&worker.task_id),
+        )
+        .await
+        .unwrap();
+        assert!(s.tick_workflow_run(&run.id).await.unwrap().is_empty());
+        assert_eq!(
+            s.get_workflow_run_steps(&run.id).await.unwrap()[0].status,
+            WorkflowStepStatus::Succeeded
+        );
+        assert_eq!(
+            s.get_task_status(&monitor_task).await.unwrap(),
+            Some(agentgrid_common::TaskStatus::Cancelled)
+        );
+        return;
+    }
 
     let monitor_attempt = s.try_assign("n1").await.unwrap().unwrap();
     assert_eq!(monitor_attempt.task_id, monitor_task);
@@ -1424,7 +1468,7 @@ async fn front_monitor_checks_stalled_worker_and_clears_on_ok() {
             events: vec![IncomingEvent {
                 sequence: 1,
                 r#type: agentgrid_common::EventType::Result,
-                payload: serde_json::json!({"text": "OK: worker is still writing files"}),
+                payload: serde_json::json!({"text": reply}),
             }],
         },
     )
@@ -1451,9 +1495,137 @@ async fn front_monitor_checks_stalled_worker_and_clears_on_ok() {
     s.tick_workflow_run(&run.id).await.unwrap();
     let steps = s.get_workflow_run_steps(&run.id).await.unwrap();
     assert!(steps[0].monitor_task_id.is_none(), "monitor claim released");
+    if reply.starts_with("ABORT") || reply.starts_with("RETRY") {
+        assert!(s
+            .attempt_cancel_requested(&worker.attempt_id)
+            .await
+            .unwrap());
+        if reply.starts_with("ABORT") {
+            assert_eq!(steps[0].status, WorkflowStepStatus::Blocked);
+        } else {
+            assert_eq!(steps[0].status, WorkflowStepStatus::Pending);
+            let retry = s.tick_workflow_run(&run.id).await.unwrap();
+            assert_eq!(retry.len(), 1);
+            assert_eq!(
+                s.show_task(&retry[0]).await.unwrap().unwrap().prompt,
+                "corrected goal"
+            );
+        }
+        return;
+    }
     assert_eq!(
         steps[0].status,
         WorkflowStepStatus::Running,
         "worker untouched"
     );
+}
+
+#[tokio::test]
+async fn assembly_publication_targets_only_the_final_review_and_survives_redelivery() {
+    let store = temp_store().await;
+    store
+        .create_repository(&agentgrid_common::CreateRepositoryRequest {
+            name: "demo".into(),
+            git_url: "https://github.com/acme/demo.git".into(),
+            default_branch: "trunk".into(),
+            validation_command: None,
+            requirements: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.project_push_mode("demo").await.unwrap().as_deref(),
+        Some("default")
+    );
+    assert!(store.set_project_push_mode("demo", "force").await.is_err());
+    let poll = agentgrid_common::PollRequest {
+        node_id: "n1".into(),
+        name: "n1".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 4,
+        protocol_version: None,
+    };
+    store.register_or_touch_node(&poll).await.unwrap();
+    for mode in ["default", "branch", "off"] {
+        store.set_project_push_mode("demo", mode).await.unwrap();
+        let run = store
+            .create_assembly_run(
+                &agentgrid_common::AssemblyRequest {
+                    goal: "update docs".into(),
+                    repository: Some("demo".into()),
+                    auto_push: true,
+                    post_merge_review: true,
+                    auto_approve_plan: true,
+                    ..Default::default()
+                },
+                65536,
+            )
+            .await
+            .unwrap();
+        store.set_project_push_mode("demo", "off").await.unwrap();
+        for step in ["front", "arch", "worker", "collect", "verify"] {
+            if step == "worker" {
+                // Approval expands the DAG and returns. New steps activate on the next tick.
+                store.tick_workflow_run(&run.id).await.unwrap();
+            }
+            store.tick_workflow_run(&run.id).await.unwrap();
+            let a = store
+                .try_assign("n1")
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing {step} in {mode}"));
+            let replay = store
+                .unacked_assignments("n1")
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(a.publication, replay.publication);
+            assert_eq!(a.upstream_commits, replay.upstream_commits);
+            if step == "verify" && mode != "off" {
+                assert!(a.read_only);
+                assert_eq!(a.default_branch, "trunk");
+                assert_eq!(
+                    a.publication.unwrap(),
+                    agentgrid_common::AssemblyPublish {
+                        run_id: run.id.clone(),
+                        separate_branch: mode == "branch",
+                    }
+                );
+            } else {
+                assert!(a.publication.is_none());
+            }
+            store.ack_attempt(&a.attempt_id).await.unwrap();
+            store
+                .complete_attempt(
+                    &a.attempt_id,
+                    &CompleteAttemptRequest {
+                        exit_code: 0,
+                        commit_sha: Some("a".repeat(40)),
+                        error_code: None,
+                        resolved_base_sha: None,
+                        remote_head_at_start: None,
+                        remote_head_at_finish: None,
+                        acp_session_id: None,
+                        provenance: None,
+                        pending_artifacts: vec![],
+                        validation_rounds: 0,
+                        plan: (step == "arch").then(|| "- id: w1\n  prompt: do work\n".into()),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        store.tick_workflow_run(&run.id).await.unwrap();
+        assert_eq!(
+            store
+                .get_workflow_run(&run.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            WorkflowRunStatus::Succeeded
+        );
+    }
 }
