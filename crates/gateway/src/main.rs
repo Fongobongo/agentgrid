@@ -28,8 +28,9 @@ use std::time::Duration;
 use std::{collections::HashMap, path::PathBuf};
 
 use agentgrid_common::{
-    CreateTaskRequest, FrontVerdict, OpencodeOverride, assembly_code_search_prompt,
-    assembly_front_gate_prompt, assembly_web_search_prompt, model_env_key, parse_front_verdict,
+    assembly_code_search_prompt, assembly_front_gate_prompt, assembly_web_search_prompt,
+    model_env_key, parse_front_verdict, ConversationMessage, CreateTaskRequest, FrontVerdict,
+    ListResponse, OpencodeOverride,
 };
 use anyhow::{Result, bail};
 use base64::Engine as _;
@@ -147,6 +148,26 @@ impl GatewayState {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&chat_id);
     }
+}
+
+fn project_transcript(messages: &[ConversationMessage], seq: i64, text: &str) -> String {
+    // Limit only the history. Always include the complete current request once.
+    let mut remaining = 24_000;
+    let mut lines = Vec::new();
+    for m in messages.iter().rev().filter(|m| m.seq < seq) {
+        if !matches!(m.role.as_str(), "user" | "assistant") {
+            continue;
+        }
+        let content: String = m.content.chars().take(remaining.min(6000)).collect();
+        remaining -= content.chars().count();
+        lines.push(format!("{}: {content}\n", m.role));
+        if remaining == 0 {
+            break;
+        }
+    }
+    lines.reverse();
+    lines.push(format!("user: {text}\n"));
+    lines.concat()
 }
 
 /// Where the persisted allowlist of admin chat ids lives. `allow` writes here,
@@ -747,27 +768,50 @@ impl ControlPlane {
             .get(&format!("/v1/conversations/{}", enc(id)))
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?)
     }
 
-    async fn conversation_messages(&self, id: &str) -> Result<Vec<serde_json::Value>> {
-        let v: serde_json::Value = self
-            .get(&format!("/v1/conversations/{}/messages", enc(id)))
+    async fn record_message(&self, id: &str, role: &str, content: &str) -> Result<i64> {
+        #[derive(serde::Deserialize)]
+        struct Recorded {
+            seq: i64,
+        }
+        let recorded: Recorded = self
+            .post(&format!("/v1/conversations/{}/history", enc(id)))
+            .json(&serde_json::json!({"content": content, "role": role}))
             .send()
             .await?
+            .error_for_status()?
             .json()
             .await?;
-        Ok(v.as_array().cloned().unwrap_or_default())
+        Ok(recorded.seq)
     }
 
-    async fn append_assistant(&self, id: &str, content: &str) -> Result<()> {
-        self.post(&format!("/v1/conversations/{}/messages", enc(id)))
-            .json(&serde_json::json!({"content": content, "role": "assistant"}))
+    async fn project_goal(&self, id: &str, text: &str) -> Result<String> {
+        // Anchor the window to this turn even if another request arrives concurrently.
+        let seq = self.record_message(id, "user", text).await?;
+        const WINDOW: i64 = 32;
+        let page: ListResponse<ConversationMessage> = self
+            .get(&format!("/v1/conversations/{}/messages", enc(id)))
+            .query(&[("after_seq", (seq - WINDOW - 1).max(0)), ("limit", WINDOW)])
             .send()
             .await?
-            .error_for_status()?;
-        Ok(())
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(project_transcript(&page.items, seq, text))
+    }
+
+    async fn project_reply(&self, id: &str, answer: String) -> Result<String> {
+        if let Err(e) = self.record_message(id, "assistant", &answer).await {
+            tracing::error!("failed to save project reply: {e}");
+            return Ok(format!(
+                "{answer}\n\n⚠️ Ответ не сохранился в истории чата."
+            ));
+        }
+        Ok(answer)
     }
 
     async fn project_toolchains(&self, repo: &str) -> Result<Vec<String>> {
@@ -930,10 +974,10 @@ impl ControlPlane {
     async fn project_chat(
         &self,
         cid: &str,
+        conv: &serde_json::Value,
         text: &str,
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
     ) -> Result<String> {
-        let conv = self.conversation(cid).await?;
         let repo = conv
             .get("repository")
             .and_then(|v| v.as_str())
@@ -944,15 +988,7 @@ impl ControlPlane {
             .filter(|s| !s.is_empty())
             .unwrap_or("dsh")
             .to_string();
-        let mut goal = String::new();
-        for m in self.conversation_messages(cid).await? {
-            let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-            let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
-            if !content.is_empty() {
-                goal.push_str(&format!("{role}: {content}\n"));
-            }
-        }
-        goal.push_str(&format!("user: {text}\n"));
+        let goal = self.project_goal(cid, text).await?;
 
         let models = self.project_models(repo).await?;
         // A probe is a transient availability check. A selected model must
@@ -1089,13 +1125,11 @@ impl ControlPlane {
             match parse_front_verdict(&verdict) {
                 FrontVerdict::Answer(answer) => {
                     let answer = answer.trim().to_string();
-                    let _ = self.append_assistant(cid, &answer).await;
-                    return Ok(answer);
+                    return self.project_reply(cid, answer).await;
                 }
                 FrontVerdict::NeedInfo(q) => {
                     let question = format!("Need more info before planning: {q}");
-                    let _ = self.append_assistant(cid, &question).await;
-                    return Ok(question);
+                    return self.project_reply(cid, question).await;
                 }
                 FrontVerdict::Sufficient(brief) => {
                     enriched = brief;
@@ -1157,8 +1191,7 @@ impl ControlPlane {
             .unwrap_or("?")
             .to_string();
         let answer = self.await_run_answer(&run_id, progress).await?;
-        let _ = self.append_assistant(cid, &answer).await;
-        Ok(answer)
+        self.project_reply(cid, answer).await
     }
 
     async fn project_env(&self, repo: &str) -> Result<serde_json::Value> {
@@ -2784,19 +2817,13 @@ create one with:\n  /new <adapter> [repository]\n\
                 Some(cid) => {
                     // A project conversation goes through the brain/executor
                     // pipeline; a bare chat keeps the direct single-task path.
-                    let project = ctl
-                        .conversation(&cid)
-                        .await
-                        .ok()
-                        .and_then(|v| {
-                            v.get("repository")
-                                .and_then(|r| r.as_str())
-                                .map(String::from)
-                        })
-                        .filter(|r| !r.is_empty());
-                    if project.is_some() {
+                    let conversation = match ctl.conversation(&cid).await {
+                        Ok(conv) => conv,
+                        Err(e) => return format!("failed to load conversation: {e}"),
+                    };
+                    if conversation["repository"].as_str().is_some_and(|r| !r.is_empty()) {
                         return ctl
-                            .project_chat(&cid, &content, progress)
+                            .project_chat(&cid, &conversation, &content, progress)
                             .await
                             .unwrap_or_else(|e| format!("assembly failed: {e:#}"));
                     }
@@ -3730,6 +3757,40 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_gate_sees_previous_plan_and_current_request_once() {
+        let page: ListResponse<ConversationMessage> = serde_json::from_value(serde_json::json!({
+            "items": [
+                {"seq": 1001, "role": "user", "content": "Какие пункты?", "created_at": ""},
+                {"seq": 1002, "role": "assistant", "content": "docs/PLAN.md, этапы 1 и 2", "created_at": ""},
+                {"seq": 1003, "role": "user", "content": "Делай", "created_at": ""},
+                {"seq": 1004, "role": "user", "content": "Later", "created_at": ""}
+            ]
+        })).unwrap();
+        let goal = project_transcript(&page.items, 1003, "Делай");
+        assert_eq!(
+            goal,
+            "user: Какие пункты?\nassistant: docs/PLAN.md, этапы 1 и 2\nuser: Делай\n"
+        );
+        assert!(assembly_front_gate_prompt(&goal).ends_with(&goal));
+    }
+
+    #[test]
+    fn project_context_bounds_history_without_cutting_the_request() {
+        let messages: Vec<_> = (1..=8)
+            .map(|seq| ConversationMessage {
+                seq,
+                role: "assistant".into(),
+                content: "я".repeat(9000),
+                task_id: None,
+                created_at: String::new(),
+            })
+            .collect();
+        let goal = project_transcript(&messages, 9, &"ю".repeat(7000));
+        assert_eq!(goal.matches('я').count(), 24_000);
+        assert_eq!(goal.matches('ю').count(), 7000);
+    }
 
     #[test]
     fn chat_id_resolves_index_uuid_and_prefix() {

@@ -266,6 +266,33 @@ async fn prepare_chat_provider(state: &AppState, entry: &CatalogEntry) -> anyhow
     Ok(())
 }
 
+/// Project chat already runs its own front gate and assembly. Persist each
+/// side of that exchange without scheduling a second inference task.
+pub async fn record_conversation_message(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(req): Json<AppendMessageRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
+    if !matches!(req.role.as_str(), "user" | "assistant") || req.content.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state
+        .store
+        .get_conversation(&id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let seq = state
+        .store
+        .append_conversation_message(&id, &req.role, &req.content, None)
+        .await
+        .map_err(|e| {
+            tracing::error!("record conversation message failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({"seq": seq}))))
+}
+
 /// Append a user message and create a task carrying the composed conversation
 /// prompt. The task is assigned by the scheduler to any node serving
 /// `adapter`+`repository`. Returns the task id so the gateway can stream the

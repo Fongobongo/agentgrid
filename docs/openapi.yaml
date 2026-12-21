@@ -1654,6 +1654,36 @@ paths:
         schema: { type: string }
     get:
       summary: List messages in a conversation
+    post:
+      summary: Append a message and schedule an inference task
+  /v1/conversations/{id}/history:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Record a user or assistant message without scheduling a task
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content: { type: string }
+                role: { type: string, enum: [user, assistant], default: user }
+      responses:
+        '201':
+          description: Recorded message sequence number
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [seq]
+                properties:
+                  seq: { type: integer, format: int64 }
   /v1/profiles:
     get:
       summary: List agent profiles
