@@ -2737,6 +2737,18 @@ async fn handle_choice(
     }
 }
 
+fn panel_origin(value: &str) -> Option<String> {
+    let url = reqwest::Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then(|| url.origin().ascii_serialization())
+}
+
 fn quick_tunnel_url(host: &str) -> Option<String> {
     let label = host.strip_suffix(".trycloudflare.com")?;
     if !(1..=63).contains(&label.len())
@@ -2792,6 +2804,15 @@ async fn dispatch(
     match cmd {
         "help" | "start" => HELP.to_string(),
         "panel" | "cp" => {
+            if let Some(value) = std::env::var("AGENTGRID_PANEL_URL")
+                .ok()
+                .filter(|s| !s.is_empty())
+            {
+                return match panel_origin(&value) {
+                    Some(url) => format!("Панель AgentGrid\n{url}"),
+                    None => "Некорректный адрес панели.".into(),
+                };
+            }
             let Some(port) = std::env::var("AGENTGRID_TUNNEL_METRICS_PORT")
                 .ok()
                 .and_then(|v| v.parse::<u16>().ok())
@@ -4565,6 +4586,22 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_accepts_https_origin_only() {
+        assert_eq!(
+            panel_origin("https://panel.example.org/").as_deref(),
+            Some("https://panel.example.org")
+        );
+        for bad in [
+            "http://example.org",
+            "https://user:pass@example.org",
+            "https://example.org/path",
+            "https://example.org/?secret",
+        ] {
+            assert!(panel_origin(bad).is_none());
+        }
+    }
 
     #[test]
     fn panel_accepts_only_quick_tunnel_hostnames() {

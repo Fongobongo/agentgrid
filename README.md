@@ -7,6 +7,12 @@ control-plane instance.
 
 > Status: v0.5.3 — see [CHANGELOG.md](CHANGELOG.md).
 
+## Install on a Linux server
+
+Run `./install.sh` from a Git checkout with Python 3.12+, Docker and Compose.
+For prerequisites, initial login, backup scheduling, migration and rollback,
+see the [single-host deployment guide](docs/production-compose.md).
+
 ## Why this instead of k8s Jobs + cron + a queue?
 
 Those tools assume the workload is code you trust. A fleet of autonomous

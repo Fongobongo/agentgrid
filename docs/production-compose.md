@@ -1,6 +1,132 @@
 # Single-host AgentGrid with Docker Compose
 
-This deployment runs an existing Linux installation with one enrolled node.
+## Install from a Git checkout
+
+Run as a non-root user on a Linux x86-64 host with Git, Python 3.12 or
+newer, local Docker Engine on /var/run/docker.sock, BuildKit and the Compose
+plugin. The user needs Docker access. Enable Docker at boot. Check free disk
+space for Rust build caches and runtime images. The first build downloads
+packages from Docker Hub, npm, crates.io, GitHub and Node.js. Rust and Node.js
+run inside the builders. Only Git-tracked working tree files enter the build.
+
+```bash
+./install.sh
+./install.sh --doctor
+```
+
+By default the state directory is `~/agentgrid-run`, the project is
+`agentgrid-production` and the panel is [local](http://127.0.0.1:7800/#/admin).
+For a remote host use an SSH forward such as
+`ssh -L 7800:127.0.0.1:7800 user@server`. Log in as `admin` with the generated
+password from `~/agentgrid-run/compose/admin-password` (mode 0600). Change
+the password and remove that file when the node is enrolled. New installs
+create the SQLite database, signing secret, first administrator, one-time node
+enrollment and Docker sandbox runtime. An interrupted build can be retried
+with `./install.sh` and the same `--root`. Existing settings are read from
+`compose/compose.env` under that root.
+
+Initial options can be combined as needed.
+
+- `--root /srv/ag --project grid2 --port 8800` selects a separate empty state
+  directory, Compose project and panel port. Choose short absolute paths
+  without spaces. Use the same `--root` for subsequent operations.
+  The node proxy and tunnel metrics default to 19481 and 20242 for port 7800,
+  or the next two ports for another panel port. Override with `--proxy-port`
+  and `--metrics-port`.
+- `--local-repo /srv/code --git-credentials /srv/secrets/git-credentials`
+  mounts a local project read-only and a Git credential-store file. By
+  default the mount directory and credential file are empty.
+- `--panel-url https://grid.example.org` configures the Telegram /panel link.
+  Point DNS and an HTTPS reverse proxy to the loopback service separately.
+  Alternatively `--quick-tunnel` publishes a temporary public URL after setup.
+  Neither external access nor Telegram polling is enabled by default.
+- `--prebuilt` uses an existing `target/compose-context` from prepare.sh and
+  the local runtime image. Use only with trusted compatible binaries.
+
+In **Admin → Server setup**, check the online node, register repositories
+and configure model provider keys, model probes, role selections and fallback
+order. Configure provider access and allowed sandbox network policy in the
+node settings before using external services. Enable Telegram only after
+setting the bot token and permitted chats. The installer leaves unattended
+unsafe execution off on new installs. The diagnostic runs adapter version
+checks without contacting providers. It warns about missing repository paths
+and broken Git worktree pointers.
+
+**Admin → Transfer model settings** exports provider, tier, model names,
+selections and fallback order. It excludes credentials and URLs. Preview the
+file on the destination. Missing models can be added disabled. Configure
+endpoints, add keys, enable models and probe fallback targets before opening
+the file again. Applying the preview replaces the three selections and the
+listed chains. Other chains remain unchanged. The UI writes in separate API
+calls, so review any partially applied import after an error.
+
+## Back up and move a server
+
+```bash
+./install.sh --backup
+./install.sh --schedule 03:15
+./install.sh --schedule off
+```
+
+The first command prints a private archive path under `backups/`. Verify a
+trusted archive offline with `./install.sh --verify-backup /secure/backup.tar.gz`. The next
+two enable and disable a daily user cron job in server local time. Cron must
+be running and the checkout must stay in place. The job verifies each archive before rotation and keeps seven successful
+daily archives, preserves manual backups and appends to `backup.log` in the
+state directory. Active work prevents a snapshot. Check the log for skips.
+
+Archives contain plaintext secrets including the database encryption key,
+node credentials and possibly model, Git or bot credentials inside project
+files. Protect them like administrator access and transfer them over a secure
+channel. Keep a separate encrypted off-host copy. Only restore trusted
+archives. In particular node.env is executable shell configuration.
+
+1. Pause incoming work, wait for idle and stop the old stack with
+   `deploy/compose/production.sh stop`. Run `./install.sh --backup` again.
+   Transfer the archive, external repositories and host Git credentials
+   separately. Do not start two hosts with the same node credentials.
+2. On the destination use a compatible checkout and an empty directory.
+
+   ```bash
+   ./install.sh --restore /secure/backup.tar.gz --local-repo /srv/code --git-credentials /srv/secrets/git-credentials
+   ./install.sh --doctor
+   ```
+
+   Omit the optional mounts if unused. A completed Compose checkpoint
+   directory containing state.tar, compose.env inside state.tar, and
+   control-plane.db also works. The installer checks SQLite integrity,
+   remaps managed paths, resets web sessions, preserves user accounts and
+   node identity, and disables Telegram autostart. Log in with your existing
+   password. Review project paths, sandbox settings, keys and push permissions.
+3. Reconfigure the public route and backup schedule on the new host. Verify
+   the source is stopped before manually starting Telegram and enabling
+   autostart. Keep the old host offline until the migration is verified.
+
+State includes the main database and history, JWT secret, configured models,
+roles, workflows, project files under the state directory, node repositories,
+worktrees, artifacts and OpenCode configuration and session database when
+present. External paths, host credentials, certificates, toolchains and
+container images require separate provisioning. Recheck custom absolute
+paths in project commands, hooks and provider configuration.
+
+## Update the installed checkout
+
+```bash
+git pull --ff-only
+./install.sh --update
+./install.sh --rollback "$HOME/agentgrid-run/backups/20261222T115612Z"
+```
+
+Use the checkpoint directory printed during your update in the rollback
+command. The installer saves state and tags running images before building.
+Rollback restores local image tags and recreates services, including the
+tunnel when enabled. It keeps current data. For incompatible schema changes,
+restore a matching checkpoint in a separate empty root using the previous
+checkout. Keep image tags until you have verified the new release.
+
+## Operate the stack
+
+This deployment runs one enrolled node on Linux.
 The wrapper selects `docker-compose.production.yml` and reads
 `~/agentgrid-run/compose/compose.env`. Set `AG_COMPOSE_ENV` to change that path.
 Run these commands from the repository root.
@@ -85,8 +211,7 @@ At an idle point run `deploy/compose/checkpoint.sh` before rebuilding. Pass
 the installation root as the first argument for a custom location. It rejects
 active work, verifies a SQLite snapshot, archives essential state and tags
 the running images. Checkpoints are private and contain secrets. Copy them
-to protected storage. Back up external repositories, the OpenCode session
-database, host Git credentials and the runtime image separately. The state
+to protected storage. Back up external repositories, host Git credentials and the runtime image separately. The state
 archive omits replaceable toolchains and CLI installations.
 
 ```bash

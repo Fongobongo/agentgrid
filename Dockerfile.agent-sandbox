@@ -4,7 +4,10 @@ FROM rust:1-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733
 WORKDIR /src
 COPY . .
 ENV RUSTUP_TOOLCHAIN=1.100.1
-RUN cargo build --release --bins -p agentgrid-adapters
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=shared \
+    --mount=type=cache,target=/src/target,id=agentgrid-bookworm-adapters,sharing=locked \
+    cargo build --locked --release -j2 --bins -p agentgrid-adapters \
+    && mkdir /packaged && cp target/release/adapter-* /packaged/ && rm -f /packaged/*.d
 
 FROM rust:1-bookworm@sha256:06c6f058ead65e977c85a8efe6896e543d0785db44c185831733b58ec74084cd
 ARG DEBIAN_FRONTEND=noninteractive
@@ -49,7 +52,7 @@ RUN curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v${OPENC
     && find /tmp/opencode -type f -name opencode -exec install -m 0755 {} /usr/local/bin/opencode \; \
     && rm -rf /tmp/opencode /tmp/opencode.tar.gz
 
-COPY --from=adapter-build /src/target/release/adapter-* /usr/local/bin/
+COPY --from=adapter-build /packaged/ /usr/local/bin/
 
 # Attempts run as the worktree owner. Keep global toolchains readable and
 # caches writable under HOME=/tmp, which the Docker sandbox sets for numeric

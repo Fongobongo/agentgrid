@@ -19,3 +19,13 @@ while read -r service; do
 done <"$folder/services"
 mv "$folder/images.tmp" "$folder/images"
 echo "Image tags: $folder/images"
+# The per-task image runs outside the Compose service list.
+node=$("$dc" ps -q node)
+runtime=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$node" |
+    sed -n 's/^AGENTGRID_SANDBOX_IMAGE=//p')
+if [[ -n "$runtime" ]]; then
+    project=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$node")
+    tag="$project-runtime:backup-$(basename "$folder")"
+    docker tag "$runtime" "$tag"
+    printf '%s %s\n' "$tag" "$runtime" >"$folder/runtime"
+fi

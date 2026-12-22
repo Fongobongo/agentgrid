@@ -1,3 +1,4 @@
+import Setup from "./Setup";
 import { useState } from "react";
 import { adminBackup, ApiError, postJson, storageGc, StorageGcResult } from "../api";
 import { ErrorBox } from "./util";
@@ -79,6 +80,7 @@ export default function Admin() {
   return (
     <section>
       <h2>Admin</h2>
+      <Setup />
       {error && <ErrorBox err={error} />}
       {notice && <p className="muted">{notice}</p>}
 

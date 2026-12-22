@@ -320,19 +320,6 @@ fn translate(line: &str, terminal_error: &mut bool, usage: &mut Usage) -> Vec<se
 }
 
 pub fn main() {
-    let mut prompt = String::new();
-    let mut args = std::env::args().skip(1);
-    while let Some(a) = args.next() {
-        match a.as_str() {
-            "--version" | "-v" => {
-                println!("adapter-pi {}", env!("CARGO_PKG_VERSION"));
-                return;
-            }
-            "--prompt" => prompt = args.next().unwrap_or_default(),
-            _ => {}
-        }
-    }
-
     let default_bin = if std::env::args()
         .next()
         .unwrap_or_default()
@@ -342,6 +329,19 @@ pub fn main() {
     } else {
         "pi"
     };
+    let mut prompt = String::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--version" | "-v" => {
+                println!("adapter-{default_bin} {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            "--prompt" => prompt = args.next().unwrap_or_default(),
+            _ => {}
+        }
+    }
+
     let is_omp = default_bin == "omp";
     let bin = std::env::var("AGENTGRID_PI_BIN").unwrap_or_else(|_| default_bin.into());
     let unsafe_unattended = agentgrid_adapters::unsafe_unattended_from_env();

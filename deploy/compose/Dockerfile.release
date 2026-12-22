@@ -1,0 +1,29 @@
+FROM node:22-bookworm-slim@sha256:83f487e0a63425e5b4d146fb5e5be574bcbe1b7b843d3ebafdd95eaf7767a7e5 AS webbuild
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN --mount=type=cache,target=/root/.npm npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM rust:1.99.1@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
+WORKDIR /src
+COPY . .
+COPY --from=webbuild /src/web/dist web/dist
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --locked --release -j1 --bins -p agentgrid-control-plane \
+        -p agentgrid-node-daemon -p agentgrid-gateway \
+    && mkdir -p /out/bin \
+    && cp target/release/agentgrid-control-plane target/release/agentgrid-node-daemon \
+        target/release/agentgrid-gateway /out/bin/
+
+# Match the persistent service separately from the ephemeral sandbox CLI.
+FROM rust:1.99.1@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS opencode
+RUN curl -fsSL --retry 3 https://github.com/anomalyco/opencode/releases/download/v2.6.6/opencode-linux-x64.tar.gz -o /tmp/opencode.tgz \
+    && echo "66c939505a2f03124afbe472501be419ab12c41458563ae09932c8bc6aa5072e  /tmp/opencode.tgz" | sha256sum -c - \
+    && tar -xzOf /tmp/opencode.tgz > /opencode && chmod 755 /opencode
+
+FROM scratch
+COPY --from=opencode /opencode /bin/opencode
+COPY --from=builder /out/ /
+COPY --from=webbuild /src/web/dist /web

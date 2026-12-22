@@ -2,7 +2,7 @@
 name: agentgrid-production
 
 x-build: &build
-  context: ./target/compose-context
+  context: ${AG_BUILD_CONTEXT:-./target/compose-context}
   network: host
   args:
     UID: ${AG_UID:?set AG_UID}
@@ -30,7 +30,8 @@ services:
     <<: *service
     build: {<<: *build, target: gateway}
     environment:
-      AGENTGRID_TUNNEL_METRICS_PORT: "${AG_METRICS_PORT:-20242}"
+      AGENTGRID_TUNNEL_METRICS_PORT: "${AG_GATEWAY_TUNNEL_PORT:-${AG_METRICS_PORT:-20242}}"
+      AGENTGRID_PANEL_URL: "${AG_PANEL_URL:-}"
       AGENTGRID_SERVER: http://127.0.0.1:${AG_PORT:-7800}
       AGENTGRID_GATEWAY_TOKEN_FILE: /bridge/gateway.token
     volumes:
