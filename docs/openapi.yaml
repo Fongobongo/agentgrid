@@ -1335,6 +1335,22 @@ paths:
           description: "The file (`application/octet-stream`)."
         '404':
           description: Not in the bundle.
+  /v1/node/project-ids:
+    get:
+      summary: Map registered repository names to project IDs
+      security: [{ nodeAuth: [] }]
+      responses:
+        '200':
+          description: Each repository name maps to its current project ID.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: { type: string }
+        '401':
+          description: Node credentials required.
+        '503':
+          description: Repository information unavailable.
   /v1/node/heartbeat:
     post:
       summary: Publish node status/load/capabilities (node credentials)
