@@ -67,6 +67,13 @@ setup after migration. The first transcription may download model weights.
 For an offline migration, also transfer the trusted Hugging Face model cache
 to `node1/stt/huggingface` on the destination.
 
+Production Compose gives each assembly worker three hours of wall-clock time
+per attempt. Set `AGENTGRID_ASSEMBLY_WORKER_TIMEOUT_SECS` in the Compose
+environment and recreate the control plane to change it for newly created
+worker tasks. Positive values are bounded to 60–86400 seconds. Set it to
+`0` to inherit the ordinary task timeout. Other steps retain their existing
+limits. A timeout can leave a partial patch in the attempt artifacts.
+
 During an assembly the gateway sends a short progress report every 30 minutes.
 Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate
 agent instructions and plans remain available in the control plane.

@@ -162,10 +162,10 @@ pub(crate) struct StoreLimits {
     pub(crate) min_free_disk_mb: u64,
     pub(crate) cpus_per_node: f64,
     pub(crate) max_load_per_cpu: f64,
-    /// Default lifetime of a task when the request does not set one. The
-    /// gateway derives its answer-wait bound from the task's own timeout, so
-    /// this is the single knob for "how long an agent may work".
+    /// Default lifetime when the request does not set one.
     pub(crate) default_task_timeout_secs: u64,
+    /// Optional wall-clock limit for implementation steps of an assembly.
+    pub(crate) assembly_worker_timeout_secs: Option<u64>,
 }
 
 impl Default for StoreLimits {
@@ -178,6 +178,7 @@ impl Default for StoreLimits {
             cpus_per_node: 0.0,
             max_load_per_cpu: 2.0,
             default_task_timeout_secs: 3600,
+            assembly_worker_timeout_secs: None,
         }
     }
 }
@@ -206,6 +207,11 @@ impl StoreLimits {
             min_free_disk_mb: u64_env("AGENTGRID_MIN_FREE_DISK_MB", defaults.min_free_disk_mb),
             cpus_per_node: f64_env("AGENTGRID_CPUS_PER_NODE", defaults.cpus_per_node),
             max_load_per_cpu: f64_env("AGENTGRID_MAX_LOAD_PER_CPU", defaults.max_load_per_cpu),
+            assembly_worker_timeout_secs: std::env::var("AGENTGRID_ASSEMBLY_WORKER_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&secs| secs > 0)
+                .map(|secs| secs.clamp(60, 86_400)),
             default_task_timeout_secs: u64_env(
                 "AGENTGRID_DEFAULT_TASK_TIMEOUT_SECS",
                 defaults.default_task_timeout_secs,

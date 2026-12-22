@@ -1780,6 +1780,11 @@ impl Store {
                             requested_node_id,
                             parent_acp_session_id,
                             role_id,
+                            timeout_secs: if run.assembly && step.role == WorkflowRole::Worker {
+                                self.limits.assembly_worker_timeout_secs
+                            } else {
+                                None
+                            },
                             fallback_role: step_fallback_role.or_else(|| {
                                 if shared_arch || (run.assembly
                                     && step.step_id == "front"

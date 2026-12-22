@@ -1552,7 +1552,10 @@ async fn check_monitor_activity(reply: &str, resumed: bool) {
 
 #[tokio::test]
 async fn assembly_publication_targets_only_the_final_review_and_survives_redelivery() {
-    let store = temp_store().await;
+    let mut store = temp_store().await;
+    let limits = std::sync::Arc::make_mut(&mut store.limits);
+    limits.default_task_timeout_secs = 3600;
+    limits.assembly_worker_timeout_secs = Some(10_800);
     store
         .create_repository(&agentgrid_common::CreateRepositoryRequest {
             name: "demo".into(),
@@ -1611,6 +1614,9 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
                 .unwrap()
                 .pop()
                 .unwrap();
+            let expected = if step == "worker" { 10_800 } else { 3600 };
+            assert_eq!(a.timeout_secs, expected, "initial {step}");
+            assert_eq!(replay.timeout_secs, expected, "redelivered {step}");
             assert_eq!(a.read_only, matches!(step, "front" | "arch" | "verify"));
             assert_eq!(a.read_only, replay.read_only);
             assert_eq!(a.publication, replay.publication);

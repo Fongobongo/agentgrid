@@ -12,6 +12,17 @@ fn failed(s: &Value) -> bool {
 fn brief(s: &Value) -> String {
     let code = s["error_code"].as_str().unwrap_or("");
     let diagnostic = &s["diagnostic"];
+    // A hard deadline takes precedence over incidental HTTP errors in tool logs.
+    if matches!(code, "timeout" | "agent_timeout") {
+        let mut reason = "Истекло время выполнения задачи.".to_owned();
+        if let Some(secs) = diagnostic["seconds"].as_u64() {
+            reason.push_str(&format!(" Шаг выполнялся {} мин {} с.", secs / 60, secs % 60));
+        }
+        if s["has_patch"] == true {
+            reason.push_str(" Сохранён незавершённый патч.");
+        }
+        return reason;
+    }
     let reason = match diagnostic["http"].as_u64() {
         Some(401) => "Провайдер отклонил авторизацию (HTTP 401).",
         Some(403) => "Провайдер запретил доступ (HTTP 403).",
@@ -24,7 +35,6 @@ fn brief(s: &Value) -> String {
             _ => match code {
                 "validation_failed" => "Проверка изменений завершилась ошибкой.",
                 "validation_timeout" => "Истекло время проверки изменений.",
-                "timeout" | "agent_timeout" => "Истекло время выполнения задачи.",
                 "infrastructure_failed" => "Ошибка подготовки или выполнения задачи на узле.",
                 "cancelled" => "Выполнение отменено.",
                 "spool_full" => "На узле заполнена очередь событий.",
@@ -229,6 +239,16 @@ mod tests {
         assert!(details.contains("5 мин 48 с") && details.contains("попытка 1 из 1"));
         assert!(details.contains("read"));
         assert!(!details.contains("private") && !details.contains("HTTP"));
+    }
+
+    #[test]
+    fn timeout_reports_elapsed_time_and_recoverable_patch() {
+        let s = json!({"error_code":"timeout", "has_patch":true,
+            "diagnostic":{"seconds":3605,"exit":-1,"http":429}});
+        let text = brief(&s);
+        assert!(text.contains("60 мин 5 с") && text.contains("патч"));
+        assert!(!text.contains("429") && !text.contains("-1"));
+        assert!(!brief(&json!({"error_code":"timeout"})).contains("патч"));
     }
 
     #[test]
