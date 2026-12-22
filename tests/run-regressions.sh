@@ -67,12 +67,18 @@ run test --locked -p agentgrid-gateway final_stdout_beats_earlier_progress_comme
 run test --locked -p agentgrid-gateway progress_notice_only_for_long_nonterminal_runs
 run test --locked -p agentgrid-gateway wait_bound_follows_the_task_timeout_not_a_fixed_five_minutes
 run test --locked -p agentgrid-gateway typing_action_body_and_which_messages_need_it
+echo "== read-only intake and reviewed publication =="
+run test --locked -p agentgrid-control-plane --lib -- front_gate_and_research assembly_publication_targets
+run test --locked -p agentgrid-node-daemon --bin agentgrid-node-daemon -- text_only_attempts reviewed_push_respects
 echo "== telegram gateway e2e (typing status + approvals + CP config) =="
-if ! command -v cargo >/dev/null 2>&1; then
-  mkdir -p "$ROOT/target/debug"
-  cp "$TARGET_DIR/debug/agentgrid-gateway" "$TARGET_DIR/debug/agentgrid-control-plane" "$ROOT/target/debug/"
+run build --locked -p agentgrid-gateway -p agentgrid-control-plane --bin agentgrid-gateway --bin agentgrid-control-plane
+if command -v cargo >/dev/null 2>&1; then
+  BIN_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
+else
+  BIN_DIR="$TARGET_DIR/debug"
 fi
-bash "$ROOT/tests/e2e/run-telegram-gateway.sh"
+CARGO_TARGET_DIR="$(dirname "$BIN_DIR")" bash "$ROOT/tests/e2e/run-telegram-gateway.sh"
+python3 "$ROOT/tests/e2e/telegram_ordered_plan.py" "$BIN_DIR/agentgrid-gateway"
 echo "== node: GigaAM installs torch =="
 run test --locked -p agentgrid-node-daemon gigaam_runtime
 echo "== DTO/SDK/OpenAPI contract parity =="

@@ -519,17 +519,19 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
         // terminal attempts) and changes.patch would be destroyed by the
         // cleanup below without ever reaching the CP.
         let spool_root = cfg.artifact_spool_root.clone();
-        upload_if_exists(
-            &client,
-            &cfg.base(),
-            &assignment.attempt_id,
-            "changes.patch",
-            &workdir.join("changes.patch"),
-            &assignment.fencing_token,
-            &spool_root,
-            cfg.max_artifact_size,
-        )
-        .await;
+        if commit_sha.is_some() {
+            upload_if_exists(
+                &client,
+                &cfg.base(),
+                &assignment.attempt_id,
+                "changes.patch",
+                &workdir.join("changes.patch"),
+                &assignment.fencing_token,
+                &spool_root,
+                cfg.max_artifact_size,
+            )
+            .await;
+        }
         upload_if_exists(
             &client,
             &cfg.base(),
@@ -1548,17 +1550,19 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
     // raw adapter output as a format-change safety net, Stage 3.1). Each is
     // staged into the durable spool first (Hardening P1 item 11).
     let spool_root = cfg.artifact_spool_root.clone();
-    upload_if_exists(
-        &client,
-        &cfg.base(),
-        &assignment.attempt_id,
-        "changes.patch",
-        &patch_path,
-        &assignment.fencing_token,
-        &spool_root,
-        cfg.max_artifact_size,
-    )
-    .await;
+    if commit_sha.is_some() {
+        upload_if_exists(
+            &client,
+            &cfg.base(),
+            &assignment.attempt_id,
+            "changes.patch",
+            &patch_path,
+            &assignment.fencing_token,
+            &spool_root,
+            cfg.max_artifact_size,
+        )
+        .await;
+    }
     upload_if_exists(
         &client,
         &cfg.base(),

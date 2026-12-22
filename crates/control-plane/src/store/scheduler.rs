@@ -27,7 +27,7 @@ struct AssignmentFields {
     parent_acp_session_id: Option<String>,
     network_mode: Option<String>,
     group_id: Option<String>,
-    read_only: bool,
+    front: bool,
     eval_cases: Vec<String>,
     consensus_group_id: Option<String>,
     consensus_member: Option<String>,
@@ -56,6 +56,9 @@ fn finish_assignment(
     number: i64,
     f: AssignmentFields,
 ) -> Assignment {
+    // Intake/search and planning only produce text. A sandbox must never
+    // grant them a writable checkout or publish their intermediate tree.
+    let planning = f.front || f.workflow_role.as_deref() == Some("architect");
     Assignment {
         attempt_id,
         fencing_token,
@@ -67,7 +70,7 @@ fn finish_assignment(
         timeout_secs: f.timeout_secs as u64,
         git_url: f.git_url,
         default_branch: f.default_branch,
-        validation_command: f.validation_command,
+        validation_command: f.validation_command.filter(|_| !planning),
         validation_timeout_secs: None,
         base_commit: f.base_commit,
         parent_acp_session_id: f.parent_acp_session_id,
@@ -76,8 +79,8 @@ fn finish_assignment(
         upstream_commits: Vec::new(),
         upstream_task_ids: Vec::new(),
         group_id: f.group_id,
-        read_only: f.read_only,
-        eval_cases: f.eval_cases,
+        read_only: planning || f.workflow_role.as_deref() == Some("verifier"),
+        eval_cases: if planning { Vec::new() } else { f.eval_cases },
         consensus_group_id: f.consensus_group_id,
         consensus_member: f.consensus_member,
         opencode_override: f
@@ -87,11 +90,11 @@ fn finish_assignment(
             &f.adapter_env_overrides,
         )
         .unwrap_or_default(),
-        github_push: f.github_push,
+        github_push: !planning && f.github_push,
         github_repo: f.github_repo,
         github_issue: f.github_issue,
         github_base_ref: f.github_base_ref,
-        github_create: f.github_create,
+        github_create: !planning && f.github_create,
         max_tokens: f.max_tokens.map(|v| v.max(0) as u64),
         max_cost_cents: f.max_cost_cents.map(|v| v.max(0) as u64),
         workflow_role: f.workflow_role,
@@ -167,7 +170,7 @@ impl Store {
     pub async fn unacked_assignments(&self, node_id: &str) -> Result<Vec<Assignment>> {
         let rows = sqlx::query(
             "SELECT a.id AS attempt_id, a.number, a.fencing_token, \
-                    t.id AS task_id, t.prompt, t.adapter, t.role_id, t.repository, t.timeout_secs, \
+                    t.id AS task_id, t.prompt, t.adapter, t.role_id, t.fallback_role, t.repository, t.timeout_secs, \
                     t.validation_command AS task_validation, t.base_commit, \
                     t.parent_acp_session_id, t.network_mode, t.group_id, \
                     t.consensus_group_id, t.consensus_member, t.opencode_override, \
@@ -195,7 +198,6 @@ impl Store {
             .bind(&task_id)
             .fetch_optional(&self.pool)
             .await?;
-            let read_only = role.as_deref() == Some("verifier");
             // Stage 20: resolve the specialized role config for this task.
             let agent_role = self.role_for_task(&task_id).await?;
             // Stage 10: carry the owning workflow role (if any) so cluster
@@ -238,7 +240,8 @@ impl Store {
                     parent_acp_session_id: c.try_get("parent_acp_session_id").ok().flatten(),
                     network_mode: c.try_get("network_mode").ok().flatten(),
                     group_id: c.try_get("group_id").ok().flatten(),
-                    read_only,
+                    front: c.try_get::<Option<String>, _>("fallback_role")?.as_deref()
+                        == Some("front"),
                     eval_cases,
                     consensus_group_id: c.try_get("consensus_group_id").ok().flatten(),
                     consensus_member: c.try_get("consensus_member").ok().flatten(),
@@ -322,7 +325,7 @@ impl Store {
         .await?;
         let avoid_exempt: i64 = i64::from(other_online == 0);
         let cands = sqlx::query(
-            "SELECT id, prompt, adapter, role_id, repository, timeout_secs, validation_command, base_commit, parent_acp_session_id, created_at, security_profile, network_mode, group_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents FROM tasks \
+            "SELECT id, prompt, adapter, role_id, fallback_role, repository, timeout_secs, validation_command, base_commit, parent_acp_session_id, created_at, security_profile, network_mode, group_id, consensus_group_id, consensus_member, opencode_override, adapter_env_overrides, github_push, github_repo, github_issue, github_base_ref, github_create, max_tokens, max_cost_cents FROM tasks \
              WHERE status = 'queued' AND (requested_node_id IS NULL OR requested_node_id = ?) \
                AND (avoid_node_id IS NULL OR avoid_node_id != ? OR ? = 1) \
              ORDER BY created_at ASC",
@@ -680,11 +683,6 @@ impl Store {
             let network_mode: Option<String> = c.try_get("network_mode").ok().flatten();
             let group_id: Option<String> = c.try_get("group_id").ok().flatten();
 
-            // Plan 2.4 (#22a): if this task is a workflow step with role
-            // `verifier`, mark the assignment read-only so the node bind-
-            // mounts the worktree with `:ro`. A verifier validates; it must
-            // not silently edit the code it is checking.
-            let read_only = roles.get(&task_id).map(String::as_str) == Some("verifier");
             // Stage 10: owning workflow role for cluster executors (None for
             // direct tasks). Bound before `task_id` moves into the call below.
             let workflow_role = roles.get(&task_id).cloned();
@@ -779,7 +777,8 @@ impl Store {
                         parent_acp_session_id,
                         network_mode: network_mode.clone(),
                         group_id,
-                        read_only,
+                        front: c.try_get::<Option<String>, _>("fallback_role")?.as_deref()
+                            == Some("front"),
                         eval_cases,
                         consensus_group_id,
                         consensus_member,

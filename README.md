@@ -363,6 +363,18 @@ Git credential helper. No force push or PR is involved.
 | `/project push demo branch` | Push to `assembly/<run-id>` |
 | `/project push demo off` | Keep results on the node |
 
+Project chat intake, repository research and planning receive read-only
+assignments. The node discards worktree changes from these stages. Workers
+edit and test files, and the node creates commits outside the agent sandbox.
+
+For ordered publication, ask “Делай всё по очереди с коммитами и пушами”.
+The gateway requires an explicit `SUFFICIENT` decision with an ordered list of
+goals. In `default` mode it submits one assembly per goal and pins each new
+run to the previous reviewed and published SHA. A failed or unconfirmed push
+stops the sequence. In `branch` and `off` modes one assembly handles the list
+so all steps share the same history. The sequence runs in the gateway process.
+After a restart, check the last run before requesting the remaining items.
+
 Admins can read or set the same mode with `GET` or `PUT /v1/projects/demo/push-mode`.
 The PUT body is a JSON string. API clients opt in with `auto_push: true` and
 `post_merge_review: true` on `POST /v1/assembly`. The explicit `github_push`

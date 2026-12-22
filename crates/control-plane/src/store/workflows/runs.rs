@@ -1749,7 +1749,12 @@ impl Store {
                             parent_acp_session_id,
                             role_id,
                             fallback_role: step_fallback_role.or_else(|| {
-                                if step.role == WorkflowRole::Architect
+                                if run.assembly
+                                    && step.step_id == "front"
+                                    && step.role == WorkflowRole::Architect
+                                {
+                                    Some("front".into())
+                                } else if step.role == WorkflowRole::Architect
                                     || step.role == WorkflowRole::Verifier
                                 {
                                     Some("brain".into())

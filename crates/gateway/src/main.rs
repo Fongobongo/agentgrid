@@ -538,6 +538,110 @@ impl AnswerState {
     }
 }
 
+fn without_push(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "без пуш",
+        "не пуш",
+        "без push",
+        "не делай push",
+        "no push",
+        "don't push",
+        "do not push",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+// A request for separate publications affects the shape of the brief only.
+// It cannot authorize execution: that still requires a SUFFICIENT verdict.
+fn ordered_publication(text: &str) -> bool {
+    let lower = text.to_lowercase().replace('ё', "е");
+    let command = lower.split_whitespace().next().unwrap_or("");
+    !lower.contains('?')
+        && matches!(
+            command,
+            "делай"
+                | "сделай"
+                | "выполни"
+                | "выполняй"
+                | "продолжай"
+                | "реализуй"
+                | "do"
+                | "implement"
+                | "continue"
+        )
+        && [
+            "по очереди",
+            "по порядку",
+            "после каждого",
+            "за каждый",
+            "каждый пункт",
+            "one by one",
+            "after each",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+        && ["пуш", "push"].iter().any(|m| lower.contains(m))
+        && !without_push(text)
+}
+
+fn sandbox_git_blocker(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "index.lock",
+        "/agentgrid-git",
+        "read-only file system",
+        "нет remote",
+        "no remote",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
+fn ordered_briefs(body: &str) -> Option<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Checklist {
+        items: Vec<String>,
+    }
+    let Checklist { items } = serde_json::from_str(body).ok()?;
+    let mut seen = std::collections::HashSet::new();
+    if items.is_empty()
+        || items
+            .iter()
+            .any(|s| s.trim().is_empty() || !seen.insert(s.trim()))
+    {
+        return None;
+    }
+    Some(items)
+}
+
+struct RunOutcome {
+    summary: String,
+    published_sha: Option<String>,
+}
+
+fn confirmed_publication<'a>(status: &str, projection: &'a serde_json::Value) -> Option<&'a str> {
+    if status != "succeeded" {
+        return None;
+    }
+    projection["steps"].as_array()?.iter().find_map(|step| {
+        let publication = &step["publication"];
+        let branch = publication["branch"].as_str()?;
+        let sha = step["commit_sha"].as_str()?;
+        (step["role"] == "verifier"
+            && step["verdict"] == "succeeded"
+            && publication["status"] == "pushed"
+            && !branch.is_empty()
+            && !branch.starts_with("assembly/")
+            && matches!(sha.len(), 40 | 64)
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && publication["sha"] == sha)
+            .then_some(sha)
+    })
+}
+
 struct TaskAnswer {
     text: String,
     from_result: bool,
@@ -557,7 +661,7 @@ fn project_verdict(answer: &TaskAnswer) -> Result<FrontVerdict> {
         tag.as_str(),
         "ANSWER" | "NEED_INFO" | "SUFFICIENT" | "SEARCH_CODE" | "SEARCH_WEB"
     ) {
-        if !body.trim().is_empty() {
+        if !body.trim().is_empty() && (tag != "SUFFICIENT" || answer.from_result) {
             return Ok(parse_front_verdict(text));
         }
     } else if answer.from_result
@@ -699,7 +803,7 @@ impl ControlPlane {
             .json(&serde_json::json!({
                 "goal": goal,
                 "repository": (!repo.is_empty()).then_some(&repo),
-                "auto_push": !repo.is_empty(),
+                "auto_push": !repo.is_empty() && !without_push(goal),
                 "adapter": adapter,
                 "auto_approve_plan": true,
                 "watchdog_after": 2,
@@ -719,8 +823,7 @@ impl ControlPlane {
             .and_then(|x| x.as_str())
             .unwrap_or("?")
             .to_string();
-        let answer = self.await_run_answer(&id, progress).await?;
-        Ok(answer)
+        Ok(self.await_run_answer(&id, progress).await?.summary)
     }
     /// Poll a workflow run until terminal (or timeout), returning a compact
     /// step-verdict summary. Mirrors `await_task_answer` for runs.
@@ -728,7 +831,7 @@ impl ControlPlane {
         &self,
         run_id: &str,
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
-    ) -> Result<String> {
+    ) -> Result<RunOutcome> {
         // Assembly runs outlive single tasks (architect → workers → merge);
         // the dispatch spawn owns this wait, not the bot loop.
         let deadline = std::time::Instant::now() + Duration::from_secs(1800);
@@ -798,10 +901,16 @@ impl ControlPlane {
                         }
                     }
                 }
-                return Ok(fmt_run_summary(run_id, st, &proj, &self.base));
+                return Ok(RunOutcome {
+                    published_sha: confirmed_publication(st, &proj).map(str::to_owned),
+                    summary: fmt_run_summary(run_id, st, &proj, &self.base),
+                });
             }
             if std::time::Instant::now() > deadline {
-                break Ok(format!("assembly run {run_id} still {st} (timed out)"));
+                break Ok(RunOutcome {
+                    published_sha: None,
+                    summary: format!("assembly run {run_id} still {st} (timed out)"),
+                });
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
@@ -1225,16 +1334,39 @@ impl ControlPlane {
         let front_model = front.clone();
         let mut enriched = goal;
         let mut searches = 0;
-        let brief = loop {
+        let ordered = ordered_publication(text);
+        let mut retried = false;
+        let briefs = loop {
+            let mut prompt = assembly_front_gate_prompt(&enriched);
+            if ordered {
+                prompt.push_str("\nThe latest user requested ordered work with separate pushes. For a complete request return SUFFICIENT: {\"items\":[\"first self-contained goal\",\"second self-contained goal\"]}. Include only requested, unfinished items in order. Each item must identify its plan, scope, tests, and checklist update. If needed, use SEARCH_CODE to find unfinished items. Never perform the work or report Git limitations yourself.");
+            }
+            if retried {
+                prompt.push_str("\nClassify the request again. No work has been performed. Return only the required verdict, with one JSON object after SUFFICIENT for ordered publication.");
+            }
             let verdict = self
-                .gate_task(
-                    &assembly_front_gate_prompt(&enriched),
-                    &front_adapter,
-                    front_model.as_deref(),
-                    repo,
-                )
+                .gate_task(&prompt, &front_adapter, front_model.as_deref(), repo)
                 .await?;
-            match project_verdict(&verdict)? {
+            let decision = project_verdict(&verdict)?;
+            if ordered {
+                if let FrontVerdict::Sufficient(body) = &decision {
+                    if let Some(items) = ordered_briefs(body) {
+                        break items;
+                    }
+                }
+                if matches!(
+                    &decision,
+                    FrontVerdict::Sufficient(_) | FrontVerdict::Answer(_)
+                ) || matches!(&decision, FrontVerdict::NeedInfo(q) if sandbox_git_blocker(q))
+                {
+                    if retried {
+                        bail!("Не удалось выделить отдельные пункты для проверки и публикации. Сборка не запущена.");
+                    }
+                    retried = true;
+                    continue;
+                }
+            }
+            match decision {
                 FrontVerdict::Answer(answer) => {
                     let answer = answer.trim().to_string();
                     return self.project_reply(cid, answer).await;
@@ -1243,7 +1375,7 @@ impl ControlPlane {
                     let question = format!("Need more info before planning: {q}");
                     return self.project_reply(cid, question).await;
                 }
-                FrontVerdict::Sufficient(brief) => break brief,
+                FrontVerdict::Sufficient(brief) => break vec![brief],
                 FrontVerdict::SearchCode(_) | FrontVerdict::SearchWeb(_) if searches >= 3 => {
                     bail!("Модель исчерпала попытки поиска. Сборка не запущена.");
                 }
@@ -1273,12 +1405,35 @@ impl ControlPlane {
             searches += 1;
         };
 
-        let r = self
-            .post("/v1/assembly")
-            .json(&serde_json::json!({
+        let mut summaries = Vec::new();
+        let mut briefs = briefs;
+        // Branch/off runs cannot build on a previous push to the default
+        // branch. Keep their dependency chain inside a single reviewed DAG.
+        if briefs.len() > 1 {
+            let mode = self.project_push_mode(repo).await?;
+            if mode != "default" {
+                summaries.push(format!("Режим публикации проекта — {mode}. Пункты объединены в одну последовательную сборку."));
+                briefs = vec![format!(
+                    "Execute these items sequentially with one dependent worker per item:\n{}",
+                    serde_json::to_string(&briefs)?
+                )];
+            }
+        }
+        // The node may reuse a recently fetched mirror. Pin each subsequent
+        // run to the exact commit approved and pushed by the previous one.
+        let mut base_commit = None;
+        let count = briefs.len();
+        for (index, brief) in briefs.into_iter().enumerate() {
+            if index > 0 && !matches!(self.project_push_mode(repo).await.as_deref(), Ok("default"))
+            {
+                summaries.push("Серия остановлена. Не удалось подтвердить публикацию в основную ветку для следующего пункта.".into());
+                break;
+            }
+            let request = serde_json::json!({
                 "goal": brief,
+                "base_commit": base_commit,
                 "repository": repo,
-                "auto_push": !repo.is_empty(),
+                "auto_push": !repo.is_empty() && !without_push(text),
                 "adapter": worker_adapter,
                 "front_adapter": front_adapter,
                 "front_model": front,
@@ -1289,9 +1444,42 @@ impl ControlPlane {
                 "watchdog_after": 2,
                 "post_merge_review": true,
                 "monitor_interval_secs": 90,
-            }))
+            });
+            let run = self.run_project_item(request, progress).await;
+            let outcome = match run {
+                Ok(outcome) => outcome,
+                Err(e) if !summaries.is_empty() => {
+                    summaries.push(format!("Серия остановлена на пункте {}. {e}", index + 1));
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            summaries.push(outcome.summary);
+            base_commit = outcome.published_sha;
+            if index + 1 < count && base_commit.is_none() {
+                summaries.push("Следующий пункт не запущен. Для продолжения требуется успешная проверка и подтверждённый push.".into());
+                break;
+            }
+        }
+        self.project_reply(cid, summaries.join("\n")).await
+    }
+
+    async fn project_push_mode(&self, repo: &str) -> Result<String> {
+        Ok(self
+            .get(&format!("/v1/projects/{}/push-mode", enc(repo)))
             .send()
-            .await?;
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    async fn run_project_item(
+        &self,
+        request: serde_json::Value,
+        progress: Option<&(Arc<reqwest::Client>, String, i64)>,
+    ) -> Result<RunOutcome> {
+        let r = self.post("/v1/assembly").json(&request).send().await?;
         if !r.status().is_success() {
             let status = r.status();
             let body = r.text().await.unwrap_or_default();
@@ -1301,10 +1489,10 @@ impl ControlPlane {
         let run_id = v
             .get("id")
             .and_then(|x| x.as_str())
-            .unwrap_or("?")
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing assembly id"))?
             .to_string();
-        let answer = self.await_run_answer(&run_id, progress).await?;
-        self.project_reply(cid, answer).await
+        self.await_run_answer(&run_id, progress).await
     }
 
     async fn project_env(&self, repo: &str) -> Result<serde_json::Value> {
@@ -3896,6 +4084,63 @@ mod tests {
             })
             .is_err());
         }
+    }
+
+    #[test]
+    fn separate_publications_require_an_ordered_command_and_explicit_items() {
+        assert!(ordered_publication(
+            "Делай всё по очереди с комитетами и пушами"
+        ));
+        assert!(ordered_publication(
+            "Выполни план с push после каждого пункта"
+        ));
+        for text in [
+            "Что можешь сделать?",
+            "Делай всё по очереди без пуша",
+            "Пушить по очереди?",
+            "Не делай push после каждого",
+        ] {
+            assert!(!ordered_publication(text));
+        }
+        assert_eq!(
+            ordered_briefs(r#"{"items":["1.1","1.2"]}"#).unwrap(),
+            ["1.1", "1.2"]
+        );
+        for bad in [
+            "done",
+            r#"{"items":[]}"#,
+            r#"{"items":[" "]}"#,
+            r#"{"items":["a","a"]}"#,
+        ] {
+            assert!(ordered_briefs(bad).is_none());
+        }
+        assert!(project_verdict(&TaskAnswer {
+            text: "SUFFICIENT: build".into(),
+            from_result: false
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn next_item_requires_success_and_matching_reviewed_push() {
+        let sha = "a".repeat(40);
+        let mut p = serde_json::json!({"steps":[{
+            "role":"verifier", "verdict":"succeeded", "commit_sha":sha,
+            "publication":{"sha":sha, "status":"pushed", "branch":"master"}
+        }]});
+        assert_eq!(confirmed_publication("succeeded", &p), Some(sha.as_str()));
+        assert!(confirmed_publication("failed", &p).is_none());
+        for (key, bad) in [
+            ("branch", "assembly/test"),
+            ("sha", "b"),
+            ("status", "failed"),
+        ] {
+            let old = p["steps"][0]["publication"][key].take();
+            p["steps"][0]["publication"][key] = bad.into();
+            assert!(confirmed_publication("succeeded", &p).is_none());
+            p["steps"][0]["publication"][key] = old;
+        }
+        assert!(confirmed_publication("succeeded", &serde_json::json!({})).is_none());
     }
 
     #[test]

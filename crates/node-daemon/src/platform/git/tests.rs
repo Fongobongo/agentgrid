@@ -1738,3 +1738,29 @@ fn reviewed_push_respects_default_branch_separate_branch_and_non_fast_forward() 
     assert_eq!(git_out(&dst, &["rev-parse", "trunk"]).unwrap(), next);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn text_only_attempts_never_commit_or_export_even_if_the_worktree_was_written() {
+    for role in [None, Some("architect"), Some("verifier")] {
+        let dir = std::env::temp_dir().join(format!("ag-intake-{}", uuid::Uuid::new_v4()));
+        let origin = init_origin(&dir);
+        commit_file(&origin, "base", "a", "initial");
+        let mut a = make_assignment(origin.to_str().unwrap(), "main");
+        a.read_only = true;
+        a.workflow_role = role.map(str::to_owned);
+        let ws = prepare_workspace(&dir.join("repos"), &dir.join("ws"), &a, &[], &[]).unwrap();
+        let patch = ws.path.join("changes.patch");
+        let base = workspace_head(&ws).unwrap();
+        if role != Some("verifier") {
+            std::fs::write(ws.path.join("base"), "unexpected").unwrap();
+        }
+        let sha = finalize_workspace(ws, "agent@test").unwrap();
+        if role == Some("verifier") {
+            assert_eq!(sha, Some(base));
+        } else {
+            assert!(sha.is_none());
+            assert!(!patch.exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

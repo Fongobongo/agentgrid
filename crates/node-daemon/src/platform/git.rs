@@ -399,6 +399,8 @@ impl Drop for RepoFlock {
 
 #[derive(Debug)]
 pub struct Workspace {
+    /// Intake and planning return only text, even on a host without bind mounts.
+    text_only: bool,
     /// Directory the adapter runs in.
     pub path: PathBuf,
     /// Local clone dir (None for plain-dir tasks).
@@ -819,6 +821,7 @@ pub fn prepare_workspace_at(
     upstream_patches: &[(String, Vec<u8>)],
     workspace_override: Option<PathBuf>,
 ) -> Result<Workspace> {
+    let text_only = assignment.read_only && assignment.workflow_role.as_deref() != Some("verifier");
     // Hardening P2 item 35: periodically refresh quota metrics from disk.
     update_quota_metrics(repository_root, workspace_root);
 
@@ -836,6 +839,7 @@ pub fn prepare_workspace_at(
             || !upstream_patches.is_empty();
         if !needs_repo {
             return Ok(Workspace {
+                text_only,
                 path: ws,
                 repo_dir: None,
                 branch: None,
@@ -883,6 +887,7 @@ pub fn prepare_workspace_at(
         // them before the finalize commit (see `finalize_workspace`).
         let git_config = std::fs::read(ws_path.join(".git").join("config")).ok();
         return Ok(Workspace {
+            text_only,
             path: ws_path.clone(),
             // Standalone repo: diff/cleanup run in the worktree itself (no
             // mirror). `cleanup_workspace` degrades safely: `worktree remove`
@@ -1319,6 +1324,7 @@ pub fn prepare_workspace_at(
         );
     }
     Ok(Workspace {
+        text_only,
         path: ws,
         repo_dir: Some(repo_dir),
         branch: Some(branch),
@@ -1475,6 +1481,9 @@ fn verify_worktree_git_dir(ws: &Path, git_dir: &Path) -> Result<()> {
 /// workspace. Returns the commit SHA (or current HEAD for no-op), None for
 /// plain-dir tasks.
 pub fn finalize_workspace(ws: Workspace, committer_email: &str) -> Result<Option<String>> {
+    if ws.text_only {
+        return Ok(None);
+    }
     let (repo_dir, branch) = match (&ws.repo_dir, &ws.branch) {
         (Some(r), Some(b)) => (r, b),
         _ => return Ok(None),

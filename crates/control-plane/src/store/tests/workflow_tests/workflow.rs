@@ -1581,6 +1581,8 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
                 .unwrap()
                 .pop()
                 .unwrap();
+            assert_eq!(a.read_only, matches!(step, "front" | "arch" | "verify"));
+            assert_eq!(a.read_only, replay.read_only);
             assert_eq!(a.publication, replay.publication);
             assert_eq!(a.upstream_commits, replay.upstream_commits);
             if step == "verify" && mode != "off" {
@@ -1627,5 +1629,39 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
                 .status,
             WorkflowRunStatus::Succeeded
         );
+    }
+}
+
+#[tokio::test]
+async fn front_gate_and_research_cannot_write_validate_or_push_on_redelivery() {
+    let store = temp_store().await;
+    store
+        .register_or_touch_node(&agentgrid_common::PollRequest {
+            node_id: "gate".into(),
+            name: "gate".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 1,
+            protocol_version: None,
+        })
+        .await
+        .unwrap();
+    let mut req = agentgrid_common::CreateTaskRequest::new("inspect plan", "demo", "mock");
+    req.fallback_role = Some("front".into());
+    req.validation_command = Some("make test".into());
+    req.github_push = true;
+    req.github_repo = Some("acme/demo".into());
+    store.create_task(&req).await.unwrap();
+    let first = store.try_assign("gate").await.unwrap().unwrap();
+    let replay = store
+        .unacked_assignments("gate")
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    for a in [first, replay] {
+        assert!(a.read_only);
+        assert!(a.validation_command.is_none());
+        assert!(!a.github_push && !a.github_create && a.publication.is_none());
     }
 }

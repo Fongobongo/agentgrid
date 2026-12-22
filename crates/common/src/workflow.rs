@@ -1446,9 +1446,13 @@ pub fn assembly_architect_prompt(goal: &str, adapter: &str) -> String {
          - adapter: omit to use \"{adapter}\"\n\
          \n\
          Rules:\n\
-         - cover the whole goal; keep steps parallel where possible;\n\
+         - cover the whole goal; respect requested ordering with depends_on; for a \
+         sequential checklist use one worker per item and include the checklist update;\n\
          - for a small documentation-only change use one worker with a source-to-output check. \
          The system will collect and review it. Avoid redundant reviews and builds;\n\
+         - workers edit and test files only. The host commits changes and publishes \
+         the reviewed result according to project settings. Do not ask workers to \
+         commit, push or configure remotes;\n\
          - dependencies must be acyclic; every referenced id must exist;\n\
          - do NOT add a final merge/collect step: the system appends collection automatically."
     )
@@ -1474,7 +1478,8 @@ pub fn assembly_front_prompt(goal: &str) -> String {
         "Normalise this build request for a planning agent. Restate the goal \
          precisely, list acceptance criteria and constraints, and name the \
          parts that can be built in parallel. Do not implement anything and \
-         do not emit a plan. Request: {goal}"
+         do not emit a plan. The checkout is read-only. Git commits and pushes \
+         are handled by the host. Preserve requested execution order. Request: {goal}"
     )
 }
 
@@ -1483,7 +1488,11 @@ pub fn assembly_front_prompt(goal: &str) -> String {
 /// are researched first and genuinely incomplete requests are clarified.
 pub fn assembly_front_gate_prompt(goal: &str) -> String {
     format!(
-        "You are the front assistant for a project chat. First decide whether \
+        "You are a read-only request classifier for a project chat. Never execute \
+         commands, edit files, implement a request, commit or push. Only return a verdict. \
+         The host handles Git and publication after review. Missing write access or a \
+         remote in this checkout is expected and never requires user clarification. \
+         First decide whether \
          the latest user request can be answered directly from the conversation \
          without inspecting or changing the repository, using web research, or \
          planning implementation work. Greetings, thanks, ordinary questions, \
@@ -1498,7 +1507,11 @@ pub fn assembly_front_gate_prompt(goal: &str) -> String {
          with one of these machine-readable verdicts:\n\
          SUFFICIENT: <self-contained brief, acceptance criteria, constraints>\n\
          NEED_INFO: <one precise question for the user>\n\
-         Do not send direct-answer requests to planning. Use NEED_INFO only \
+         A direct instruction to proceed with previously discussed work, including \
+         doing plan items in order with commits and pushes, requires SUFFICIENT when \
+         the history identifies the work. Preserve order and publication requirements. \
+         Use existing research to answer factual questions. Do not send direct-answer \
+         requests to planning. Use NEED_INFO only \
          when a project task cannot proceed without a detail only the user can \
          provide. Never write code or a plan in this gate response.\n\
          Request: {goal}"
