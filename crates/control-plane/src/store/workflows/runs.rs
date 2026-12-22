@@ -978,7 +978,11 @@ impl Store {
                     .unwrap_or(since);
                 let elapsed = (now_unix - started).max(0);
                 let prompt = agentgrid_common::assembly_monitor_prompt(
-                    run.context.as_deref().unwrap_or("the original goal"),
+                    &format!(
+                        "{}\nCurrent worker assignment: {}\nYou are in a separate checkout. Its files, Git status, remote and permissions do not show the worker's progress. Do not infer a stall from them. If evidence is insufficient, respond OK. A retry must preserve the scope of this step.",
+                        run.context.as_deref().unwrap_or("the original goal"),
+                        step.prompt
+                    ),
                     &step.step_id,
                     &task_id,
                     step.attempts,

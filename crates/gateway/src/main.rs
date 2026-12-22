@@ -19,7 +19,7 @@
 //! periodically — no gateway restart is needed after a UI change.
 //!
 //! Commands: /help /panel /cp /nodes /tasks /approvals /allow <id> /deny <id>
-//!           /run <repo> <adapter> <prompt...> /show <id> /cancel <id>
+//!           /run <repo> <adapter> <prompt...> /show <task-id|wfr-id> /cancel <id>
 //!           /logs <id> /new [adapter] [repo] /models /model <catalog-id>
 //!           /projects /project [new <name>|<name>] /whoami
 
@@ -455,6 +455,9 @@ struct AnswerState {
     first_log: Option<String>,
     last_log: Option<String>,
 }
+
+const ASSEMBLY_PROGRESS_AFTER: Duration = Duration::from_secs(30 * 60);
+const ASSEMBLY_WAIT_LIMIT: Duration = Duration::from_secs(24 * 3600);
 
 /// How long the gateway waits before giving up on a task. The old fixed
 /// 300 s cap made Telegram say "still running (timed out)" while the task
@@ -912,6 +915,10 @@ impl ControlPlane {
         Ok(fmt_tasks(&v))
     }
     async fn show(&self, id: &str) -> Result<String> {
+        if id.starts_with("wfr-") {
+            let (status, projection) = self.run_snapshot(id).await?;
+            return Ok(fmt_run_summary(id, &status, &projection, &self.base));
+        }
         let r = self.get(&format!("/v1/tasks/{}", enc(id))).send().await?;
         if !r.status().is_success() {
             return Ok(format!("task {id} not found ({})", r.status()));
@@ -985,6 +992,29 @@ impl ControlPlane {
             .to_string();
         self.await_run_answer(&id, progress).await
     }
+    async fn run_snapshot(&self, run_id: &str) -> Result<(String, serde_json::Value)> {
+        let path = format!("/v1/workflow-runs/{}", enc(run_id));
+        let run: serde_json::Value = self
+            .get(&path)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let status = run["run"]["status"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("missing workflow status"))?;
+        let projection = self
+            .get(&format!("{path}/projection"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok((status.to_owned(), projection))
+    }
+
     /// Poll a workflow run until terminal (or timeout), returning a compact
     /// step-verdict summary. Mirrors `await_task_answer` for runs.
     async fn await_run_answer(
@@ -994,29 +1024,25 @@ impl ControlPlane {
     ) -> Result<String> {
         // Assembly runs outlive single tasks (architect → workers → merge);
         // the dispatch spawn owns this wait, not the bot loop.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1800);
+        let started = tokio::time::Instant::now();
         let mut announced_steps = std::collections::HashSet::new();
+        let mut notified = false;
+        let mut failures = 0;
         loop {
-            let run = self
-                .get(&format!("/v1/workflow-runs/{}", enc(run_id)))
-                .send()
-                .await?
-                .json::<serde_json::Value>()
-                .await
-                .ok();
-            let st = run
-                .as_ref()
-                .and_then(|v| v.get("run"))
-                .and_then(|v| v.get("status"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let proj = self
-                .get(&format!("/v1/workflow-runs/{}/projection", enc(run_id)))
-                .send()
-                .await?
-                .json::<serde_json::Value>()
-                .await
-                .unwrap_or_default();
+            let (status, proj) = match self.run_snapshot(run_id).await {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    failures += 1;
+                    tracing::warn!(%run_id, %err, "assembly status unavailable");
+                    if failures >= 6 {
+                        return Ok(format!("Не удалось получить состояние сборки. Проверьте /show {run_id}"));
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            };
+            failures = 0;
+            let st = status.as_str();
             if let Some((client, url, chat_id)) = progress {
                 announce_steps(
                     client,
@@ -1047,8 +1073,18 @@ impl ControlPlane {
                 }
                 return Ok(fmt_run_summary(run_id, st, &proj, &self.base));
             }
-            if std::time::Instant::now() > deadline {
-                break Ok(format!("assembly run {run_id} still {st} (timed out)"));
+            // The chat wait is independent of task and workflow deadlines.
+            // Send a single progress notice and keep polling for the final verdict.
+            let elapsed = started.elapsed();
+            if elapsed >= ASSEMBLY_WAIT_LIMIT {
+                return Ok(format!("Завершено ожидание в чате. Статус сборки — {st}. Проверьте /show {run_id}"));
+            }
+            if !notified && elapsed >= ASSEMBLY_PROGRESS_AFTER {
+                if let Some((client, url, chat_id)) = progress {
+                    let text = format!("Сборка продолжается. Статус можно проверить командой /show {run_id}");
+                    send_telegram_text(client, url, *chat_id, &text, None).await;
+                }
+                notified = true;
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
@@ -3403,7 +3439,7 @@ async fn dispatch(
         },
         "show" => match parts.next() {
             Some(id) => ctl.show(id).await.unwrap_or_else(|e| e.to_string()),
-            None => "usage: /show <task-id>".into(),
+            None => "usage: /show <task-id|wfr-id>".into(),
         },
         "cancel" => match parts.next() {
             Some(id) => ctl.cancel(id).await.unwrap_or_else(|e| e.to_string()),
@@ -3493,7 +3529,7 @@ create one with:\n  /new <adapter> [repository]\n\
     }
 }
 
-const HELP: &str = "agentgrid gateway — /help /whoami /panel (адрес панели, также /cp) /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [push <name> [default|branch|off]|env <name> [KEY=VALUE ...]|toolchain <lang,...|none>|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
+const HELP: &str = "agentgrid gateway — /help /whoami /panel (адрес панели, также /cp) /nodes /tasks /approvals /allow <id> /deny <id> /show <task-id|wfr-id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [push <name> [default|branch|off]|env <name> [KEY=VALUE ...]|toolchain <lang,...|none>|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
 
 // ---- formatting ----
 
@@ -3587,6 +3623,9 @@ fn fmt_approvals(v: &serde_json::Value) -> String {
 /// step (`step_id role verdict`). Pure — unit-tested without a server.
 fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &str) -> String {
     let mut out = format!("assembly run {run_id}: {status}\n");
+    if status == "blocked" {
+        out.push_str("Сборка приостановлена. Требуется решение по заблокированному шагу.\n");
+    }
     let steps = proj
         .get("steps")
         .and_then(|v| v.as_array())
@@ -3634,7 +3673,12 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
     for s in steps.iter().take(20) {
         let sid = s.get("step_id").and_then(|v| v.as_str()).unwrap_or("-");
         let role = s.get("role").and_then(|v| v.as_str()).unwrap_or("-");
-        let verdict = s.get("verdict").and_then(|v| v.as_str()).unwrap_or("-");
+        // The projection's verdict can still be pending for a blocked step.
+        let verdict = if s["status"] == "blocked" {
+            "blocked"
+        } else {
+            s["verdict"].as_str().unwrap_or("-")
+        };
         out.push_str(&format!("- {sid} [{role}] {verdict}\n"));
         if let Some(error) = s["error_code"].as_str() {
             out.push_str(&format!("  ⚠ {error}\n"));
@@ -5162,6 +5206,13 @@ mod tests {
     }
 
     #[test]
+    fn long_assembly_keeps_polling_after_the_first_progress_notice() {
+        let elapsed = Duration::from_secs(102 * 60);
+        assert!(elapsed >= ASSEMBLY_PROGRESS_AFTER);
+        assert!(elapsed < ASSEMBLY_WAIT_LIMIT);
+    }
+
+    #[test]
     fn fmt_run_summary_lists_step_verdicts() {
         let proj = serde_json::json!({"steps": [
             {"step_id":"w1","role":"worker","verdict":"succeeded"},
@@ -5171,6 +5222,12 @@ mod tests {
         assert!(s.contains("wfr-1"));
         assert!(s.contains("w1 [worker] succeeded"));
         assert!(s.contains("c [collector] running"));
+        let stalled = serde_json::json!({"steps": [
+            {"step_id":"w2","role":"worker","status":"blocked","verdict":"pending"}
+        ]});
+        let blocked = fmt_run_summary("wfr-1", "blocked", &stalled, "");
+        assert!(blocked.contains("Сборка приостановлена"));
+        assert!(blocked.contains("w2 [worker] blocked"));
         let empty = fmt_run_summary("wfr-2", "pending", &serde_json::json!({}), "");
         assert!(empty.contains("(no steps yet)"));
     }

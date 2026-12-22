@@ -410,6 +410,29 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(task) = row else { return Ok(()) };
+        // A monitor can take minutes to answer. Discard its snapshot if the
+        // worker resumed in the meantime, even if it is idle again by now.
+        // Check under the same write lock as the cancellation request.
+        let resumed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM workflow_steps s JOIN attempts a ON a.task_id=? \
+             JOIN task_events e ON e.attempt_id=a.id WHERE s.id=? AND a.status='running' \
+             AND e.type IN ('tool','stdout','result') \
+             AND julianday(e.created_at) >= julianday(s.last_monitored_at))",
+        )
+        .bind(&task)
+        .bind(&step.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if resumed {
+            sqlx::query("UPDATE workflow_steps SET monitor_task_id=NULL WHERE id=? AND monitor_task_id=?")
+                .bind(&step.id)
+                .bind(monitor)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            tracing::info!(step = %step.step_id, %monitor, "discarded stale monitor verdict after worker activity");
+            return Ok(());
+        }
         sqlx::query("UPDATE attempts SET cancel_requested=1 WHERE task_id=? AND status='running'")
             .bind(task)
             .execute(&mut *tx)

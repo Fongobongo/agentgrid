@@ -1386,7 +1386,17 @@ async fn front_monitor_does_not_delay_completed_worker() {
     check_monitor("worker_finished").await;
 }
 
+#[tokio::test]
+async fn front_monitor_ignores_stale_abort_and_retry_after_worker_activity() {
+    check_monitor_activity("ABORT: invalid goal", true).await;
+    check_monitor_activity("RETRY: corrected goal", true).await;
+}
+
 async fn check_monitor(reply: &str) {
+    check_monitor_activity(reply, false).await;
+}
+
+async fn check_monitor_activity(reply: &str, resumed: bool) {
     let s = temp_store().await;
     let steps = vec![step("w", &[], WorkflowRole::Worker)];
     let tpl = s
@@ -1462,6 +1472,20 @@ async fn check_monitor(reply: &str) {
     let monitor_attempt = s.try_assign("n1").await.unwrap().unwrap();
     assert_eq!(monitor_attempt.task_id, monitor_task);
     s.ack_attempt(&monitor_attempt.attempt_id).await.unwrap();
+    if resumed {
+        s.ingest_events(
+            &worker.attempt_id,
+            &IngestEventsRequest {
+                events: vec![IncomingEvent {
+                    sequence: 1,
+                    r#type: agentgrid_common::EventType::Tool,
+                    payload: serde_json::json!({"name":"bash","error":false}),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    }
     s.ingest_events(
         &monitor_attempt.attempt_id,
         &IngestEventsRequest {
@@ -1495,6 +1519,12 @@ async fn check_monitor(reply: &str) {
     s.tick_workflow_run(&run.id).await.unwrap();
     let steps = s.get_workflow_run_steps(&run.id).await.unwrap();
     assert!(steps[0].monitor_task_id.is_none(), "monitor claim released");
+    if resumed {
+        assert_eq!(steps[0].status, WorkflowStepStatus::Running);
+        assert_eq!(steps[0].attempts, 0);
+        assert!(!s.attempt_cancel_requested(&worker.attempt_id).await.unwrap());
+        return;
+    }
     if reply.starts_with("ABORT") || reply.starts_with("RETRY") {
         assert!(s
             .attempt_cancel_requested(&worker.attempt_id)
