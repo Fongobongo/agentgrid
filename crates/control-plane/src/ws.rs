@@ -121,6 +121,28 @@ impl WsRegistry {
         }
     }
 
+    /// One-shot jobs have no pull fallback. During startup a node can be
+    /// online in SQLite before its WebSocket has registered. Retry only
+    /// while the message has not been queued, never after acceptance.
+    pub(crate) async fn enqueue_job(&self, node_id: &str, msg: &NodeWsMsg) -> bool {
+        let Ok(text) = serde_json::to_string(msg) else {
+            return false;
+        };
+        let frame = Message::Text(text.into());
+        for attempt in 0..=20 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            let conns = self.conns.lock().await;
+            if let Some(conn) = conns.get(node_id) {
+                if conn.tx.try_send(frame.clone()).is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Push the current sealed adapter env to every connected node that can
     /// read it.
     ///
@@ -618,5 +640,27 @@ pub async fn push_cancel_for_task(state: &AppState, task_id: &str) {
             .ws_registry
             .send(&node_id, &NodeWsMsg::Cancel { attempt_id })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_shot_job_waits_for_node_registration_and_enqueues_once() {
+        let registry = WsRegistry::new();
+        let (tx, mut rx) = mpsc::channel(2);
+        let msg = NodeWsMsg::HelloOk { server_time: 42 };
+        let (sent, _) = tokio::join!(
+            registry.enqueue_job("node", &msg),
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                registry.register("node", tx, 1, false).await;
+            }
+        );
+        assert!(sent);
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err());
     }
 }

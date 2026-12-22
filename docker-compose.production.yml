@@ -89,6 +89,7 @@ services:
     stop_grace_period: 90s
     environment:
       AG_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME}
+      HF_HOME: ${AG_ROOT}/node1/stt/huggingface
       AGENTGRID_SANDBOX: docker
       AGENTGRID_SANDBOX_IMAGE: ${AG_RUNTIME_IMAGE:-agentgrid-agent-runtime:local}
       TMPDIR: ${AG_STATE}/tmp

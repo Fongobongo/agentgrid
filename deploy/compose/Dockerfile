@@ -22,6 +22,12 @@ COPY gateway-bridge.py /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/gateway-bridge.py", "listen"]
 
 FROM base AS node
+USER root
+# Local speech models use a virtualenv and the complete Python standard library.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-venv libgomp1 libsndfile1 \
+    && rm -rf /var/lib/apt/lists/*
+USER agentgrid
 COPY bin/agentgrid-node-daemon bin/adapter-* bin/docker opencode /usr/local/bin/
 COPY node-entrypoint /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/node-entrypoint"]

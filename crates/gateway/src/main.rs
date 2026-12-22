@@ -1025,8 +1025,7 @@ impl ControlPlane {
         // Assembly runs outlive single tasks (architect → workers → merge);
         // the dispatch spawn owns this wait, not the bot loop.
         let started = tokio::time::Instant::now();
-        let mut announced_steps = std::collections::HashSet::new();
-        let mut notified = false;
+        let mut last_update = started;
         let mut failures = 0;
         loop {
             let (status, proj) = match self.run_snapshot(run_id).await {
@@ -1043,48 +1042,21 @@ impl ControlPlane {
             };
             failures = 0;
             let st = status.as_str();
-            if let Some((client, url, chat_id)) = progress {
-                announce_steps(
-                    client,
-                    url,
-                    *chat_id,
-                    run_id,
-                    &proj,
-                    &mut announced_steps,
-                    false,
-                )
-                .await;
-            }
             if matches!(
                 st,
                 "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready"
             ) {
-                let mut proj = proj;
-                if let Some(steps) = proj.get_mut("steps").and_then(|v| v.as_array_mut()) {
-                    for step in steps {
-                        if step
-                            .get("step_id")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|id| announced_steps.contains(id))
-                        {
-                            step["announced"] = true.into();
-                        }
-                    }
-                }
                 return Ok(fmt_run_summary(run_id, st, &proj, &self.base));
             }
-            // The chat wait is independent of task and workflow deadlines.
-            // Send a single progress notice and keep polling for the final verdict.
-            let elapsed = started.elapsed();
-            if elapsed >= ASSEMBLY_WAIT_LIMIT {
+            if started.elapsed() >= ASSEMBLY_WAIT_LIMIT {
                 return Ok(format!("Завершено ожидание в чате. Статус сборки — {st}. Проверьте /show {run_id}"));
             }
-            if !notified && elapsed >= ASSEMBLY_PROGRESS_AFTER {
-                if let Some((client, url, chat_id)) = progress {
-                    let text = format!("Сборка продолжается. Статус можно проверить командой /show {run_id}");
+            if let Some((client, url, chat_id)) = progress {
+                if last_update.elapsed() >= ASSEMBLY_PROGRESS_AFTER {
+                    let text = assembly_progress(run_id, &proj, started.elapsed());
                     send_telegram_text(client, url, *chat_id, &text, None).await;
+                    last_update = tokio::time::Instant::now();
                 }
-                notified = true;
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
@@ -2061,6 +2033,7 @@ impl ControlPlane {
     ) -> Result<String> {
         let v: serde_json::Value = self
             .post("/v1/stt/transcribe")
+            .timeout(Duration::from_secs(190))
             .json(&serde_json::json!({
                 "chat_id": chat_id,
                 "audio_b64": audio_b64,
@@ -3683,7 +3656,7 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
         if let Some(error) = s["error_code"].as_str() {
             out.push_str(&format!("  ⚠ {error}\n"));
         }
-        if s["announced"] == true && !matches!(role, "worker" | "collector" | "verifier") {
+        if role != "collector" {
             continue;
         }
         if let Some(result) = s
@@ -3691,7 +3664,7 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
             .and_then(|v| v.as_str())
             .filter(|v| !v.trim().is_empty())
         {
-            let limit = if role == "collector" { 650 } else { 240 };
+            let limit = 320;
             let mut short: String = result.chars().take(limit).collect();
             if result.len() > short.len() {
                 short.push('…');
@@ -4098,44 +4071,47 @@ impl Telegram {
     }
 }
 
-async fn announce_steps(
-    client: &reqwest::Client,
-    url: &str,
-    chat_id: i64,
-    run_id: &str,
-    projection: &serde_json::Value,
-    announced_steps: &mut std::collections::HashSet<String>,
-    skip_existing: bool,
-) {
-    let Some(steps) = projection["steps"].as_array() else {
-        return;
-    };
+// Keep model prompts, plans and intermediate results in the control plane.
+fn assembly_progress(run_id: &str, projection: &serde_json::Value, elapsed: Duration) -> String {
+    let steps = projection["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut done = 0;
+    let mut active = Vec::new();
+    let mut waiting = 0;
+    let mut stopped = 0;
     for step in steps {
-        let result = step
-            .get("result")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty());
-        let verdict = step.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-        if result.is_none() && verdict != "failed" {
-            continue;
-        }
-        let step_id = step.get("step_id").and_then(|v| v.as_str()).unwrap_or("?");
-        if !announced_steps.insert(step_id.to_string()) {
-            continue;
-        }
-        let role = step.get("role").and_then(|v| v.as_str()).unwrap_or("agent");
-        let body = result.map(str::to_string).unwrap_or_else(|| {
-            let error = step
-                .get("error_code")
-                .and_then(|v| v.as_str())
-                .unwrap_or("unknown error");
-            format!("Шаг завершился с ошибкой: {error}")
-        });
-        let message = format!("assembly {run_id} · {step_id} [{role}]\n{body}");
-        if !skip_existing {
-            send_telegram_text(client, url, chat_id, &message, None).await;
+        match step["status"].as_str().or_else(|| step["verdict"].as_str()) {
+            Some("succeeded" | "skipped") => done += 1,
+            Some("running") => {
+                let id = step["step_id"].as_str().unwrap_or("?");
+                let label = match id {
+                    "front" => "уточнение задачи",
+                    "arch" => "составление плана",
+                    "collect" => "объединение изменений",
+                    _ if step["role"] == "verifier" => "проверка изменений",
+                    _ => "выполнение задачи",
+                };
+                active.push(format!("{label} ({})", id.chars().take(32).collect::<String>()));
+            }
+            Some("blocked" | "failed" | "cancelled") => stopped += 1,
+            _ => waiting += 1,
         }
     }
+    let mut text = format!(
+        "Сборка продолжается · {} мин\nЗавершено {done} из {} шагов · в очереди {waiting}",
+        elapsed.as_secs() / 60, steps.len()
+    );
+    if !active.is_empty() {
+        let count = active.len().min(3);
+        text.push_str(&format!("\nСейчас — {}", active[..count].join(", ")));
+        if count < active.len() {
+            text.push_str(&format!(" и ещё {}", active.len() - count));
+        }
+    }
+    if stopped > 0 {
+        text.push_str(&format!("\nОстановлено шагов — {stopped}"));
+    }
+    text.push_str(&format!("\n/show {run_id}"));
+    text
 }
 
 #[derive(serde::Deserialize)]
@@ -4173,8 +4149,7 @@ impl Telegram {
     async fn deliver_series_reports(
         &self,
         ctl: &ControlPlane,
-        progress: &mut HashMap<String, std::collections::HashSet<String>>,
-        startup: bool,
+        progress: &mut HashMap<String, (tokio::time::Instant, tokio::time::Instant)>,
     ) -> Result<()> {
         let SeriesUpdates { reports, active } = ctl
             .get("/v1/assembly-series/reports")
@@ -4226,23 +4201,17 @@ impl Telegram {
             {
                 continue;
             }
-            let response = ctl
-                .get(&format!("/v1/workflow-runs/{}/projection", enc(&run)))
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<serde_json::Value>()
-                .await?;
-            announce_steps(
-                &ctl.client,
-                &self.url("sendMessage"),
-                chat,
-                &run,
-                &response,
-                progress.entry(run.clone()).or_default(),
-                startup,
-            )
-            .await;
+            let now = tokio::time::Instant::now();
+            let (started, last) = progress.entry(run.clone()).or_insert((now, now));
+            if last.elapsed() < ASSEMBLY_PROGRESS_AFTER {
+                continue;
+            }
+            let (status, projection) = ctl.run_snapshot(&run).await?;
+            if matches!(status.as_str(), "running" | "pending") {
+                let text = assembly_progress(&run, &projection, started.elapsed());
+                send_telegram_text(&ctl.client, &self.url("sendMessage"), chat, &text, None).await;
+            }
+            *last = now;
         }
         Ok(())
     }
@@ -4262,14 +4231,13 @@ impl ChatProvider for Telegram {
             let report_ctl = ctl.clone();
             tokio::spawn(async move {
                 let mut progress = HashMap::new();
-                let mut startup = true;
                 loop {
                     if reports.state.config().enabled {
                         match reports
-                            .deliver_series_reports(&report_ctl, &mut progress, startup)
+                            .deliver_series_reports(&report_ctl, &mut progress)
                             .await
                         {
-                            Ok(()) => startup = false,
+                            Ok(()) => {},
                             Err(e) => {
                                 tracing::debug!("pending series reports: {}", reports.scrub(&e))
                             }
@@ -4437,8 +4405,8 @@ impl ChatProvider for Telegram {
                                         match ctl.transcribe_voice(chat_id, b64, name).await {
                                             Ok(t) => text = t,
                                             Err(e) => {
-                                                let err = format!("transcription failed: {e}");
-                                                tracing::warn!("tg {chat_id}: {err}");
+                                                tracing::warn!("tg {chat_id}: transcription failed: {e}");
+                                                let err = "Не удалось распознать голосовое сообщение. Повторите попытку или отправьте текст.";
                                                 let _ = client
                                                     .post(tg.url("sendMessage"))
                                                     .json(&serde_json::json!({"chat_id": chat_id, "text": err}))
@@ -4449,9 +4417,8 @@ impl ChatProvider for Telegram {
                                         }
                                     }
                                     Err(e) => {
-                                        let err =
-                                            format!("voice download failed: {}", tg.scrub(&e));
-                                        tracing::warn!("tg {chat_id}: {err}");
+                                        tracing::warn!("tg {chat_id}: voice download failed: {}", tg.scrub(&e));
+                                        let err = "Не удалось скачать голосовое сообщение. Попробуйте отправить его ещё раз.";
                                         let _ = client
                                             .post(tg.url("sendMessage"))
                                             .json(&serde_json::json!({"chat_id": chat_id, "text": err}))
@@ -5203,6 +5170,24 @@ mod tests {
         proj["steps"][1]["publication"]["status"] = "pushed".into();
         let pushed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag");
         assert!(pushed.contains("https://github.com/a/b/commit/abc"));
+    }
+
+    #[test]
+    fn progress_and_final_summary_hide_agent_instructions() {
+        let proj = serde_json::json!({"steps":[
+            {"step_id":"front","status":"succeeded","result":"private brief".repeat(500)},
+            {"step_id":"arch","status":"succeeded","result":"private yaml".repeat(900)},
+            {"step_id":"w1","role":"worker","status":"running","prompt":"private prompt"},
+            {"step_id":"verify","role":"verifier","status":"pending"}
+        ]});
+        let text = assembly_progress("wfr-test", &proj, Duration::from_secs(1800));
+        assert!(text.contains("30 мин"));
+        assert!(text.contains("Завершено 2 из 4"));
+        assert!(text.contains("в очереди 1"));
+        assert!(text.contains("выполнение задачи (w1)"));
+        assert!(text.contains("/show wfr-test"));
+        assert!(!text.contains("private"));
+        assert!(!fmt_run_summary("wfr-test", "succeeded", &proj, "").contains("private"));
     }
 
     #[test]

@@ -253,16 +253,19 @@ pub async fn setup_model(
     let (_, preferred) = state.store.stt_selection().await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let node = target_node(&state, &preferred).await?;
     let job_id = Uuid::new_v4().to_string();
-    state
+    if !state
         .ws_registry
-        .send(
+        .enqueue_job(
             &node,
             &NodeWsMsg::SttSetup {
                 job_id: job_id.clone(),
                 model: spec.clone(),
             },
         )
-        .await;
+        .await
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     Ok(Json(serde_json::json!({"job_id": job_id, "node_id": node, "model": spec.name})))
 }
 
@@ -281,9 +284,9 @@ pub async fn transcribe(
     let job_id = Uuid::new_v4().to_string();
     let (tx, rx) = tokio::sync::oneshot::channel();
     state.stt_jobs.lock().await.insert(job_id.clone(), tx);
-    state
+    if !state
         .ws_registry
-        .send(
+        .enqueue_job(
             &node,
             &NodeWsMsg::SttTranscribe {
                 job_id: job_id.clone(),
@@ -292,12 +295,16 @@ pub async fn transcribe(
                 filename: req.filename.unwrap_or_else(|| "voice.ogg".into()),
             },
         )
-        .await;
-    let result = tokio::time::timeout(Duration::from_secs(180), rx)
         .await
+    {
+        state.stt_jobs.lock().await.remove(&job_id);
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let response = tokio::time::timeout(Duration::from_secs(180), rx).await;
+    state.stt_jobs.lock().await.remove(&job_id);
+    let result = response
         .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    state.stt_jobs.lock().await.remove(&job_id);
     match result {
         Ok(text) => Ok(Json(serde_json::json!({"text": text}))),
         Err(e) => {

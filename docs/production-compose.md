@@ -60,6 +60,17 @@ the file again. Applying the preview replaces the three selections and the
 listed chains. Other chains remain unchanged. The UI writes in separate API
 calls, so review any partially applied import after an error.
 
+For voice messages, choose a speech model and run `/stt setup` in an approved
+chat. The node image includes Python and venv support. Node virtual environments
+and downloaded weights under `node1/stt` stay outside portable backups. Repeat
+setup after migration. The first transcription may download model weights.
+For an offline migration, also transfer the trusted Hugging Face model cache
+to `node1/stt/huggingface` on the destination.
+
+During an assembly the gateway sends a short progress report every 30 minutes.
+Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate
+agent instructions and plans remain available in the control plane.
+
 ## Back up and move a server
 
 ```bash
