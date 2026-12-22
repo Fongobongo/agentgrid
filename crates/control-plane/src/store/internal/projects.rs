@@ -8,6 +8,38 @@ use anyhow::Result;
 use super::Store;
 
 impl Store {
+    pub async fn project_plans(
+        &self,
+        repository: &str,
+    ) -> Result<Option<agentgrid_common::plans::ProjectPlans>> {
+        let row: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id || ':' || plan_version, plan_manual, plan_scan FROM repositories WHERE name=?")
+            .bind(repository).fetch_optional(&self.pool).await?;
+        row.map(|(revision, manual, scan)| {
+            Ok(agentgrid_common::plans::ProjectPlans {
+                revision,
+                manual: serde_json::from_str(&manual)?,
+                scan: scan.map(|s| serde_json::from_str(&s)).transpose()?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn update_project_plans(
+        &self,
+        repository: &str,
+        plans: &agentgrid_common::plans::ProjectPlans,
+    ) -> Result<bool> {
+        // Compare both repository identity and version. A late scan cannot
+        // overwrite a manual edit, a newer report or a recreated project.
+        let scan = plans.scan.as_ref().map(serde_json::to_string).transpose()?;
+        let manual = serde_json::to_string(&plans.manual)?;
+        Ok(self.write_one(sqlx::query("UPDATE repositories SET plan_manual=?, plan_scan=?, plan_version=plan_version+1
+            WHERE name=? AND (id || ':' || plan_version)=? AND (? IS NULL OR plan_manual=?)")
+            .bind(&manual).bind(&scan).bind(repository).bind(&plans.revision).bind(&scan).bind(&manual))
+            .await?.rows_affected()==1)
+    }
+
     pub async fn project_push_mode(&self, repository: &str) -> Result<Option<String>> {
         Ok(
             sqlx::query_scalar("SELECT push_mode FROM repositories WHERE name=?")

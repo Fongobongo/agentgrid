@@ -1802,3 +1802,53 @@ async fn assembly_series_recovers_across_restarts_without_replaying_a_push() {
     store.pool().close().await;
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn project_plans_isolate_repositories_and_reject_late_scan() {
+    use agentgrid_common::plans::{valid_paths, PlanScan};
+    for bad in ["../other.md", "/plan", "x/.git/config", "dir\\file", "x\ny"] {
+        assert!(!valid_paths(&[bad.to_owned()]));
+    }
+    let path = std::env::temp_dir().join(format!("ag-plan-{}.db", Uuid::new_v4()));
+    let path = path.to_str().unwrap();
+    let store = Store::open(path).await.unwrap();
+    for name in ["one", "two"] {
+        store
+            .create_repository(&agentgrid_common::CreateRepositoryRequest {
+                name: name.into(),
+                git_url: format!("https://github.com/acme/{name}.git"),
+                default_branch: "trunk".into(),
+                validation_command: None,
+                requirements: None,
+            })
+            .await
+            .unwrap();
+    }
+    let mut plans = store.project_plans("one").await.unwrap().unwrap();
+    let mut old = plans.clone();
+    plans.manual = vec!["work/next.md".into()];
+    assert!(store.update_project_plans("one", &plans).await.unwrap());
+    old.scan = Some(PlanScan::default());
+    assert!(!store.update_project_plans("one", &old).await.unwrap());
+    let mut updated = store.project_plans("one").await.unwrap().unwrap();
+    updated.scan = Some(PlanScan {
+        missing: updated.manual.clone(),
+        paths: vec!["renamed.md".into()],
+        truncated: false,
+    });
+    assert!(store.update_project_plans("one", &updated).await.unwrap());
+    store.pool().close().await;
+    let store = Store::open(path).await.unwrap();
+    let saved = store.project_plans("one").await.unwrap().unwrap();
+    assert_eq!(saved.manual, plans.manual);
+    assert_eq!(saved.scan, updated.scan);
+    assert!(store
+        .project_plans("two")
+        .await
+        .unwrap()
+        .unwrap()
+        .manual
+        .is_empty());
+    store.pool().close().await;
+    std::fs::remove_file(path).unwrap();
+}

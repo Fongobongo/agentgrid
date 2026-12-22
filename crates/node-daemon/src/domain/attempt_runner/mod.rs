@@ -34,6 +34,7 @@ use crate::validation::run_validation;
 mod helpers;
 mod output;
 mod phase;
+mod plans;
 mod run;
 
 #[cfg(test)]

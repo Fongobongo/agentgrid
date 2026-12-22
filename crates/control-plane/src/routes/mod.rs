@@ -175,6 +175,10 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::post(projects::new_project),
         )
         .route(
+            "/v1/projects/{repository}/plans",
+            axum::routing::get(projects::get_plans).put(projects::set_plans),
+        )
+        .route(
             "/v1/projects/{repository}/push-mode",
             axum::routing::get(projects::get_push_mode).put(projects::set_push_mode),
         )

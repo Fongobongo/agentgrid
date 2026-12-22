@@ -89,3 +89,17 @@ describe('project push mode', () => {
     await expect(projectPushMode('demo')).rejects.toThrow('Unknown project push mode');
   });
 });
+
+describe('project plan selection', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('clears stale discoveries when saving a new selection', async () => {
+    const { projectPlans } = await import('./api');
+    const data = {revision:'id:1', manual:[], scan:{paths:['old.md'], missing:[], truncated:false}};
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(data)).mockResolvedValueOnce(Response.json(data));
+    vi.stubGlobal('fetch', fetch);
+    const saved = await projectPlans('my repo');
+    await projectPlans('my repo', {...saved, manual:['release/now.md', 'future.txt']});
+    expect(fetch).toHaveBeenLastCalledWith('/v1/projects/my%20repo/plans',
+      expect.objectContaining({method:'PUT',body:JSON.stringify({revision:'id:1',manual:['release/now.md','future.txt'],scan:null})}));
+  });
+});

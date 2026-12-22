@@ -19,6 +19,56 @@ use std::collections::BTreeMap;
 
 use crate::{auth::AuthedUser, AppState};
 
+use agentgrid_common::plans::{valid_paths, ProjectPlans};
+
+pub async fn get_plans(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+) -> Result<Json<ProjectPlans>, StatusCode> {
+    admin(&auth)?;
+    state
+        .store
+        .project_plans(&repository)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn set_plans(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+    Json(plans): Json<ProjectPlans>,
+) -> Result<Json<ProjectPlans>, StatusCode> {
+    admin(&auth)?;
+    if !valid_paths(&plans.manual)
+        || plans.scan.as_ref().is_some_and(|s| {
+            !valid_paths(&s.paths)
+                || !valid_paths(&s.missing)
+                || s.missing
+                    .iter()
+                    .any(|p| !plans.manual.contains(p) || s.paths.contains(p))
+                || plans
+                    .manual
+                    .iter()
+                    .any(|p| !s.paths.contains(p) && !s.missing.contains(p))
+        })
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !state
+        .store
+        .update_project_plans(&repository, &plans)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    get_plans(State(state), Extension(auth), Path(repository)).await
+}
+
 pub async fn get_push_mode(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthedUser>,

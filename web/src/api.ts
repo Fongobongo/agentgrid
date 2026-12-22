@@ -2023,3 +2023,16 @@ export async function projectPushMode(repo: string, mode?: PushMode): Promise<Pu
   }
   return value;
 }
+
+export interface ProjectPlans {
+  revision: string;
+  manual: string[];
+  scan: { paths: string[]; missing: string[]; truncated: boolean } | null;
+}
+
+export async function projectPlans(repo: string, update?: Pick<ProjectPlans, "revision" | "manual">): Promise<ProjectPlans> {
+  const path = `/v1/projects/${encodeURIComponent(repo)}/plans`;
+  const response = await reqOk(await req(update ? "PUT" : "GET", path,
+    update && { revision: update.revision, manual: update.manual, scan: null }));
+  return response.json();
+}

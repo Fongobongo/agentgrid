@@ -3,6 +3,7 @@ pub mod compress;
 #[path = "internal/contracts.rs"]
 pub mod contracts;
 pub mod deploy_env;
+pub mod plans;
 pub mod policy;
 pub mod runtime_config;
 #[path = "internal/seal.rs"]

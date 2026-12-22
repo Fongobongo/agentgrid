@@ -12,10 +12,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-def replay(binary, mode, retry=False, status=False):
+def replay(binary, mode, retry=False, status=False, missing=False):
     text = "Делай всё по очереди с комитетами и пушами"
     if status:
-        text = "Что из пунктов плана можешь сделать дальше?"
+        text = "Что дальше?"
+    manual = ["old/name.md"] if missing else []
+    scan = {"paths": ["strategy/sprint.md", "release/NEXT.txt"], "missing": manual, "truncated": False}
+    reports = []
     warning = ("Коммит и пуш сейчас невозможны: git-директория только на чтение "
                "и remote не настроен, правки останутся uncommitted.")
     history, tasks, assemblies = [], [], []
@@ -76,6 +79,11 @@ def replay(binary, mode, retry=False, status=False):
                 response = {"items": []}
             elif path.endswith("/models"):
                 response = {"effective": {}}
+            elif path.endswith("/projects/demo/plans"):
+                response = {"revision": "repo:1", "manual": manual, "scan": None}
+                if self.command == "PUT":
+                    reports.append(json.loads(data))
+                    response.update(scan=scan)
             elif path.endswith("/push-mode"):
                 response = mode
             elif path.endswith("/tasks"):
@@ -85,12 +93,16 @@ def replay(binary, mode, retry=False, status=False):
                 response = {"status": "succeeded"}
             elif path.endswith("/events"):
                 result = ("Не могу создать /agentgrid-git/index.lock. Read-only file system."
-                          if len(tasks) == 1 else 'SUFFICIENT: {"items":["first","second"]}')
-                if status:
-                    result = ("docs/PLAN.md §1.1 — проверить откат при ошибке" if len(tasks) == 1
-                              else "ANSWER: Можно проверить откат при ошибке. " + warning)
-                response = [{"ingest_id": 1, "attempt_id": "a", "type": "result",
-                             "payload": {"text": result}}]
+                          if len(tasks) == 2 else 'SUFFICIENT: {"items":["first","second"]}')
+                response = []
+                if len(tasks) == 1:
+                    result = "strategy/sprint.md §1.1 — проверить откат при ошибке"
+                    response.append({"ingest_id": 1, "attempt_id": "a", "type": "status",
+                                     "payload": {"kind": "project_plans", "scan": scan}})
+                elif status:
+                    result = "ANSWER: Можно проверить откат при ошибке. " + warning
+                response.append({"ingest_id": 2, "attempt_id": "a", "type": "result",
+                                 "payload": {"text": result}})
             elif path.endswith("/assembly"):
                 assemblies.append(json.loads(data))
                 response = {"id": f"run-{len(assemblies)}"}
@@ -113,6 +125,7 @@ def replay(binary, mode, retry=False, status=False):
                     raise
 
         do_POST = do_GET
+        do_PUT = do_GET
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server, tempfile.TemporaryDirectory() as home:
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -126,8 +139,17 @@ def replay(binary, mode, retry=False, status=False):
         try:
             assert done.wait(10), (len(tasks), len(assemblies), len(history))
             assert history[0] == {"role": "user", "content": text}
-            assert len(tasks) == 2 and all(t["fallback_role"] == "front" for t in tasks)
-            assert all("docs/PLAN.md" in t["prompt"] for t in tasks)
+            assert reports == [{"revision": "repo:1", "manual": manual, "scan": scan}]
+            assert all(t["fallback_role"] == "front" for t in tasks)
+            assert "docs/PLAN.md" not in tasks[0]["prompt"]
+            if missing:
+                assert not series and not assemblies and len(tasks) == 1
+                assert "old/name.md" in tasks[0]["prompt"]
+                assert all(path in history[1]["content"] for path in manual + scan["paths"])
+                print("missing manual plan OK")
+                return
+            assert len(tasks) == (2 if status else 3)
+            assert all(path in tasks[1]["prompt"] for path in scan["paths"])
             assert all("uncommitted" not in t["prompt"] for t in tasks)
             if status:
                 assert not series and not assemblies
@@ -154,7 +176,7 @@ def replay(binary, mode, retry=False, status=False):
                 count = 2 if retry else 1
                 assert deliveries == [42] * count
                 assert acknowledgements == [("/v1/assembly-series/reports/run-1/ack", count)]
-                assert len(series) == len(history) == 1 and len(tasks) == 2
+                assert len(series) == len(history) == 1 and len(tasks) == 3
             else:
                 assert not series and len(assemblies) == 1
                 assert history[1]["role"] == "assistant" and "index.lock" not in history[1]["content"]
@@ -171,6 +193,7 @@ def replay(binary, mode, retry=False, status=False):
 if __name__ == "__main__":
     gateway = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(
         os.getenv("CARGO_TARGET_DIR", "target")) / "debug" / "agentgrid-gateway"
+    replay(gateway, "default", missing=True)
     replay(gateway, "default", status=True)
     for case in [("default", False), ("default", True), ("branch", False), ("off", False)]:
         replay(gateway, *case)

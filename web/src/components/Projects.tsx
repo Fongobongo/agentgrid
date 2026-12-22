@@ -10,6 +10,7 @@ import {
   saveProjectPrompt,
 } from "../api";
 import PushSettings from "./PushSettings";
+import PlanSettings from "./PlanSettings";
 import { ErrorBox, Loading } from "./util";
 
 /** A project is a registered repository with its own non-secret environment.
@@ -168,6 +169,7 @@ export default function Projects() {
           <div style={{ flex: 1, minWidth: 320 }}>
             <h3>{selected || "Select a project"}</h3>
             {project && <PushSettings key={project.id} repo={project} disabled={busy} />}
+            {project && <PlanSettings key={`plans-${project.id}`} repo={project.name} disabled={busy} />}
             <button type="button" disabled={busy || !selected} onClick={remove}>
               Delete project
             </button>

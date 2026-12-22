@@ -83,7 +83,7 @@ pub async fn run_attempt(cfg: Config, client: Client, assignment: Assignment) ->
     run_attempt_inner(cfg, client, assignment).await
 }
 
-async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) -> Result<()> {
+async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignment) -> Result<()> {
     /// Reclaim the worktree + branch on an early exit AFTER prepare_workspace
     /// but BEFORE the normal finalize path (ack-rejected / adapter-missing).
     /// Without this those paths leaked the worktree dir/gitlink to the 24 h
@@ -218,6 +218,17 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
         tracing::info!(attempt_id = %assignment.attempt_id, count = pending.len(), "requeueing undelivered outbox events");
     }
 
+    let plan_scan = if assignment.read_only
+        && ws.is_git
+        && assignment
+            .prompt
+            .contains(agentgrid_common::plans::SCAN_PREFIX)
+    {
+        super::plans::prepare(&ws.path, &mut assignment.prompt).await
+    } else {
+        None
+    };
+
     // Agent profile (idea 6): an optional system prompt for this adapter,
     // projected into the worktree as AGENTS.md before the agent runs. Sourced
     // from AGENTGRID_AGENT_PROFILE_<ID> (a path to a .md file, or inline text).
@@ -308,6 +319,13 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
             outbox.clone(),
         );
         sink.requeue(pending).await;
+        if let Some(scan) = &plan_scan {
+            sink.push(
+                agentgrid_common::EventType::Status,
+                json!({"kind":"project_plans","scan":scan}),
+            )
+            .await;
+        }
         // Per-task cost ceilings ride the sink: the ACP select loop kills
         // the session when the accumulated adapter usage passes either one.
         sink.set_budget(assignment.max_tokens, assignment.max_cost_cents);
@@ -825,6 +843,13 @@ async fn run_attempt_inner(cfg: Config, client: Client, assignment: Assignment) 
         outbox.clone(),
     );
     sink.requeue(pending).await;
+    if let Some(scan) = &plan_scan {
+        sink.push(
+            agentgrid_common::EventType::Status,
+            json!({"kind":"project_plans","scan":scan}),
+        )
+        .await;
+    }
     // Per-task cost ceilings ride the sink: the supervisor races the run
     // against a budget poll and kills with `budget_exceeded` on breach.
     sink.set_budget(assignment.max_tokens, assignment.max_cost_cents);

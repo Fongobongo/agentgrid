@@ -213,6 +213,7 @@ const OPERATOR_READ_DENIED: &[&str] = &[
     "/v1/integrations/telegram/client",
     "/v1/integrations/telegram/status",
     "/v1/integrations/telegram/logs",
+    "/v1/projects/{repository}/plans",
     "/v1/assembly-series",
     "/v1/assembly-series/reports",
     // Catalog entries carry provider credentials (write-only) and endpoints.

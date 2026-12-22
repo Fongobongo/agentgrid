@@ -367,6 +367,22 @@ Project chat intake, repository research and planning receive read-only
 assignments. The node discards worktree changes from these stages. Workers
 edit and test files, and the node creates commits outside the agent sandbox.
 
+In project chat, ask “Что дальше?” or “Что осталось?” to check the current
+checkout. The node searches tracked text documents in nested directories by
+name, section headings and checklists. File names matching `*plan*` in any
+letter case, including `ProjectPlanV2.md`, are candidates. Examples include `ROADMAP.md`,
+`plans/release.md`, `TODO` and `strategy/next.txt`. A plan request or an
+ordered publication refreshes the list. Only paths and scan status are kept
+in project settings. Automatic matches are candidates for the agent to read.
+
+In **Projects → Project plans**, enter one repository-relative path per line
+to select specific documents, or save an empty field for automatic discovery.
+Use **Reload** to see the last scan. If a selected file moves, the gateway
+reports missing paths and alternatives and pauses new plan work until the
+selection is corrected. The scanner skips symbolic links, reads up to 256 KiB
+per candidate and 32 MiB per scan, and returns at most 32 paths. The admin
+API is `GET` and `PUT /v1/projects/{repository}/plans`.
+
 For ordered publication, ask “Делай всё по очереди с коммитами и пушами”.
 The gateway requires an explicit `SUFFICIENT` decision with an ordered list of
 goals. In `default` mode the control plane saves the entire list and the first

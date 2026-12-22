@@ -2408,6 +2408,36 @@ paths:
         '200': { description: Updated selection }
         '400': { description: Unknown repository }
         '403': { description: Admin only }
+  /v1/projects/{repository}/plans:
+    parameters:
+      - name: repository
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Read the manual plan selection and latest node scan (admin)
+      responses:
+        '200':
+          description: Project plan settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectPlans' }
+        '404': { description: Unknown project }
+    put:
+      summary: Save a manual selection or record a node scan for the current selection (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectPlans' }
+      responses:
+        '200':
+          description: Updated project plan settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectPlans' }
+        '400': { description: Invalid relative paths or inconsistent scan }
+        '409': { description: Selection or project changed. Reload before saving. }
   /v1/projects/{repository}/push-mode:
     parameters:
       - name: repository
@@ -2744,6 +2774,25 @@ paths:
       summary: Untrust a skill (fail-closed)
 components:
   schemas:
+    ProjectPlans:
+      type: object
+      required: [revision, manual]
+      properties:
+        revision: { type: string, description: Opaque revision from the most recent GET }
+        manual:
+          type: array
+          description: Relative file paths. An empty array restores automatic discovery.
+          maxItems: 32
+          uniqueItems: true
+          items: { type: string, maxLength: 512 }
+        scan:
+          type: [object, "null"]
+          description: Send null to invalidate the previous scan when editing the selection.
+          required: [paths, missing, truncated]
+          properties:
+            paths: { type: array, items: { type: string }, maxItems: 32 }
+            missing: { type: array, items: { type: string }, maxItems: 32 }
+            truncated: { type: boolean }
     Agent:
       type: object
       properties:

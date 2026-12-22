@@ -68,8 +68,8 @@ run test --locked -p agentgrid-gateway progress_notice_only_for_long_nonterminal
 run test --locked -p agentgrid-gateway wait_bound_follows_the_task_timeout_not_a_fixed_five_minutes
 run test --locked -p agentgrid-gateway typing_action_body_and_which_messages_need_it
 echo "== read-only intake and reviewed publication =="
-run test --locked -p agentgrid-control-plane --lib -- front_gate_and_research assembly_publication_targets assembly_series_recovers
-run test --locked -p agentgrid-node-daemon --bin agentgrid-node-daemon -- text_only_attempts reviewed_push_respects
+run test --locked -p agentgrid-control-plane --lib -- front_gate_and_research assembly_publication_targets assembly_series_recovers project_plans_isolate
+run test --locked -p agentgrid-node-daemon --bin agentgrid-node-daemon -- text_only_attempts reviewed_push_respects discover_plans_by_content
 echo "== telegram gateway e2e (typing status + approvals + CP config) =="
 run build --locked -p agentgrid-gateway -p agentgrid-control-plane --bin agentgrid-gateway --bin agentgrid-control-plane
 if command -v cargo >/dev/null 2>&1; then
