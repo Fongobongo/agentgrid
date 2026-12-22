@@ -385,12 +385,26 @@ impl Store {
         Ok(())
     }
 
-    /// Fill a task's model/base URL from the selected worker entry. Explicit
+    /// Fill a task's model/base URL from its role's catalog selection. Explicit
     /// per-task choices always win; this only supplies missing fields. The
     /// provider token is delivered separately through sealed adapter-env rows
     /// when the catalog entry is saved (`routes/internal/model_catalog.rs`).
-    pub async fn apply_worker_default(&self, req: &mut CreateTaskRequest) -> Result<()> {
-        let Some(entry) = self.selected_model("worker").await? else {
+    pub async fn apply_model_default(&self, req: &mut CreateTaskRequest) -> Result<()> {
+        // Assembly intake and planning must never inherit the worker's
+        // provider, even when their own primary selection is missing.
+        let entry = match req.fallback_role.as_deref() {
+            Some(role @ ("front" | "brain")) => {
+                let selection = self.model_catalog_selection().await?;
+                let primary = selection.get(role).or(selection.front_id);
+                if let Some(id) = primary {
+                    self.model_catalog_entry(id).await?.filter(|e| e.enabled && e.probe_status == "ok")
+                } else {
+                    self.next_fallback(role, None, &req.adapter).await?
+                }
+            }
+            _ => self.selected_model("worker").await?,
+        };
+        let Some(entry) = entry else {
             return Ok(());
         };
         self.apply_catalog_entry(&entry, req).await

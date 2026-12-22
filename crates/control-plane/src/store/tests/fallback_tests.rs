@@ -263,3 +263,44 @@ async fn front_fallback_advances_past_provider_qualified_dsh_routes() {
         second
     );
 }
+
+#[tokio::test]
+async fn planning_never_borrows_the_worker_model() {
+    use crate::store::model_catalog::CatalogSelection;
+    let path = std::env::temp_dir().join(format!("ag-model-default-{}.db", uuid::Uuid::new_v4()));
+    let s = Store::open(path.to_str().unwrap()).await.unwrap();
+    let worker = catalog(&s, "worker").await;
+    let front = catalog(&s, "front").await;
+    let brain = catalog(&s, "brain").await;
+    let mut selection = CatalogSelection {
+        front_id: None,
+        brain_id: None,
+        worker_id: Some(worker),
+    };
+    s.set_model_catalog_selection(&selection).await.unwrap();
+    let check = |role: &'static str, expected: Option<&'static str>| {
+        let store = &s;
+        async move {
+            let mut req = CreateTaskRequest::new("plan", "demo", "dsh");
+            req.fallback_role = Some(role.into());
+            let task = store.create_task(&req).await.unwrap();
+            let model = task.adapter_env_overrides.get("AGENTGRID_DSH_MODEL");
+            assert_eq!(model.map(String::as_str), expected);
+        }
+    };
+    check("worker", Some("test/worker")).await;
+    check("front", None).await;
+    check("brain", None).await;
+    s.set_role_fallbacks("front", &[front]).await.unwrap();
+    check("front", Some("test/front")).await;
+    selection.front_id = Some(front);
+    s.set_model_catalog_selection(&selection).await.unwrap();
+    check("brain", Some("test/front")).await;
+    selection.brain_id = Some(brain);
+    s.set_model_catalog_selection(&selection).await.unwrap();
+    check("brain", Some("test/brain")).await;
+    check("front", Some("test/front")).await;
+    check("worker", Some("test/worker")).await;
+    s.pool().close().await;
+    std::fs::remove_file(path).unwrap();
+}

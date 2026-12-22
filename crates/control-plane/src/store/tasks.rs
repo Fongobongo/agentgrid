@@ -168,7 +168,7 @@ impl Store {
 
     pub async fn create_task(&self, req: &CreateTaskRequest) -> Result<TaskView> {
         let mut req = req.clone();
-        self.apply_worker_default(&mut req).await?;
+        self.apply_model_default(&mut req).await?;
         // Stage 20: the specialized role wins over the worker default — its
         // adapter/model/network choice is explicit, not a fallback.
         self.apply_role(&mut req).await?;
@@ -197,7 +197,7 @@ impl Store {
         request_hash: &str,
     ) -> Result<(Option<TaskView>, bool)> {
         let mut req = req.clone();
-        self.apply_worker_default(&mut req).await?;
+        self.apply_model_default(&mut req).await?;
         self.apply_role(&mut req).await?;
         self.resolve_fallback_role(&mut req).await?;
         self.apply_project_environment(&mut req).await?;
