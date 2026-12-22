@@ -369,11 +369,18 @@ edit and test files, and the node creates commits outside the agent sandbox.
 
 For ordered publication, ask “Делай всё по очереди с коммитами и пушами”.
 The gateway requires an explicit `SUFFICIENT` decision with an ordered list of
-goals. In `default` mode it submits one assembly per goal and pins each new
-run to the previous reviewed and published SHA. A failed or unconfirmed push
-stops the sequence. In `branch` and `off` modes one assembly handles the list
-so all steps share the same history. The sequence runs in the gateway process.
-After a restart, check the last run before requesting the remaining items.
+goals. In `default` mode the control plane saves the entire list and the first
+run together in SQLite. Only one series can run per project. Each successful
+review and confirmed push starts the next goal from the published SHA. A failed
+run, missing push confirmation or change of project, branch or push mode stops
+the sequence. In `branch` and `off` modes one assembly handles the list so all
+steps share the same history.
+
+Once registered, a series continues while the gateway is offline and resumes
+after a control plane restart. Redelivery of the same Telegram message returns
+the existing series. The gateway retries pending reports on reconnect. A crash
+between Telegram accepting a report and the gateway acknowledging delivery can
+repeat that report. Queues from older gateway versions cannot be recovered.
 
 Admins can read or set the same mode with `GET` or `PUT /v1/projects/demo/push-mode`.
 The PUT body is a JSON string. API clients opt in with `auto_push: true` and

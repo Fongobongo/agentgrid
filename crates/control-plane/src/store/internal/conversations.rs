@@ -159,13 +159,25 @@ impl Store {
         content: &str,
         task_id: Option<&str>,
     ) -> Result<i64> {
+        let mut tx = self.write_txn().await?;
+        let seq = Self::insert_chat_turn(&mut tx, conversation_id, role, content, task_id).await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+
+    pub(crate) async fn insert_chat_turn(
+        tx: &mut sqlx::SqliteConnection,
+        conversation_id: &str,
+        role: &str,
+        content: &str,
+        task_id: Option<&str>,
+    ) -> Result<i64> {
         let now = now_iso();
         // Hardening P2 item 21: allocate the message sequence atomically inside
         // a single INSERT (subquery + INSERT are one statement in SQLite, so
         // the MAX/INSERT pair cannot interleave across concurrent appends).
         // The UNIQUE(conversation_id, seq) index is the DB-side backstop.
         let id = Uuid::new_v4().to_string();
-        let mut tx = self.write_txn().await?;
         let seq: i64 = sqlx::query_scalar(
             "INSERT INTO conversation_messages (id, conversation_id, seq, role, content, task_id, created_at) \
              VALUES (?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM conversation_messages WHERE conversation_id = ?), ?, ?, ?, ?) \
@@ -180,7 +192,6 @@ impl Store {
         .bind(&now)
         .fetch_one(&mut *tx)
         .await?;
-        tx.commit().await?;
         Ok(seq)
     }
 

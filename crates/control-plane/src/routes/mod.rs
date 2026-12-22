@@ -687,6 +687,18 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::post(workflows::create_assembly_run),
         )
         .route(
+            "/v1/assembly-series",
+            axum::routing::post(workflows::start_series).get(workflows::lookup_series),
+        )
+        .route(
+            "/v1/assembly-series/reports",
+            axum::routing::get(workflows::series_reports),
+        )
+        .route(
+            "/v1/assembly-series/reports/{id}/ack",
+            axum::routing::post(workflows::ack_series_report),
+        )
+        .route(
             "/v1/workflows/{id}/schedules",
             axum::routing::post(workflows::create_workflow_schedule)
                 .get(workflows::list_workflow_schedules),

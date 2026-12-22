@@ -1665,3 +1665,140 @@ async fn front_gate_and_research_cannot_write_validate_or_push_on_redelivery() {
         assert!(!a.github_push && !a.github_create && a.publication.is_none());
     }
 }
+
+#[tokio::test]
+async fn assembly_series_recovers_across_restarts_without_replaying_a_push() {
+    use agentgrid_common::{AssemblyRequest, EventType, IncomingEvent, IngestEventsRequest};
+    let path = std::env::temp_dir().join(format!("ag-series-{}.db", Uuid::new_v4()));
+    let path = path.to_str().unwrap();
+    let store = Store::open(path).await.unwrap();
+    store
+        .create_repository(&agentgrid_common::CreateRepositoryRequest {
+            name: "demo".into(),
+            git_url: "https://github.com/acme/demo.git".into(),
+            default_branch: "trunk".into(),
+            validation_command: None,
+            requirements: None,
+        })
+        .await
+        .unwrap();
+    let cid = store.create_conversation("mock", "demo").await.unwrap().id;
+    store.set_chat_conversation(42, &cid).await.unwrap();
+    let req = AssemblyRequest {
+        repository: Some("demo".into()),
+        auto_push: true,
+        auto_approve_plan: true,
+        post_merge_review: true,
+        ..Default::default()
+    };
+    let goals = ["one".into(), "two".into(), "three".into()];
+    let id = store
+        .start_assembly_series(42, 7, &cid, &goals, req.clone(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .start_assembly_series(42, 7, &cid, &goals, req.clone(), 65536)
+            .await
+            .unwrap(),
+        id
+    );
+    assert!(store
+        .start_assembly_series(42, 8, &cid, &goals, req.clone(), 65536)
+        .await
+        .is_err());
+    let first = store.running_workflow_run_ids().await.unwrap();
+    assert_eq!(first.len(), 1);
+    let run = &first[0];
+    store
+        .register_or_touch_node(&agentgrid_common::PollRequest {
+            node_id: "n1".into(),
+            name: "n1".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 4,
+            protocol_version: None,
+        })
+        .await
+        .unwrap();
+    let sha = "a".repeat(40);
+    for step in ["front", "arch", "worker", "collect", "verify"] {
+        if step == "worker" {
+            store.tick_workflow_run(run).await.unwrap();
+        }
+        store.tick_workflow_run(run).await.unwrap();
+        store.advance_assembly_series().await.unwrap();
+        let a = store.try_assign("n1").await.unwrap().unwrap();
+        store.ack_attempt(&a.attempt_id).await.unwrap();
+        if step == "verify" {
+            store.ingest_events(&a.attempt_id,&IngestEventsRequest{events:vec![IncomingEvent{
+                sequence:1,r#type:EventType::Status,
+                payload:serde_json::json!({"kind":"assembly_publish","status":"pushed","branch":"trunk","sha":sha}),
+            }]}).await.unwrap();
+        }
+        store
+            .complete_attempt(
+                &a.attempt_id,
+                &CompleteAttemptRequest {
+                    exit_code: 0,
+                    commit_sha: Some(sha.clone()),
+                    plan: (step == "arch").then(|| "- id: w1\n  prompt: do work\n".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    store.tick_workflow_run(run).await.unwrap();
+    assert!(store.series_reports().await.unwrap().is_empty());
+    store.pool().close().await;
+    let store = Store::open(path).await.unwrap();
+    let (a, b) = tokio::join!(
+        store.advance_assembly_series(),
+        store.advance_assembly_series()
+    );
+    a.unwrap();
+    b.unwrap();
+    let next = store.running_workflow_run_ids().await.unwrap();
+    assert_eq!(next.len(), 1);
+    let second = store.get_workflow_run(&next[0]).await.unwrap().unwrap();
+    assert_eq!(second.base_commit, Some(sha));
+    assert_eq!(second.context.as_deref(), Some("two"));
+    store.pool().close().await;
+    let store = Store::open(path).await.unwrap();
+    store.advance_assembly_series().await.unwrap();
+    assert_eq!(store.running_workflow_run_ids().await.unwrap(), next);
+    let reports = store.series_reports().await.unwrap();
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["run_id"], run.as_str());
+    store.ack_series_report(run).await.unwrap();
+    store.ack_series_report(run).await.unwrap();
+    assert!(store.series_reports().await.unwrap().is_empty());
+    // Success with no verified push must stop rather than launch item three.
+    sqlx::query("UPDATE workflow_runs SET status='succeeded' WHERE id=?")
+        .bind(&second.id)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    store.advance_assembly_series().await.unwrap();
+    assert!(store.running_workflow_run_ids().await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .list_conversation_messages(&cid, 0, 100)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(store.series_reports().await.unwrap().len(), 1);
+    assert_eq!(
+        store
+            .start_assembly_series(42, 7, &cid, &goals, req, 65536)
+            .await
+            .unwrap(),
+        id
+    );
+    assert!(store.running_workflow_run_ids().await.unwrap().is_empty());
+    store.pool().close().await;
+    std::fs::remove_file(path).unwrap();
+}

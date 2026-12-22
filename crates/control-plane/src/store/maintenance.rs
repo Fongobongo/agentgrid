@@ -274,6 +274,9 @@ impl Store {
                         tracing::warn!("workflow tick for run {id} failed: {e}");
                     }
                 }
+                if let Err(e) = store.advance_assembly_series().await {
+                    tracing::warn!("assembly series tick failed: {e}");
+                }
                 tokio::time::sleep(Duration::from_secs(secs)).await;
             }
         });

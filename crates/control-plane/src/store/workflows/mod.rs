@@ -71,5 +71,6 @@ mod misc;
 mod query;
 mod runs;
 mod schedules;
+mod series;
 mod steps;
 mod templates;

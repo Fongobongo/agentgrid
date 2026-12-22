@@ -26,6 +26,18 @@ impl Store {
         steps: &[WorkflowStep],
         budget: &Option<WorkflowBudget>,
     ) -> Result<WorkflowTemplate> {
+        let mut tx = self.write_txn().await?;
+        let template = Self::insert_template(&mut tx, name, steps, budget).await?;
+        tx.commit().await?;
+        Ok(template)
+    }
+
+    pub(super) async fn insert_template(
+        tx: &mut sqlx::SqliteConnection,
+        name: &str,
+        steps: &[WorkflowStep],
+        budget: &Option<WorkflowBudget>,
+    ) -> Result<WorkflowTemplate> {
         crate::workflow::validate_workflow_dag(steps)
             .map_err(|e| anyhow::anyhow!("invalid workflow DAG: {e:?}"))?;
         let id = format!("wft-{}", Uuid::new_v4());
@@ -35,17 +47,16 @@ impl Store {
             Some(b) => Some(serde_json::to_string(b)?),
             None => None,
         };
-        self.write_one(
-            sqlx::query(
-                "INSERT INTO workflow_templates (id, name, steps_json, budget_json, created_at) \
+        sqlx::query(
+            "INSERT INTO workflow_templates (id, name, steps_json, budget_json, created_at) \
              VALUES (?, ?, ?, ?, ?)",
-            )
-            .bind(&id)
-            .bind(name)
-            .bind(&steps_json)
-            .bind(&budget_json)
-            .bind(&created_at),
         )
+        .bind(&id)
+        .bind(name)
+        .bind(&steps_json)
+        .bind(&budget_json)
+        .bind(&created_at)
+        .execute(tx)
         .await?;
         Ok(WorkflowTemplate {
             id,

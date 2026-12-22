@@ -1501,6 +1501,35 @@ paths:
         schema: { type: string }
     post:
       summary: Start a workflow run from a definition
+  /v1/assembly-series:
+    get:
+      summary: Look up a series by Telegram message or return null (admin)
+      parameters:
+        - { name: chat_id, in: query, required: true, schema: { type: integer, format: int64 } }
+        - { name: message_id, in: query, required: true, schema: { type: integer, format: int64 } }
+    post:
+      summary: Register an ordered list of goals for reviewed default branch publication (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [chat_id, message_id, conversation_id, goals, request]
+              properties:
+                chat_id: { type: integer, format: int64 }
+                message_id: { type: integer, format: int64 }
+                conversation_id: { type: string }
+                goals: { type: array, items: { type: string }, minItems: 1, uniqueItems: true }
+                request: { type: object, description: Assembly request with auto_push and auto_approve_plan and post_merge_review enabled }
+  /v1/assembly-series/reports:
+    get:
+      summary: List pending Telegram reports and active series runs (admin)
+  /v1/assembly-series/reports/{id}/ack:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string } }
+    post:
+      summary: Acknowledge Telegram delivery by run ID (admin)
   /v1/assembly:
     post:
       summary: One-button assembly — goal in, ephemeral architect template + marked run out (admin)

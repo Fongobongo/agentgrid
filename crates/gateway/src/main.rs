@@ -617,31 +617,6 @@ fn ordered_briefs(body: &str) -> Option<Vec<String>> {
     Some(items)
 }
 
-struct RunOutcome {
-    summary: String,
-    published_sha: Option<String>,
-}
-
-fn confirmed_publication<'a>(status: &str, projection: &'a serde_json::Value) -> Option<&'a str> {
-    if status != "succeeded" {
-        return None;
-    }
-    projection["steps"].as_array()?.iter().find_map(|step| {
-        let publication = &step["publication"];
-        let branch = publication["branch"].as_str()?;
-        let sha = step["commit_sha"].as_str()?;
-        (step["role"] == "verifier"
-            && step["verdict"] == "succeeded"
-            && publication["status"] == "pushed"
-            && !branch.is_empty()
-            && !branch.starts_with("assembly/")
-            && matches!(sha.len(), 40 | 64)
-            && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            && publication["sha"] == sha)
-            .then_some(sha)
-    })
-}
-
 struct TaskAnswer {
     text: String,
     from_result: bool,
@@ -823,7 +798,7 @@ impl ControlPlane {
             .and_then(|x| x.as_str())
             .unwrap_or("?")
             .to_string();
-        Ok(self.await_run_answer(&id, progress).await?.summary)
+        self.await_run_answer(&id, progress).await
     }
     /// Poll a workflow run until terminal (or timeout), returning a compact
     /// step-verdict summary. Mirrors `await_task_answer` for runs.
@@ -831,7 +806,7 @@ impl ControlPlane {
         &self,
         run_id: &str,
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
-    ) -> Result<RunOutcome> {
+    ) -> Result<String> {
         // Assembly runs outlive single tasks (architect → workers → merge);
         // the dispatch spawn owns this wait, not the bot loop.
         let deadline = std::time::Instant::now() + Duration::from_secs(1800);
@@ -857,33 +832,17 @@ impl ControlPlane {
                 .json::<serde_json::Value>()
                 .await
                 .unwrap_or_default();
-            if let (Some((client, url, chat_id)), Some(steps)) =
-                (progress, proj.get("steps").and_then(|v| v.as_array()))
-            {
-                for step in steps {
-                    let result = step
-                        .get("result")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.trim().is_empty());
-                    let verdict = step.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
-                    if result.is_none() && verdict != "failed" {
-                        continue;
-                    }
-                    let step_id = step.get("step_id").and_then(|v| v.as_str()).unwrap_or("?");
-                    if !announced_steps.insert(step_id.to_string()) {
-                        continue;
-                    }
-                    let role = step.get("role").and_then(|v| v.as_str()).unwrap_or("agent");
-                    let body = result.map(str::to_string).unwrap_or_else(|| {
-                        let error = step
-                            .get("error_code")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown error");
-                        format!("Шаг завершился с ошибкой: {error}")
-                    });
-                    let message = format!("assembly {run_id} · {step_id} [{role}]\n{body}");
-                    send_telegram_text(client, url, *chat_id, &message, None).await;
-                }
+            if let Some((client, url, chat_id)) = progress {
+                announce_steps(
+                    client,
+                    url,
+                    *chat_id,
+                    run_id,
+                    &proj,
+                    &mut announced_steps,
+                    false,
+                )
+                .await;
             }
             if matches!(
                 st,
@@ -901,16 +860,10 @@ impl ControlPlane {
                         }
                     }
                 }
-                return Ok(RunOutcome {
-                    published_sha: confirmed_publication(st, &proj).map(str::to_owned),
-                    summary: fmt_run_summary(run_id, st, &proj, &self.base),
-                });
+                return Ok(fmt_run_summary(run_id, st, &proj, &self.base));
             }
             if std::time::Instant::now() > deadline {
-                break Ok(RunOutcome {
-                    published_sha: None,
-                    summary: format!("assembly run {run_id} still {st} (timed out)"),
-                });
+                break Ok(format!("assembly run {run_id} still {st} (timed out)"));
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
@@ -1195,6 +1148,8 @@ impl ControlPlane {
         &self,
         cid: &str,
         conv: &serde_json::Value,
+        chat_id: i64,
+        message_id: i64,
         text: &str,
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
     ) -> Result<String> {
@@ -1208,6 +1163,22 @@ impl ControlPlane {
             .filter(|s| !s.is_empty())
             .unwrap_or("dsh")
             .to_string();
+        let ordered = ordered_publication(text);
+        // Telegram may redeliver the update after a crash. Check before
+        // recording history or asking a model to classify it a second time.
+        if ordered {
+            if let Some(series) = self
+                .get("/v1/assembly-series")
+                .query(&[("chat_id", chat_id), ("message_id", message_id)])
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<Option<SeriesStatus>>()
+                .await?
+            {
+                return Ok(series.summary());
+            }
+        }
         let goal = self.project_goal(cid, text).await?;
 
         let models = self.project_models(repo).await?;
@@ -1334,7 +1305,6 @@ impl ControlPlane {
         let front_model = front.clone();
         let mut enriched = goal;
         let mut searches = 0;
-        let ordered = ordered_publication(text);
         let mut retried = false;
         let briefs = loop {
             let mut prompt = assembly_front_gate_prompt(&enriched);
@@ -1405,63 +1375,52 @@ impl ControlPlane {
             searches += 1;
         };
 
-        let mut summaries = Vec::new();
-        let mut briefs = briefs;
-        // Branch/off runs cannot build on a previous push to the default
-        // branch. Keep their dependency chain inside a single reviewed DAG.
+        let mut request = serde_json::json!({
+            "repository": repo,
+            "auto_push": !repo.is_empty() && !without_push(text),
+            "adapter": worker_adapter,
+            "front_adapter": front_adapter,
+            "front_model": front,
+            "brain_adapter": brain_adapter,
+            "brain_model": brain_model,
+            "worker_model": worker,
+            "auto_approve_plan": true,
+            "watchdog_after": 2,
+            "post_merge_review": true,
+            "monitor_interval_secs": 90,
+        });
         if briefs.len() > 1 {
             let mode = self.project_push_mode(repo).await?;
-            if mode != "default" {
-                summaries.push(format!("Режим публикации проекта — {mode}. Пункты объединены в одну последовательную сборку."));
-                briefs = vec![format!(
-                    "Execute these items sequentially with one dependent worker per item:\n{}",
-                    serde_json::to_string(&briefs)?
-                )];
-            }
-        }
-        // The node may reuse a recently fetched mirror. Pin each subsequent
-        // run to the exact commit approved and pushed by the previous one.
-        let mut base_commit = None;
-        let count = briefs.len();
-        for (index, brief) in briefs.into_iter().enumerate() {
-            if index > 0 && !matches!(self.project_push_mode(repo).await.as_deref(), Ok("default"))
-            {
-                summaries.push("Серия остановлена. Не удалось подтвердить публикацию в основную ветку для следующего пункта.".into());
-                break;
-            }
-            let request = serde_json::json!({
-                "goal": brief,
-                "base_commit": base_commit,
-                "repository": repo,
-                "auto_push": !repo.is_empty() && !without_push(text),
-                "adapter": worker_adapter,
-                "front_adapter": front_adapter,
-                "front_model": front,
-                "brain_adapter": brain_adapter,
-                "brain_model": brain_model,
-                "worker_model": worker,
-                "auto_approve_plan": true,
-                "watchdog_after": 2,
-                "post_merge_review": true,
-                "monitor_interval_secs": 90,
-            });
-            let run = self.run_project_item(request, progress).await;
-            let outcome = match run {
-                Ok(outcome) => outcome,
-                Err(e) if !summaries.is_empty() => {
-                    summaries.push(format!("Серия остановлена на пункте {}. {e}", index + 1));
-                    break;
+            if mode == "default" {
+                // Register all goals in one transaction. Never fall back to a
+                // local loop after a timeout: CP may have committed the series.
+                let response = self
+                    .post("/v1/assembly-series")
+                    .json(
+                        &serde_json::json!({"chat_id":chat_id,"message_id":message_id,
+                        "conversation_id":cid,"goals":briefs,"request":request}),
+                    )
+                    .send()
+                    .await?;
+                if response.status() == reqwest::StatusCode::CONFLICT {
+                    bail!("Не удалось создать серию. Проверьте активные сборки, проект и режим публикации.");
                 }
-                Err(e) => return Err(e),
-            };
-            summaries.push(outcome.summary);
-            base_commit = outcome.published_sha;
-            if index + 1 < count && base_commit.is_none() {
-                summaries.push("Следующий пункт не запущен. Для продолжения требуется успешная проверка и подтверждённый push.".into());
-                break;
+                let series: SeriesStatus = response.error_for_status()?.json().await?;
+                return Ok(series.summary());
             }
+            // Branch/off cannot chain via the default branch. The existing
+            // single assembly already survives restarts as a workflow DAG.
+            request["goal"] = format!(
+                "Execute these items sequentially with one dependent worker per item:\n{}",
+                serde_json::to_string(&briefs)?
+            )
+            .into();
+            let summary = self.run_project_item(request, progress).await?;
+            return self.project_reply(cid, format!("Режим публикации проекта — {mode}. Пункты объединены в одну последовательную сборку.\n{summary}")).await;
         }
-        self.project_reply(cid, summaries.join("\n")).await
+        request["goal"] = briefs[0].clone().into();
+        let summary = self.run_project_item(request, progress).await?;
+        self.project_reply(cid, summary).await
     }
 
     async fn project_push_mode(&self, repo: &str) -> Result<String> {
@@ -1478,7 +1437,7 @@ impl ControlPlane {
         &self,
         request: serde_json::Value,
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
-    ) -> Result<RunOutcome> {
+    ) -> Result<String> {
         let r = self.post("/v1/assembly").json(&request).send().await?;
         if !r.status().is_success() {
             let status = r.status();
@@ -2442,6 +2401,7 @@ async fn handle_choice(
 
 async fn dispatch(
     ctl: &ControlPlane,
+    message_id: i64,
     text: &str,
     chat_id: i64,
     conv: &ConvState,
@@ -3107,7 +3067,7 @@ create one with:\n  /new <adapter> [repository]\n\
                     };
                     if conversation["repository"].as_str().is_some_and(|r| !r.is_empty()) {
                         return ctl
-                            .project_chat(&cid, &conversation, &content, progress)
+                            .project_chat(&cid, &conversation, chat_id, message_id, &content, progress)
                             .await
                             .unwrap_or_else(|e| format!("Ошибка обработки запроса: {e:#}"));
                     }
@@ -3689,6 +3649,156 @@ impl Telegram {
     }
 }
 
+async fn announce_steps(
+    client: &reqwest::Client,
+    url: &str,
+    chat_id: i64,
+    run_id: &str,
+    projection: &serde_json::Value,
+    announced_steps: &mut std::collections::HashSet<String>,
+    skip_existing: bool,
+) {
+    let Some(steps) = projection["steps"].as_array() else {
+        return;
+    };
+    for step in steps {
+        let result = step
+            .get("result")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let verdict = step.get("verdict").and_then(|v| v.as_str()).unwrap_or("");
+        if result.is_none() && verdict != "failed" {
+            continue;
+        }
+        let step_id = step.get("step_id").and_then(|v| v.as_str()).unwrap_or("?");
+        if !announced_steps.insert(step_id.to_string()) {
+            continue;
+        }
+        let role = step.get("role").and_then(|v| v.as_str()).unwrap_or("agent");
+        let body = result.map(str::to_string).unwrap_or_else(|| {
+            let error = step
+                .get("error_code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown error");
+            format!("Шаг завершился с ошибкой: {error}")
+        });
+        let message = format!("assembly {run_id} · {step_id} [{role}]\n{body}");
+        if !skip_existing {
+            send_telegram_text(client, url, chat_id, &message, None).await;
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SeriesUpdates {
+    reports: Vec<SeriesReport>,
+    active: Vec<(i64, String)>,
+}
+
+#[derive(serde::Deserialize)]
+struct SeriesStatus {
+    id: String,
+    run_id: String,
+    status: String,
+    position: usize,
+    total: usize,
+}
+
+impl SeriesStatus {
+    fn summary(&self) -> String {
+        format!(
+            "Серия {} · {}\nПункт {}/{} · {}",
+            self.id, self.status, self.position, self.total, self.run_id
+        )
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SeriesReport {
+    run_id: String,
+    chat_id: i64,
+    text: String,
+}
+
+impl Telegram {
+    async fn deliver_series_reports(
+        &self,
+        ctl: &ControlPlane,
+        progress: &mut HashMap<String, std::collections::HashSet<String>>,
+        startup: bool,
+    ) -> Result<()> {
+        let SeriesUpdates { reports, active } = ctl
+            .get("/v1/assembly-series/reports")
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<SeriesUpdates>()
+            .await?;
+        let mut blocked = std::collections::HashSet::new();
+        for report in reports {
+            if !self.state.config().enabled
+                || !allowed(report.chat_id, &self.state)
+                || blocked.contains(&report.chat_id)
+            {
+                continue;
+            }
+            // One short message per committed checkpoint. A supervisor
+            // restart or a failed delivery leaves it pending in SQLite.
+            let reply = ctl
+                .client
+                .post(self.url("sendMessage"))
+                .json(&serde_json::json!({"chat_id":report.chat_id,"text":report.text}))
+                .send()
+                .await;
+            let delivered = match reply {
+                Ok(r) if r.status().is_success() => r
+                    .json::<serde_json::Value>()
+                    .await
+                    .is_ok_and(|v| v["ok"] == true),
+                _ => false,
+            };
+            if !delivered {
+                blocked.insert(report.chat_id);
+                continue;
+            }
+            ctl.post(&format!(
+                "/v1/assembly-series/reports/{}/ack",
+                enc(&report.run_id)
+            ))
+            .send()
+            .await?
+            .error_for_status()?;
+        }
+        progress.retain(|run, _| active.iter().any(|(_, id)| id == run));
+        for (chat, run) in active {
+            if !self.state.config().enabled
+                || !allowed(chat, &self.state)
+                || blocked.contains(&chat)
+            {
+                continue;
+            }
+            let response = ctl
+                .get(&format!("/v1/workflow-runs/{}/projection", enc(&run)))
+                .send()
+                .await?
+                .error_for_status()?
+                .json::<serde_json::Value>()
+                .await?;
+            announce_steps(
+                &ctl.client,
+                &self.url("sendMessage"),
+                chat,
+                &run,
+                &response,
+                progress.entry(run.clone()).or_default(),
+                startup,
+            )
+            .await;
+        }
+        Ok(())
+    }
+}
+
 impl ChatProvider for Telegram {
     fn run(
         self: Box<Self>,
@@ -3699,6 +3809,26 @@ impl ChatProvider for Telegram {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
         let tg = self;
         Box::pin(async move {
+            let reports = Telegram::from_state(Arc::clone(&state));
+            let report_ctl = ctl.clone();
+            tokio::spawn(async move {
+                let mut progress = HashMap::new();
+                let mut startup = true;
+                loop {
+                    if reports.state.config().enabled {
+                        match reports
+                            .deliver_series_reports(&report_ctl, &mut progress, startup)
+                            .await
+                        {
+                            Ok(()) => startup = false,
+                            Err(e) => {
+                                tracing::debug!("pending series reports: {}", reports.scrub(&e))
+                            }
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
             loop {
                 if !state.config().enabled {
                     tracing::warn!("telegram integration disabled in control plane; idling");
@@ -3944,6 +4074,7 @@ impl ChatProvider for Telegram {
                                 .insert(chat_id, id);
                         }
                     }
+                    let message_id = msg["message_id"].as_i64().unwrap_or(0);
                     let preview: String = text.chars().take(100).collect();
                     tracing::info!("tg {chat_id}: {preview}");
                     // Audit X-G1: handle each update on its own task —
@@ -3998,8 +4129,16 @@ impl ChatProvider for Telegram {
                             None
                         };
                         let progress = (client_progress, progress_url, chat_id);
-                        let reply =
-                            dispatch(&ctl2, &text, chat_id, &conv2, &state2, Some(&progress)).await;
+                        let reply = dispatch(
+                            &ctl2,
+                            message_id,
+                            &text,
+                            chat_id,
+                            &conv2,
+                            &state2,
+                            Some(&progress),
+                        )
+                        .await;
                         if let Some(handle) = typing {
                             handle.abort();
                         }
@@ -4119,28 +4258,6 @@ mod tests {
             from_result: false
         })
         .is_err());
-    }
-
-    #[test]
-    fn next_item_requires_success_and_matching_reviewed_push() {
-        let sha = "a".repeat(40);
-        let mut p = serde_json::json!({"steps":[{
-            "role":"verifier", "verdict":"succeeded", "commit_sha":sha,
-            "publication":{"sha":sha, "status":"pushed", "branch":"master"}
-        }]});
-        assert_eq!(confirmed_publication("succeeded", &p), Some(sha.as_str()));
-        assert!(confirmed_publication("failed", &p).is_none());
-        for (key, bad) in [
-            ("branch", "assembly/test"),
-            ("sha", "b"),
-            ("status", "failed"),
-        ] {
-            let old = p["steps"][0]["publication"][key].take();
-            p["steps"][0]["publication"][key] = bad.into();
-            assert!(confirmed_publication("succeeded", &p).is_none());
-            p["steps"][0]["publication"][key] = old;
-        }
-        assert!(confirmed_publication("succeeded", &serde_json::json!({})).is_none());
     }
 
     #[test]

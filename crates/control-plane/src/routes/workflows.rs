@@ -148,19 +148,7 @@ pub async fn create_assembly_run(
     // Operator-owned catalog defaults: an explicit front/brain model in the
     // request always wins. The catalog never silently substitutes a model.
     let mut req = req;
-    for (role, model) in [
-        ("front", &mut req.front_model),
-        ("brain", &mut req.brain_model),
-    ] {
-        if model.is_none() {
-            *model = state
-                .store
-                .selected_model(role)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .map(|e| e.model);
-        }
-    }
+    assembly_defaults(&state, &mut req).await?;
     match state
         .store
         .create_assembly_run(&req, state.limits.prompt)
@@ -185,6 +173,119 @@ pub async fn create_assembly_run(
             Err(StatusCode::BAD_REQUEST)
         }
     }
+}
+
+async fn assembly_defaults(state: &AppState, req: &mut AssemblyRequest) -> Result<(), StatusCode> {
+    for (role, model) in [
+        ("front", &mut req.front_model),
+        ("brain", &mut req.brain_model),
+    ] {
+        if model.is_none() {
+            *model = state
+                .store
+                .selected_model(role)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .map(|e| e.model);
+        }
+    }
+    Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub struct StartSeries {
+    chat_id: i64,
+    message_id: i64,
+    conversation_id: String,
+    goals: Vec<String>,
+    request: AssemblyRequest,
+}
+
+#[derive(serde::Deserialize)]
+pub struct SeriesKey {
+    chat_id: i64,
+    message_id: i64,
+}
+
+pub async fn lookup_series(
+    State(state): State<Arc<AppState>>,
+    Query(key): Query<SeriesKey>,
+) -> Result<Json<Option<serde_json::Value>>, StatusCode> {
+    state
+        .store
+        .lookup_series(key.chat_id, key.message_id)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub async fn start_series(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Json(mut input): Json<StartSeries>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    assembly_defaults(&state, &mut input.request).await?;
+    let id = state
+        .store
+        .start_assembly_series(
+            input.chat_id,
+            input.message_id,
+            &input.conversation_id,
+            &input.goals,
+            input.request,
+            state.limits.prompt,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!("series registration failed: {e}");
+            StatusCode::CONFLICT
+        })?;
+    let _ = state
+        .store
+        .audit(
+            "user",
+            Some(&auth.username),
+            "workflow.series",
+            Some(&id),
+            None,
+        )
+        .await;
+    state.assignment_notify.notify_waiters();
+    state
+        .store
+        .lookup_series(input.chat_id, input.message_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn series_reports(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let reports = state
+        .store
+        .series_reports()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let active: Vec<(i64, String)> =
+        sqlx::query_as("SELECT chat_id,run_id FROM assembly_series WHERE status='running'")
+            .fetch_all(state.store.pool())
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"reports":reports,"active":active})))
+}
+
+pub async fn ack_series_report(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, StatusCode> {
+    state
+        .store
+        .ack_series_report(&id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Stage 13: create a scheduled trigger for a workflow template.

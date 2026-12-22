@@ -12,10 +12,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-def replay(binary, mode, publication, expected_runs):
+def replay(binary, mode, retry=False):
     text = "Делай всё по очереди с комитетами и пушами"
-    history, tasks, assemblies, updates = [], [], [], []
-    done = threading.Event()
+    history, tasks, assemblies = [], [], []
+    done, resumed, ack = threading.Event(), threading.Event(), threading.Event()
+    series, deliveries, acknowledgements = [], [], []
+    current = {"id": "test-series", "run_id": "run-1", "position": 1,
+               "total": 2, "status": "running"}
 
     class Mock(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -29,11 +32,32 @@ def replay(binary, mode, publication, expected_runs):
                 time.sleep(0.05)
                 message = {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
                            "message_id": 7, "text": text}
-                response["result"] = [] if updates else [{"update_id": 5, "message": message}]
-                updates.append(True)
+                # A fresh process polls from offset zero, even if an old long poll is in flight.
+                if json.loads(data)["offset"] > 5:
+                    response["result"] = []
+                else:
+                    response["result"] = [{"update_id": 5, "message": message}]
             elif path.endswith("/sendMessage"):
-                if len(history) == 2:
+                body = json.loads(data)
+                if body["text"] == "checkpoint":
+                    deliveries.append(body["chat_id"])
+                    response["ok"] = not retry or len(deliveries) > 1
+                elif "test-series" in body["text"] or len(history) == 2:
                     done.set()
+            elif path.endswith("/assembly-series"):
+                if self.command == "POST":
+                    series.append(json.loads(data))
+                response = current if series else None
+            elif path.endswith("/assembly-series/reports"):
+                response = {"active": [], "reports": []}
+                if resumed.is_set() and not ack.is_set():
+                    response["reports"] = [
+                        {"chat_id": 42, "run_id": "run-1", "text": "checkpoint"},
+                        {"chat_id": 99, "run_id": "other", "text": "checkpoint"},
+                    ]
+            elif path.endswith("/ack"):
+                acknowledgements.append((path, len(deliveries)))
+                ack.set()
             elif path.endswith("/chat/42"):
                 response = {"conversation_id": "c"}
             elif path.endswith("/conversations/c"):
@@ -67,7 +91,7 @@ def replay(binary, mode, publication, expected_runs):
                 response = {"steps": [{"role": "verifier", "verdict": "succeeded",
                                        "commit_sha": "a" * 40, "publication": {
                                            "repository": "test/demo", "sha": "a" * 40,
-                                           "branch": "master", "status": publication}}]}
+                                           "branch": "master", "status": "pushed"}}]}
             elif "/workflow-runs/" in path:
                 response = {"run": {"status": "succeeded"}}
             payload = json.dumps(response).encode()
@@ -78,7 +102,7 @@ def replay(binary, mode, publication, expected_runs):
             try:
                 self.wfile.write(payload)
             except (BrokenPipeError, ConnectionResetError):
-                if not done.is_set():
+                if not path.endswith("/getUpdates") and not done.is_set():
                     raise
 
         do_POST = do_GET
@@ -87,26 +111,40 @@ def replay(binary, mode, publication, expected_runs):
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f"http://127.0.0.1:{server.server_port}"
         env = {"HOME": home, "AGENTGRID_GATEWAY_ADMINS": "42", "AGENTGRID_TELEGRAM_API": url}
-        proc = subprocess.Popen([binary, "run", "--control-plane", url,
-                                 "--token", "demo", "--telegram", "mock"], env=env)
+        def launch():
+            return subprocess.Popen([binary, "run", "--control-plane", url,
+                                     "--token", "demo", "--telegram", "mock"], env=env)
+
+        proc = launch()
         try:
             assert done.wait(10), (len(tasks), len(assemblies), len(history))
             assert history[0] == {"role": "user", "content": text}
-            assert history[1]["role"] == "assistant" and "index.lock" not in history[1]["content"]
             assert len(tasks) == 2 and all(t["fallback_role"] == "front" for t in tasks)
             assert all("docs/PLAN.md" in t["prompt"] for t in tasks)
-            assert len(assemblies) == expected_runs
-            assert all(a["post_merge_review"] and a["auto_push"] for a in assemblies)
             if mode == "default":
-                assert [a["goal"] for a in assemblies] == ["first", "second"][:expected_runs]
-                assert assemblies[0].get("base_commit") is None
-                if expected_runs == 2:
-                    assert assemblies[1]["base_commit"] == "a" * 40
-                if publication == "failed":
-                    assert "Следующий пункт не запущен" in history[1]["content"]
+                assert not assemblies and len(series) == 1
+                item = series[0]
+                assert (item["chat_id"], item["message_id"], item["conversation_id"]) == (42, 7, "c")
+                assert item["goals"] == ["first", "second"]
+                request = item["request"]
+                assert request.get("base_commit") is None
+                proc.terminate()
+                proc.wait(timeout=5)
+                done.clear()
+                resumed.set()
+                proc = launch()
+                assert done.wait(10) and ack.wait(10)
+                count = 2 if retry else 1
+                assert deliveries == [42] * count
+                assert acknowledgements == [("/v1/assembly-series/reports/run-1/ack", count)]
+                assert len(series) == len(history) == 1 and len(tasks) == 2
             else:
-                assert all(item in assemblies[0]["goal"] for item in ["first", "second"])
-            print(mode, publication, expected_runs, "OK")
+                assert not series and len(assemblies) == 1
+                assert history[1]["role"] == "assistant" and "index.lock" not in history[1]["content"]
+                request = assemblies[0]
+                assert all(item in request["goal"] for item in ["first", "second"])
+            assert request["post_merge_review"] and request["auto_push"]
+            print(mode, "retry" if retry else "normal", "OK")
         finally:
             proc.terminate()
             proc.wait(timeout=5)
@@ -116,6 +154,5 @@ def replay(binary, mode, publication, expected_runs):
 if __name__ == "__main__":
     gateway = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(
         os.getenv("CARGO_TARGET_DIR", "target")) / "debug" / "agentgrid-gateway"
-    for case in [("default", "pushed", 2), ("default", "failed", 1),
-                 ("branch", "pushed", 1), ("off", "disabled", 1)]:
+    for case in [("default", False), ("default", True), ("branch", False), ("off", False)]:
         replay(gateway, *case)

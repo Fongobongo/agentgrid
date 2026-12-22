@@ -116,9 +116,20 @@ impl Store {
             .get_workflow_template(template_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("unknown workflow template {template_id}"))?;
+        let mut tx = self.write_txn().await?;
+        let run = Self::insert_run(&mut tx, &tpl, req).await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
+    async fn insert_run(
+        tx: &mut sqlx::SqliteConnection,
+        tpl: &WorkflowTemplate,
+        req: &agentgrid_common::CreateWorkflowRunRequest,
+    ) -> Result<WorkflowRun> {
+        let template_id = &tpl.id;
         let run_id = format!("wfr-{}", Uuid::new_v4());
         let created_at = now_iso();
-        let mut tx = self.write_txn().await?;
         sqlx::query(
         "INSERT INTO workflow_runs (id, template_id, status, context, repository, base_commit, auto_approve_plan, github_push, github_repo, github_issue, github_create, created_at, finished_at) \
          VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
@@ -172,7 +183,6 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
-        tx.commit().await?;
         Ok(WorkflowRun {
             id: run_id,
             template_id: template_id.to_string(),
@@ -210,6 +220,17 @@ impl Store {
     /// fan out, the collector merges, write-back publishes.
     pub async fn create_assembly_run(
         &self,
+        req: &agentgrid_common::AssemblyRequest,
+        prompt_limit: usize,
+    ) -> Result<WorkflowRun> {
+        let mut tx = self.write_txn().await?;
+        let run = Self::insert_assembly(&mut tx, req, prompt_limit).await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
+    pub(super) async fn insert_assembly(
+        tx: &mut sqlx::SqliteConnection,
         req: &agentgrid_common::AssemblyRequest,
         prompt_limit: usize,
     ) -> Result<WorkflowRun> {
@@ -284,34 +305,33 @@ impl Store {
             max_attempts: None,
             expandable: Some(true),
         };
-        let tpl = self
-            .create_workflow_template(
-                &format!("assembly-{}", &Uuid::new_v4().to_string()[..8]),
-                &[front, arch],
-                &if req.auto_approve_plan && req.budget.is_none() {
-                    Some(agentgrid_common::default_assembly_budget())
-                } else {
-                    req.budget.clone()
-                },
-            )
-            .await?;
-        let run = self
-            .create_workflow_run_full(
-                &tpl.id,
-                &agentgrid_common::CreateWorkflowRunRequest {
-                    context: req.context.clone().or_else(|| Some(req.goal.clone())),
-                    repository: req.repository.clone(),
-                    base_commit: req.base_commit.clone(),
-                    auto_approve_plan: req.auto_approve_plan,
-                    github_push: req.github_push,
-                    github_repo: req.github_repo.clone(),
-                    github_issue: req.github_issue,
-                    github_create: req.github_create,
-                },
-            )
-            .await?;
-        self.write_one(
-            sqlx::query(
+        let tpl = Self::insert_template(
+            tx,
+            &format!("assembly-{}", &Uuid::new_v4().to_string()[..8]),
+            &[front, arch],
+            &if req.auto_approve_plan && req.budget.is_none() {
+                Some(agentgrid_common::default_assembly_budget())
+            } else {
+                req.budget.clone()
+            },
+        )
+        .await?;
+        let run = Self::insert_run(
+            tx,
+            &tpl,
+            &agentgrid_common::CreateWorkflowRunRequest {
+                context: req.context.clone().or_else(|| Some(req.goal.clone())),
+                repository: req.repository.clone(),
+                base_commit: req.base_commit.clone(),
+                auto_approve_plan: req.auto_approve_plan,
+                github_push: req.github_push,
+                github_repo: req.github_repo.clone(),
+                github_issue: req.github_issue,
+                github_create: req.github_create,
+            },
+        )
+        .await?;
+        sqlx::query(
                 "UPDATE workflow_runs SET assembly = 1, adapter = ?, \
                  front_adapter = ?, front_model = ?, brain_adapter = ?, brain_model = ?, \
                  worker_model = ?, watchdog_after = ?, post_merge_review = ?, monitor_interval_secs = ?, \
@@ -328,9 +348,8 @@ impl Store {
             .bind(if req.post_merge_review { 1i64 } else { 0 })
             .bind(req.monitor_interval_secs as i64)
             .bind(req.auto_push)
-            .bind(&run.id),
-        )
-        .await?;
+            .bind(&run.id)
+            .execute(tx).await?;
         Ok(WorkflowRun {
             assembly: true,
             adapter: Some(adapter),
