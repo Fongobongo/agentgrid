@@ -1653,17 +1653,44 @@ paths:
         required: true
         schema: { type: string }
     get:
+      parameters:
+        - name: after_seq
+          in: query
+          schema: { type: integer, format: int64, default: 0 }
+          description: Return messages with `seq` greater than this cursor (pagination).
+        - name: limit
+          in: query
+          schema: { type: integer, default: 1000, minimum: 1, maximum: 1000 }
+          description: Page size; clamped to 1000 by the server.
       summary: List messages in a conversation
+      description: |
+        Read-only page of the conversation history, ascending by `seq`. No side
+        effects. Used by the UI to render a chat and to resume after a
+        reconnect (pass the last known `seq` as `after_seq`).
+      responses:
+        '200':
+          description: Page of messages.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConversationMessagePage"
+        '401':
+          description: Authentication required.
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
     post:
       summary: Append a message and schedule an inference task
-  /v1/conversations/{id}/history:
-    parameters:
-      - name: id
-        in: path
-        required: true
-        schema: { type: string }
-    post:
-      summary: Record a user or assistant message without scheduling a task
+      description: |
+        Composes the prompt from up to 1000 previous messages and the new
+        content, records the turn, schedules inference, then links the turn
+        to the task. This also schedules inference for role=assistant.
+        Use the history endpoint to record a reply without creating a task.
+        A failed task creation can leave a recorded turn. A failed link can
+        leave task_id unset on the turn even when the task was created.
       requestBody:
         required: true
         content:
@@ -1672,18 +1699,105 @@ paths:
               type: object
               required: [content]
               properties:
-                content: { type: string }
-                role: { type: string, enum: [user, assistant], default: user }
+                content:
+                  type: string
+                  description: User turn text.
+                role:
+                  type: string
+                  enum: [user, assistant]
+                  default: user
+                  description: Use user for a client-sent turn.
       responses:
         '201':
-          description: Recorded message sequence number
+          description: Task created and turn persisted.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [task_id, conversation_id]
+                properties:
+                  task_id:
+                    type: string
+                  conversation_id:
+                    type: string
+        '404':
+          description: Conversation not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '409':
+          description: Bound catalog model is not usable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+  /v1/conversations/{id}/history:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Record a user or assistant message without scheduling a task
+      description: |
+        Persists a single turn (user or assistant) to the conversation history
+        without creating a task. Side effects: validates `role` is `user` or
+        `assistant` and `content` is non-empty, checks the conversation exists,
+        appends the message and returns its `seq`. No inference is scheduled
+        and no task is created — used by the project chat to log both sides of
+        an exchange outside the task queue.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content:
+                  type: string
+                  description: Turn text.
+                role:
+                  type: string
+                  enum: [user, assistant]
+                  default: user
+      responses:
+        '201':
+          description: Recorded message sequence number.
           content:
             application/json:
               schema:
                 type: object
                 required: [seq]
                 properties:
-                  seq: { type: integer, format: int64 }
+                  seq:
+                    type: integer
+                    format: int64
+        '400':
+          description: Invalid role or empty content.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '404':
+          description: Conversation not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        '500':
+          description: Internal server error.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
   /v1/profiles:
     get:
       summary: List agent profiles
@@ -2656,6 +2770,36 @@ components:
           type: [object, "null"]
           additionalProperties: true
           description: Partial opencode config object; override keys win.
+    ConversationMessage:
+      type: object
+      description: One turn of a conversation.
+      required: [seq, role, content, created_at]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        role:
+          type: string
+          enum: [user, assistant]
+        content:
+          type: string
+        created_at:
+          type: string
+        task_id:
+          type: ["string", "null"]
+          description: Task created from this turn, if any.
+    ConversationMessagePage:
+      type: object
+      description: Paged conversation history.
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ConversationMessage"
+        next_cursor:
+          type: string
+          description: "Last seq on a full page. Omitted on a shorter page. The next page may be empty."
     CreateTaskRequest:
       type: object
       description: |
