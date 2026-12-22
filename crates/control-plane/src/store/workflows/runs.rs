@@ -1767,14 +1767,23 @@ impl Store {
                         } else {
                             None
                         };
+                        // Telegram can send the inherited front model explicitly.
+                        // Resolve the chain before create_task derives its retry
+                        // budget. An explicit brain chain always takes priority.
+                        let shared_arch = run.assembly
+                            && step.role == WorkflowRole::Architect
+                            && step.expandable == Some(true)
+                            && run.brain_adapter == run.front_adapter
+                            && (run.brain_model.is_none() || run.brain_model == run.front_model)
+                            && self.role_fallbacks("brain").await?.is_empty();
                         let req = CreateTaskRequest {
                             requested_node_id,
                             parent_acp_session_id,
                             role_id,
                             fallback_role: step_fallback_role.or_else(|| {
-                                if run.assembly
+                                if shared_arch || (run.assembly
                                     && step.step_id == "front"
-                                    && step.role == WorkflowRole::Architect
+                                    && step.role == WorkflowRole::Architect)
                                 {
                                     Some("front".into())
                                 } else if step.role == WorkflowRole::Architect

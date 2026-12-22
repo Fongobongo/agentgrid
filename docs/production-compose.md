@@ -70,6 +70,15 @@ to `node1/stt/huggingface` on the destination.
 During an assembly the gateway sends a short progress report every 30 minutes.
 Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate
 agent instructions and plans remain available in the control plane.
+For a failed assembly, use `/why wfr-…` with the full run ID to see the failed
+step, adapter, duration, attempt count, last tool and error codes when available.
+The gateway reads stored events without restarting the assembly. Older DSH
+attempts can lack a provider status.
+
+When the planning architect uses the same adapter and model as `front`,
+it inherits the `front` fallback chain unless a separate `brain` chain is
+configured. A dedicated planning model or adapter keeps its own retry policy.
+Check the cost of each configured fallback before enabling automatic retries.
 
 ## Back up and move a server
 

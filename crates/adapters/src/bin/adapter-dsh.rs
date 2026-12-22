@@ -90,6 +90,34 @@ fn translate(line: &str, saw_error: &mut bool) -> Vec<Value> {
                 "error": v.get("error").cloned().unwrap_or(Value::Null)
             }
         })],
+        "status" if v["phase"] == "turn_end" => {
+            // DSH's final event only contains answer text. The preceding
+            // turn_end carries the actual outcome, even after partial output.
+            let reason = &v["reason"];
+            let kind = match reason["kind"].as_str() {
+                Some("completed") | None => return Vec::new(),
+                Some(k @ ("error" | "aborted" | "blocked" | "interrupted" | "max-tokens")) => k,
+                _ => "unknown",
+            };
+            *saw_error = true;
+            let failure = &reason["error"];
+            let code = failure["code"].as_str().filter(|s| {
+                !s.is_empty() && s.len() <= 48
+                    && s.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+            });
+            let status = failure["status"].as_u64().filter(|n| (400..600).contains(n));
+            let mut text = format!("DSH {kind}");
+            if let Some(code) = code {
+                text.push_str(&format!(" {code}"));
+            }
+            if let Some(status) = status {
+                text.push_str(&format!(" HTTP {status}"));
+            }
+            vec![json!({"type":"error","payload":{
+                "text":text, "kind":"dsh_turn_end", "reason":kind,
+                "provider_code":code, "http_status":status
+            }})]
+        }
         "status" => {
             if v.get("tokens").and_then(Value::as_u64).is_some() {
                 vec![json!({"type":"progress", "payload":{"tokens":v["tokens"]}})]
@@ -343,6 +371,32 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_end_error_survives_partial_final_without_provider_body() {
+        let mut failed = false;
+        let msg = json!({"type":"status","phase":"turn_end","reason":{
+            "kind":"error","error":{"code":"RATE_LIMIT","status":429,"message":"private response"}
+        }});
+        let out = translate(&msg.to_string(), &mut failed);
+        assert!(failed);
+        assert_eq!(out[0]["payload"]["http_status"], 429);
+        assert_eq!(out[0]["payload"]["provider_code"], "RATE_LIMIT");
+        assert!(!out[0].to_string().contains("private"));
+        let answer = translate(r#"{"type":"final","text":"I will check"}"#, &mut failed);
+        assert_eq!(answer[0]["payload"]["is_error"], true);
+    }
+
+    #[test]
+    fn completed_turn_and_token_ceiling_are_distinct() {
+        let mut failed = false;
+        for kind in ["completed", "max-tokens"] {
+            let msg = json!({"type":"status","phase":"turn_end","reason":{"kind":kind}});
+            let out = translate(&msg.to_string(), &mut failed);
+            assert_eq!(failed, kind == "max-tokens");
+            assert_eq!(out.is_empty(), !failed);
+        }
+    }
 
     #[test]
     fn agentrouter_identity_only_for_agentrouter_urls() {

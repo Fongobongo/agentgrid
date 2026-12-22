@@ -1882,3 +1882,43 @@ async fn project_plans_isolate_repositories_and_reject_late_scan() {
     store.pool().close().await;
     std::fs::remove_file(path).unwrap();
 }
+
+#[tokio::test]
+async fn assembly_architect_inherits_only_a_shared_front_chain() {
+    for (front, brain, adapter, dedicated, expected, budget) in [
+        (None, None, "mock", false, "front", 3_i64),
+        (Some("a"), None, "mock", false, "front", 3),
+        (Some("a"), Some("a"), "mock", false, "front", 3),
+        (Some("a"), Some("b"), "mock", false, "brain", 1),
+        (None, None, "claude", false, "brain", 1),
+        (None, None, "mock", true, "brain", 2),
+    ] {
+        let s = temp_store().await;
+        s.write_one(sqlx::query(
+            "INSERT INTO role_model_fallbacks(role,model_ids_json,created_at) VALUES('front','[1,2]','now')",
+        )).await.unwrap();
+        if dedicated {
+            s.write_one(sqlx::query(
+                "INSERT INTO role_model_fallbacks(role,model_ids_json,created_at) VALUES('brain','[3]','now')",
+            )).await.unwrap();
+        }
+        let run = s.create_assembly_run(&agentgrid_common::AssemblyRequest {
+            goal: "build".into(),
+            repository: Some("demo".into()),
+            front_adapter: Some("mock".into()),
+            brain_adapter: Some(adapter.into()),
+            front_model: front.map(str::to_owned),
+            brain_model: brain.map(str::to_owned),
+            ..Default::default()
+        }, 65536).await.unwrap();
+        s.write_one(sqlx::query(
+            "UPDATE workflow_steps SET status='succeeded' WHERE run_id=? AND step_id='front'",
+        ).bind(&run.id)).await.unwrap();
+        let created = s.tick_workflow_run(&run.id).await.unwrap();
+        assert_eq!(created.len(), 1);
+        let got: (String, i64) = sqlx::query_as(
+            "SELECT fallback_role,max_attempts FROM tasks WHERE id=?",
+        ).bind(&created[0]).fetch_one(&s.pool).await.unwrap();
+        assert_eq!(got, (expected.to_owned(), budget));
+    }
+}
