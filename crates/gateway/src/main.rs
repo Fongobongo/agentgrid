@@ -18,7 +18,7 @@
 //! the control plane instead (configured in the web UI), and are re-read
 //! periodically — no gateway restart is needed after a UI change.
 //!
-//! Commands: /help /nodes /tasks /approvals /allow <id> /deny <id>
+//! Commands: /help /panel /cp /nodes /tasks /approvals /allow <id> /deny <id>
 //!           /run <repo> <adapter> <prompt...> /show <id> /cancel <id>
 //!           /logs <id> /new [adapter] [repo] /models /model <catalog-id>
 //!           /projects /project [new <name>|<name>] /whoami
@@ -2737,6 +2737,39 @@ async fn handle_choice(
     }
 }
 
+fn quick_tunnel_url(host: &str) -> Option<String> {
+    let label = host.strip_suffix(".trycloudflare.com")?;
+    if !(1..=63).contains(&label.len())
+        || label.starts_with('-')
+        || label.ends_with('-')
+        || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(format!("https://{host}"))
+}
+
+// Ask cloudflared on every request. Quick Tunnel names change across restarts.
+// This client never sends the CP's bearer token or follows HTTP redirects.
+async fn current_panel_url(port: u16) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Tunnel {
+        hostname: String,
+    }
+    let base = format!("http://127.0.0.1:{port}");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()?;
+    let ready = client.get(format!("{base}/ready")).send().await?;
+    anyhow::ensure!(ready.status().is_success(), "tunnel offline");
+    let response = client.get(format!("{base}/quicktunnel")).send().await?;
+    anyhow::ensure!(response.status().is_success(), "tunnel lookup failed");
+    let tunnel: Tunnel = response.json().await?;
+    quick_tunnel_url(&tunnel.hostname).ok_or_else(|| anyhow::anyhow!("invalid tunnel host"))
+}
+
 async fn dispatch(
     ctl: &ControlPlane,
     message_id: i64,
@@ -2758,6 +2791,19 @@ async fn dispatch(
     let cmd = cmd.split('@').next().unwrap_or(cmd).trim_start_matches('/');
     match cmd {
         "help" | "start" => HELP.to_string(),
+        "panel" | "cp" => {
+            let Some(port) = std::env::var("AGENTGRID_TUNNEL_METRICS_PORT")
+                .ok()
+                .and_then(|v| v.parse::<u16>().ok())
+                .filter(|&p| p != 0)
+            else {
+                return "Внешний адрес панели не настроен.".into();
+            };
+            match current_panel_url(port).await {
+                Ok(url) => format!("Панель AgentGrid\n{url}"),
+                Err(_) => "Туннель панели сейчас недоступен. Повторите /panel чуть позже.".into(),
+            }
+        }
         "new" => {
             let explicit_adapter = parts.next().map(|s| s.to_string());
             let explicit_repo = parts.next().map(|s| s.to_string());
@@ -3426,7 +3472,7 @@ create one with:\n  /new <adapter> [repository]\n\
     }
 }
 
-const HELP: &str = "agentgrid gateway — /help /whoami /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [push <name> [default|branch|off]|env <name> [KEY=VALUE ...]|toolchain <lang,...|none>|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
+const HELP: &str = "agentgrid gateway — /help /whoami /panel (адрес панели, также /cp) /nodes /tasks /approvals /allow <id> /deny <id> /show <id> /cancel <id> /logs <id> /run <repo-url> <adapter> <prompt...> /assemble <adapter> <goal...> /new [adapter] [project] /models /model <catalog-id> /stt [id|setup] /chats /chat [resume|new <adapter> [project]|delete <n|id>|<n|id>] /agents [list|model <role> <id|none>|fallback <role> <ids|none>] /projects /project [push <name> [default|branch|off]|env <name> [KEY=VALUE ...]|toolchain <lang,...|none>|new <name>|<name>]; /new with no args offers an adapter+project picker (local folder, new folder, GitHub URL; reply with a number, /cancel aborts). /models lists probe-verified models; /model picks one. /projects lists registered project directories; /project <name> selects one for this chat, /project new <name> creates a new local git repo. /stt lists local speech-to-text models; voice messages are transcribed on a node before being sent to the input model. The bot shows a typing status while an agent works on your message. /start and /whoami are open (they show your chat id + the host-side approval command).";
 
 // ---- formatting ----
 
@@ -4519,6 +4565,25 @@ impl ChatProvider for Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_accepts_only_quick_tunnel_hostnames() {
+        assert_eq!(
+            quick_tunnel_url("red-123.trycloudflare.com").as_deref(),
+            Some("https://red-123.trycloudflare.com")
+        );
+        for host in [
+            ".trycloudflare.com",
+            "x.trycloudflare.com.evil.test",
+            "wrong.test@x.trycloudflare.com",
+            "x/y.trycloudflare.com",
+            "user.x.trycloudflare.com",
+            "-bad.trycloudflare.com",
+            "x.trycloudflare.com:7800",
+        ] {
+            assert!(quick_tunnel_url(host).is_none());
+        }
+    }
 
     #[test]
     fn failed_gate_never_turns_a_quota_error_into_a_build() {

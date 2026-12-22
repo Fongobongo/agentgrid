@@ -30,6 +30,7 @@ services:
     <<: *service
     build: {<<: *build, target: gateway}
     environment:
+      AGENTGRID_TUNNEL_METRICS_PORT: "${AG_METRICS_PORT:-20242}"
       AGENTGRID_SERVER: http://127.0.0.1:${AG_PORT:-7800}
       AGENTGRID_GATEWAY_TOKEN_FILE: /bridge/gateway.token
     volumes:

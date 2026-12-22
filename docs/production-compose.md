@@ -42,7 +42,9 @@ in any order, so the gateway bridge reconnects and the node retries CP access.
 - The optional `tunnel` profile publishes CP using a Cloudflare Quick Tunnel.
   Enabling it makes the login page reachable from the internet. Use it only
   with an already configured, authenticated instance. The address can change
-  when cloudflared restarts. Find it with
+  when cloudflared restarts. In an approved Telegram chat, send `/panel` or
+  `/cp` to get the current HTTPS link. The gateway checks the local tunnel
+  readiness and hostname each time. From the host, find it with
   `"$dc" logs cloudflared | grep -Eo 'https://[-a-z0-9]+\.trycloudflare\.com' | tail -1`.
   Disable the profile and remove the old container with
   `"$dc" up -d --no-build --remove-orphans` to return to local access.
