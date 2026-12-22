@@ -1,0 +1,8 @@
+#!/bin/sh
+# The node proxy clears its environment. Find the sidecar by Compose labels.
+set -eu
+project="$(cat /tmp/compose-project)"
+test -n "$project"
+id="$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=opencode")"
+test -n "$id"
+exec docker exec -i --workdir "$PWD" "$id" opencode "$@"

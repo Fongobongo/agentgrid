@@ -105,8 +105,9 @@ password and prints it once (no baked-in `admin/changeme`). Two node daemons
 Tear down: `./deploy/compose/down.sh` (or `docker compose down`).
 
 > This is the **demo/eval** path: `docker-compose.demo.yml` makes the control
-> plane reachable on the loopback address and runs mock adapters. For a
-> **production** single-host install use the systemd installers instead —
+> plane reachable on the loopback address and runs mock adapters. For an
+> existing single-host installation, see the [production Compose stack](docs/production-compose.md).
+> A fresh single-host install can also use the systemd installers —
 > `deploy/install-control-plane.sh` (binds `127.0.0.1:7800` by default; pass
 > `--listen 0.0.0.0` only with TLS) and `deploy/install-node.sh` (creates an
 > unprivileged `agentgrid` user, installs a hardened systemd unit, and scrubs the

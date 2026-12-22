@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+# Existing node.env is a trusted shell file, mounted only on the node.
+set -a
+. /run/secrets/node_env
+set +a
+test -s "$AGENTGRID_DATA_DIR/credential.json" || test -n "${AGENTGRID_ENROLL_TOKEN:-}"
+test -S /var/run/docker.sock
+printf "%s" "$AG_COMPOSE_PROJECT" >/tmp/compose-project
+exec agentgrid-node-daemon

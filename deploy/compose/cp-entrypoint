@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+umask 077
+AGENTGRID_JWT_SECRET="$(cat /run/secrets/jwt)"
+export AGENTGRID_JWT_SECRET
+[ -n "$AGENTGRID_JWT_SECRET" ]
+# Fail closed on a missing bind mount, instead of creating a second database.
+test -s "$AGENTGRID_DB"
+exec agentgrid-control-plane

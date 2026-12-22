@@ -1,0 +1,126 @@
+# Linux, single host. Run deploy/compose/prepare.sh before building.
+name: agentgrid-production
+
+x-build: &build
+  context: ./target/compose-context
+  network: host
+  args:
+    UID: ${AG_UID:?set AG_UID}
+    GID: ${AG_GID:?set AG_GID}
+
+x-service: &service
+  restart: unless-stopped
+  init: true
+  user: "${AG_UID}:${AG_GID}"
+  network_mode: host
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+x-health: &health
+  interval: 15s
+  timeout: 5s
+  start_period: 30s
+  retries: 4
+
+services:
+  gateway:
+    <<: *service
+    build: {<<: *build, target: gateway}
+    environment:
+      AGENTGRID_SERVER: http://127.0.0.1:${AG_PORT:-7800}
+      AGENTGRID_GATEWAY_TOKEN_FILE: /bridge/gateway.token
+    volumes:
+      - ${AG_STATE:?set AG_STATE}/bridge:/bridge
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", "test -S /bridge/gateway.sock && pgrep -f '^/usr/bin/python3 /usr/local/bin/gateway-bridge.py listen' >/dev/null"]
+
+  control-plane:
+    <<: *service
+    build: {<<: *build, target: control-plane}
+    depends_on:
+      gateway: {condition: service_healthy}
+    working_dir: /state
+    stop_grace_period: 45s
+    environment:
+      AGENTGRID_LISTEN: 127.0.0.1:${AG_PORT:-7800}
+      AGENTGRID_DB: /state/control-plane.db
+      AGENTGRID_ARTIFACT_ROOT: ${AG_ROOT}/artifacts
+      AGENTGRID_PROJECT_ROOT: ${AG_ROOT}/projects
+      AGENTGRID_WEB_ROOT: /opt/web
+      AGENTGRID_GATEWAY_BIN: /usr/local/bin/gateway-bridge.py
+      AGENTGRID_GATEWAY_TOKEN_FILE: /bridge/gateway.token
+      AGENTGRID_GATEWAY_LOG: /state/gateway.log
+    secrets: [jwt]
+    volumes:
+      - ${AG_STATE}/cp:/state
+      - ${AG_STATE}/bridge:/bridge
+      - ${AG_ROOT:?set AG_ROOT}/artifacts:${AG_ROOT}/artifacts
+      - ${AG_ROOT}/projects:${AG_ROOT}/projects
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${AG_PORT:-7800}/health/ready"]
+
+  opencode:
+    <<: *service
+    network_mode: bridge
+    dns: ["${AG_DNS:-1.1.1.1}"]
+    build: {<<: *build, target: opencode}
+    volumes:
+      - ${AG_STATE}/opencode:/home/agentgrid
+      - ${AG_STATE}/tmp:${AG_STATE}/tmp
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", "pgrep -f 'opencode serve --service' >/dev/null && test -s /home/agentgrid/.local/state/opencode/service.json"]
+
+  node:
+    <<: *service
+    build: {<<: *build, target: node}
+    depends_on:
+      control-plane: {condition: service_healthy}
+      opencode: {condition: service_healthy}
+    group_add: ["${AG_DOCKER_GID:?set AG_DOCKER_GID}"]
+    working_dir: ${AG_ROOT}/node1
+    stop_grace_period: 90s
+    environment:
+      AG_COMPOSE_PROJECT: ${COMPOSE_PROJECT_NAME}
+      AGENTGRID_SANDBOX: docker
+      AGENTGRID_SANDBOX_IMAGE: ${AG_RUNTIME_IMAGE:-agentgrid-agent-runtime:local}
+      TMPDIR: ${AG_STATE}/tmp
+      GIT_CONFIG_COUNT: "1"
+      GIT_CONFIG_KEY_0: credential.helper
+      GIT_CONFIG_VALUE_0: "!f() { if test \"$$1\" = get; then git credential-store --file /run/secrets/git_credentials get; fi; }; f"
+    secrets: [node_env, git_credentials]
+    volumes:
+      # Paths mounted by the host daemon into project containers must be identical.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${AG_ROOT}/node1:${AG_ROOT}/node1
+      - ${AG_ROOT}/projects:${AG_ROOT}/projects
+      - ${AG_STATE}/tmp:${AG_STATE}/tmp
+      - type: bind
+        source: ${AG_LOCAL_REPO:?set AG_LOCAL_REPO}
+        target: ${AG_LOCAL_REPO}
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      <<: *health
+      test: ["CMD-SHELL", "test -n \"$$(find heartbeat.stamp -mmin -2 -print)\" && pgrep -x agentgrid-node- >/dev/null"]
+
+  cloudflared:
+    profiles: [tunnel]
+    <<: *service
+    build: {<<: *build, target: cloudflared}
+    depends_on:
+      control-plane: {condition: service_healthy}
+    command: ["--metrics", "127.0.0.1:${AG_METRICS_PORT:-20242}", "--protocol", "http2", "--url", "http://127.0.0.1:${AG_PORT:-7800}"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:${AG_METRICS_PORT:-20242}/ready"]
+
+secrets:
+  jwt: {file: "${AG_STATE}/jwt"}
+  git_credentials: {file: "${AG_GIT_CREDENTIALS:?set AG_GIT_CREDENTIALS}"}
+  node_env: {file: "${AG_ROOT}/node1/node.env"}
