@@ -51,6 +51,7 @@ fn label(value: &Value) -> Option<&str> {
 
 fn extract(events: &[Value], attempt: &Value, task: &Value) -> Value {
     let mut result = serde_json::json!({
+        "route":super::step_models::route(task),
         "attempt":attempt["id"], "number":attempt["number"], "max":task["max_attempts"],
         "adapter":attempt["adapter"], "exit":attempt["exit_code"]
     });
@@ -141,6 +142,7 @@ impl ControlPlane {
             for step in steps.iter_mut().filter(|s| failed(s)).take(3) {
                 if let Some(task) = step["task_id"].as_str() {
                     if let Ok(data) = self.failure_data(task).await {
+                        step["route"] = data["route"].clone();
                         step["diagnostic"] = data;
                     }
                 }
@@ -163,11 +165,15 @@ pub(super) fn explain(id: &str, projection: &Value, details: bool) -> String {
         .take(if details { 3 } else { 1 })
     {
         let sid = label(&step["step_id"]).unwrap_or("шаг");
+        let sid = super::step_models::step_name(sid);
         let _ = writeln!(out, "⚠ {sid} — {}", brief(step));
         if !details {
             break;
         }
         let d = &step["diagnostic"];
+        if let Some(route) = step["route"].as_str() {
+            let _ = writeln!(out, "[{route}]");
+        }
         if let Some(adapter) = label(&d["adapter"]) {
             let _ = write!(out, "{adapter}");
             if let Some(secs) = d["seconds"].as_i64() {

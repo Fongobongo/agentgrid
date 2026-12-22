@@ -24,6 +24,7 @@
 //!           /projects /project [new <name>|<name>] /whoami
 
 mod failures;
+mod step_models;
 
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -918,7 +919,8 @@ impl ControlPlane {
     }
     async fn show(&self, id: &str) -> Result<String> {
         if id.starts_with("wfr-") {
-            let (status, projection) = self.run_snapshot(id).await?;
+            let (status, mut projection) = self.run_snapshot(id).await?;
+            self.add_step_routes(&mut projection).await;
             return Ok(fmt_run_summary(id, &status, &projection, &self.base));
         }
         let r = self.get(&format!("/v1/tasks/{}", enc(id))).send().await?;
@@ -1033,7 +1035,7 @@ impl ControlPlane {
         let mut last_update = started;
         let mut failures = 0;
         loop {
-            let (status, proj) = match self.run_snapshot(run_id).await {
+            let (status, mut proj) = match self.run_snapshot(run_id).await {
                 Ok(snapshot) => snapshot,
                 Err(err) => {
                     failures += 1;
@@ -1051,6 +1053,7 @@ impl ControlPlane {
                 st,
                 "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready"
             ) {
+                self.add_step_routes(&mut proj).await;
                 return Ok(fmt_run_summary(run_id, st, &proj, &self.base));
             }
             if started.elapsed() >= ASSEMBLY_WAIT_LIMIT {
@@ -3674,7 +3677,9 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
         } else {
             s["verdict"].as_str().unwrap_or("-")
         };
-        out.push_str(&format!("- {sid} [{role}] {verdict}\n"));
+        let sid = step_models::step_name(sid);
+        let route = s["route"].as_str().unwrap_or(role);
+        out.push_str(&format!("- {sid} [{route}] {verdict}\n"));
         if role != "collector" || verdict == "failed" || s["status"] == "failed" {
             continue;
         }
@@ -4109,7 +4114,7 @@ fn assembly_progress(run_id: &str, projection: &serde_json::Value, elapsed: Dura
                     _ if step["role"] == "verifier" => "проверка изменений",
                     _ => "выполнение задачи",
                 };
-                active.push(format!("{label} ({})", id.chars().take(32).collect::<String>()));
+                active.push(format!("{label} ({})", step_models::step_name(id).chars().take(32).collect::<String>()));
             }
             Some("blocked" | "failed" | "cancelled") => stopped += 1,
             _ => waiting += 1,
