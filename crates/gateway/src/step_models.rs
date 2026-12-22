@@ -4,7 +4,7 @@ use std::time::Duration;
 
 pub(super) fn step_name(id: &str) -> &str {
     if id == "front" {
-        "intake"
+        "reception"
     } else {
         id
     }
@@ -78,7 +78,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_intake_is_renamed_and_the_actual_provider_survives_fallback() {
+    fn only_reception_is_renamed_and_the_actual_provider_survives_fallback() {
         let mut steps = Vec::new();
         for (id, model) in [
             ("front", "ag-agentrouter/deepseek-v4.1-flash"),
@@ -90,7 +90,7 @@ mod tests {
             steps.push(json!({"step_id":id,"route":route(&task),"verdict":"succeeded"}));
         }
         let text = crate::fmt_run_summary("wfr-test", "succeeded", &json!({"steps":steps}), "");
-        assert!(text.contains("intake [agentrouter · deepseek-v4.1-flash]"));
+        assert!(text.contains("reception [agentrouter · deepseek-v4.1-flash]"));
         assert!(text.contains("arch [tokenharbor-front · deepseek-v4.1-flash:free]"));
         assert!(text.contains("w1 [nvidia · nemotron]"));
         assert!(!text.contains("private"));
