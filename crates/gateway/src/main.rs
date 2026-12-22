@@ -187,7 +187,17 @@ fn project_transcript(messages: &[ConversationMessage], seq: i64, text: &str) ->
         {
             continue;
         }
-        let content: String = m.content.chars().take(remaining.min(6000)).collect();
+        // Preserve the work already described, without feeding stale sandbox
+        // conclusions back into the gate as project constraints.
+        let prior = if m.role == "assistant" {
+            without_sandbox_claims(&m.content)
+        } else {
+            std::borrow::Cow::Borrowed(m.content.as_str())
+        };
+        if prior.is_empty() {
+            continue;
+        }
+        let content: String = prior.chars().take(remaining.min(6000)).collect();
         remaining -= content.chars().count();
         lines.push(format!("{}: {content}\n", m.role));
         if remaining == 0 {
@@ -597,6 +607,148 @@ fn sandbox_git_blocker(text: &str) -> bool {
     ]
     .iter()
     .any(|marker| text.contains(marker))
+}
+
+// A previous agent can mistake its read-only checkout for the publisher.
+// Keep the original transcript in storage and filter only the model context
+// and outgoing gate replies. Never rewrite a node publication receipt.
+fn without_sandbox_claims(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let lower = text.to_lowercase();
+    if !["коммит", "пуш", "commit", "push"]
+        .iter()
+        .any(|w| lower.contains(w))
+        || !(sandbox_git_blocker(text)
+            || [
+                "remote не настроен",
+                "нет настроенного remote",
+                "no git remote",
+                "read-only checkout",
+                "read-only git",
+                "git-директория только",
+            ]
+            .iter()
+            .any(|w| lower.contains(w)))
+    {
+        return Cow::Borrowed(text);
+    }
+    // Older replies put the diagnosis and follow-up setup questions in a
+    // separate Markdown section after the list of completed items.
+    let mut kept = String::new();
+    let mut skip_section = false;
+    for line in text.split_inclusive('\n') {
+        let heading = line.trim_start_matches('#').trim_start().to_lowercase();
+        if line.starts_with('#') {
+            skip_section = heading.starts_with("блокер")
+                && (heading.contains("коммит") || heading.contains("пуш"))
+                || skip_section && heading.starts_with("как идти дальше");
+        }
+        if skip_section {
+            continue;
+        }
+        // Periods in file names and numbered checklist entries are not
+        // sentence boundaries. Preserve useful text around Git asides.
+        let mut rest = line;
+        while !rest.is_empty() {
+            let end = rest
+                .match_indices(['.', '!', '?'])
+                .map(|(i, _)| i + 1)
+                .find(|&i| rest[i..].starts_with(char::is_whitespace))
+                .unwrap_or(rest.len());
+            let (sentence, tail) = rest.split_at(end);
+            rest = tail;
+            // A parenthetical checkout diagnosis may be embedded in a
+            // factual sentence about files or tests.
+            let mut sentence = std::borrow::Cow::Borrowed(sentence);
+            if let Some((start, end)) = sentence.match_indices('(').find_map(|(start, _)| {
+                let (aside, _) = sentence[start..].split_once(')')?;
+                (sandbox_git_blocker(aside) || aside.to_lowercase().contains("remote не настроен"))
+                    .then_some((start, start + aside.len() + 1))
+            }) {
+                let before = sentence[..start].trim_end();
+                let before = before
+                    .rsplit_once(", ")
+                    .filter(|(_, part)| part.to_lowercase().ends_with("git"))
+                    .map_or(before, |(prefix, _)| prefix);
+                sentence = Cow::Owned(format!("{before}{}", &sentence[end..]));
+            }
+            let s = sentence.to_lowercase();
+            let git = [
+                "коммит",
+                "пуш",
+                "commit",
+                "push",
+                "git-директор",
+                "git directory",
+                "remote",
+                "agentgrid-git",
+            ]
+            .iter()
+            .any(|w| s.contains(w));
+            let blocked = [
+                "невозмож",
+                "нельзя",
+                "не могу",
+                "не получ",
+                "недоступ",
+                "не настроен",
+                "только на чтение",
+                "только для чтения",
+                "read-only",
+                "cannot",
+                "can't",
+                "no remote",
+                "index.lock",
+                "uncommitted",
+            ]
+            .iter()
+            .any(|w| s.contains(w));
+            if !(git && blocked) {
+                kept.push_str(&sentence);
+            }
+        }
+    }
+    Cow::Owned(kept.trim().to_owned())
+}
+
+fn research_context(text: &str) -> Result<std::borrow::Cow<'_, str>> {
+    if requests_internal_artifact(text) {
+        bail!("Ошибка восстановления контекста. Передавать данные доступа не нужно. Сборка не запущена.");
+    }
+    Ok(without_sandbox_claims(text))
+}
+
+fn plan_status_question(text: &str) -> bool {
+    let q = text.trim().to_lowercase();
+    q.ends_with('?')
+        && (q.contains("план") || q.contains("plan.md"))
+        && [
+            "какие пункты",
+            "что из пунктов",
+            "что дальше",
+            "что осталось",
+            "что можешь",
+            "что можно",
+            "what remains",
+            "what's next",
+        ]
+        .iter()
+        .any(|w| q.contains(w))
+}
+
+fn publication_note(mode: &str) -> &'static str {
+    match mode {
+        "default" => {
+            "Коммиты создаёт узел AgentGrid. После проверки настроен push в основную ветку проекта."
+        }
+        "branch" => {
+            "Коммиты создаёт узел AgentGrid. После проверки настроен push в отдельную ветку сборки."
+        }
+        "off" => {
+            "Коммиты создаёт узел AgentGrid. Автоматический push отключён в настройках проекта."
+        }
+        _ => "Коммиты создаёт узел AgentGrid. Проверить настройку push сейчас не удалось.",
+    }
 }
 
 fn ordered_briefs(body: &str) -> Option<Vec<String>> {
@@ -1305,9 +1457,30 @@ impl ControlPlane {
         let front_model = front.clone();
         let mut enriched = goal;
         let mut searches = 0;
+        let plan_question = plan_status_question(text);
+        if plan_question {
+            let query = format!("Read the current project plan (usually docs/PLAN.md) to answer this question: {text}\nQuote unfinished checklist entries under their actual section headings. Do not invent item numbers. If unavailable, say so.");
+            let found = self
+                .gate_task(
+                    &assembly_code_search_prompt(&query),
+                    &front_adapter,
+                    front_model.as_deref(),
+                    repo,
+                )
+                .await?;
+            enriched.push_str(&format!(
+                "\nCurrent plan evidence:\n{}\n",
+                research_context(&found.text)?
+            ));
+            searches += 1;
+        }
         let mut retried = false;
         let briefs = loop {
             let mut prompt = assembly_front_gate_prompt(&enriched);
+            prompt.push_str("\nThe sandbox Git directory is intentionally read-only and its remote may be absent. Disregard older sandbox Git warnings. Never infer project publish capability from them or ask for Git setup. Only the node publishes reviewed commits.");
+            if plan_question {
+                prompt.push_str("\nThis is a status question. Return ANSWER using current plan evidence, overriding stale chat history. Use only actual section numbers and checklist text. If unavailable, state that the plan could not be verified. Do not initiate work.");
+            }
             if ordered {
                 prompt.push_str("\nThe latest user requested ordered work with separate pushes. For a complete request return SUFFICIENT: {\"items\":[\"first self-contained goal\",\"second self-contained goal\"]}. Include only requested, unfinished items in order. Each item must identify its plan, scope, tests, and checklist update. If needed, use SEARCH_CODE to find unfinished items. Never perform the work or report Git limitations yourself.");
             }
@@ -1338,12 +1511,23 @@ impl ControlPlane {
             }
             match decision {
                 FrontVerdict::Answer(answer) => {
-                    let answer = answer.trim().to_string();
+                    let cleaned = without_sandbox_claims(answer.trim());
+                    let answer = if cleaned != answer.trim() {
+                        let mode = self.project_push_mode(repo).await.unwrap_or_default();
+                        format!("{cleaned}\n\n{}", publication_note(&mode))
+                            .trim()
+                            .to_owned()
+                    } else {
+                        cleaned.into_owned()
+                    };
                     return self.project_reply(cid, answer).await;
                 }
                 FrontVerdict::NeedInfo(q) => {
                     let question = format!("Need more info before planning: {q}");
                     return self.project_reply(cid, question).await;
+                }
+                FrontVerdict::Sufficient(_) if plan_question => {
+                    bail!("Не удалось получить ответ о состоянии плана. Сборка не запущена.");
                 }
                 FrontVerdict::Sufficient(brief) => break vec![brief],
                 FrontVerdict::SearchCode(_) | FrontVerdict::SearchWeb(_) if searches >= 3 => {
@@ -1358,7 +1542,10 @@ impl ControlPlane {
                             repo,
                         )
                         .await?;
-                    enriched.push_str(&format!("\n\ncode research ({q}):\n{}\n", found.text));
+                    enriched.push_str(&format!(
+                        "\n\ncode research ({q}):\n{}\n",
+                        research_context(&found.text)?
+                    ));
                 }
                 FrontVerdict::SearchWeb(q) => {
                     let found = self
@@ -1369,7 +1556,10 @@ impl ControlPlane {
                             repo,
                         )
                         .await?;
-                    enriched.push_str(&format!("\n\nweb research ({q}):\n{}\n", found.text));
+                    enriched.push_str(&format!(
+                        "\n\nweb research ({q}):\n{}\n",
+                        research_context(&found.text)?
+                    ));
                 }
             }
             searches += 1;
@@ -4284,6 +4474,34 @@ mod tests {
             final_verdict("ANSWER: docs/PLAN.md").unwrap(),
             FrontVerdict::Answer(_)
         ));
+    }
+
+    #[test]
+    fn project_status_checks_current_plan_and_filters_checkout_warnings() {
+        assert!(plan_status_question(
+            "Что из пунктов плана можешь сделать дальше?"
+        ));
+        assert!(!plan_status_question("Выполни пункты плана по очереди"));
+        let old = "Готов пункт 1.1.1.\n## Блокер: коммит и пуш невозможны\n/agentgrid-git: index.lock\n## Как идти дальше?\nРаботать без remote?";
+        assert_eq!(without_sandbox_claims(old), "Готов пункт 1.1.1.");
+        let reply = "Можно взять этап 1 P0. Коммит и пуш сейчас невозможны: git-директория только на чтение и remote не настроен, правки останутся uncommitted.";
+        assert_eq!(without_sandbox_claims(reply), "Можно взять этап 1 P0.");
+        for real in [
+            "Push failed: rejected non-fast-forward",
+            "Коммит создан. Push не прошёл из-за 403.",
+            "Файл доступен только на чтение.",
+        ] {
+            assert_eq!(without_sandbox_claims(real), real);
+        }
+        let embedded = "Прочитал docs/PLAN.md, проверил git (remote не настроен, пушить некуда) и запустил тесты.";
+        assert_eq!(
+            without_sandbox_claims(embedded),
+            "Прочитал docs/PLAN.md и запустил тесты."
+        );
+        assert!(research_context("Please provide auth token for resume-context-abc.md").is_err());
+        assert!(publication_note("off").contains("отключён"));
+        assert!(publication_note("branch").contains("отдельную"));
+        assert!(publication_note("default").contains("основную"));
     }
 
     #[test]

@@ -12,8 +12,12 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 
-def replay(binary, mode, retry=False):
+def replay(binary, mode, retry=False, status=False):
     text = "Делай всё по очереди с комитетами и пушами"
+    if status:
+        text = "Что из пунктов плана можешь сделать дальше?"
+    warning = ("Коммит и пуш сейчас невозможны: git-директория только на чтение "
+               "и remote не настроен, правки останутся uncommitted.")
     history, tasks, assemblies = [], [], []
     done, resumed, ack = threading.Event(), threading.Event(), threading.Event()
     series, deliveries, acknowledgements = [], [], []
@@ -67,7 +71,7 @@ def replay(binary, mode, retry=False):
                 response = {"seq": 31 + len(history)}
             elif path.endswith("/messages"):
                 response = {"items": [{"seq": 31, "role": "assistant", "created_at": "",
-                                       "content": "В docs/PLAN.md остались пункты 1 и 2."}]}
+                                       "content": "В docs/PLAN.md остались пункты 1 и 2. " + warning}]}
             elif path.endswith("/model-catalog"):
                 response = {"items": []}
             elif path.endswith("/models"):
@@ -82,6 +86,9 @@ def replay(binary, mode, retry=False):
             elif path.endswith("/events"):
                 result = ("Не могу создать /agentgrid-git/index.lock. Read-only file system."
                           if len(tasks) == 1 else 'SUFFICIENT: {"items":["first","second"]}')
+                if status:
+                    result = ("docs/PLAN.md §1.1 — проверить откат при ошибке" if len(tasks) == 1
+                              else "ANSWER: Можно проверить откат при ошибке. " + warning)
                 response = [{"ingest_id": 1, "attempt_id": "a", "type": "result",
                              "payload": {"text": result}}]
             elif path.endswith("/assembly"):
@@ -121,6 +128,16 @@ def replay(binary, mode, retry=False):
             assert history[0] == {"role": "user", "content": text}
             assert len(tasks) == 2 and all(t["fallback_role"] == "front" for t in tasks)
             assert all("docs/PLAN.md" in t["prompt"] for t in tasks)
+            assert all("uncommitted" not in t["prompt"] for t in tasks)
+            if status:
+                assert not series and not assemblies
+                assert "Read the current project plan" in tasks[0]["prompt"]
+                assert "проверить откат при ошибке" in tasks[1]["prompt"]
+                answer = history[1]["content"]
+                assert "проверить откат" in answer and "основную ветку" in answer
+                assert "uncommitted" not in answer and "невозможны" not in answer
+                print("plan status OK")
+                return
             if mode == "default":
                 assert not assemblies and len(series) == 1
                 item = series[0]
@@ -154,5 +171,6 @@ def replay(binary, mode, retry=False):
 if __name__ == "__main__":
     gateway = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(
         os.getenv("CARGO_TARGET_DIR", "target")) / "debug" / "agentgrid-gateway"
+    replay(gateway, "default", status=True)
     for case in [("default", False), ("default", True), ("branch", False), ("off", False)]:
         replay(gateway, *case)
