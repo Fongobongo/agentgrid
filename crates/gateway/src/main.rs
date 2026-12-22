@@ -24,6 +24,8 @@
 //!           /projects /project [new <name>|<name>] /whoami
 
 mod failures;
+mod receipt;
+mod pending_run;
 mod step_models;
 
 use std::sync::{Arc, Mutex, RwLock};
@@ -763,6 +765,7 @@ fn plan_status_question(text: &str) -> bool {
             "видишь",
             "сколько",
             "что из пунктов",
+            "что из плана",
             "что дальше",
             "что осталось",
             "что можешь",
@@ -1768,11 +1771,11 @@ impl ControlPlane {
                 serde_json::to_string(&briefs)?
             )
             .into();
-            let summary = self.run_project_item(request, progress).await?;
+            let summary = self.run_project_item(cid, request, progress).await?;
             return self.project_reply(cid, format!("Режим публикации проекта — {mode}. Пункты объединены в одну последовательную сборку.\n{summary}")).await;
         }
         request["goal"] = briefs[0].clone().into();
-        let summary = self.run_project_item(request, progress).await?;
+        let summary = self.run_project_item(cid, request, progress).await?;
         self.project_reply(cid, summary).await
     }
 
@@ -1788,6 +1791,7 @@ impl ControlPlane {
 
     async fn run_project_item(
         &self,
+        cid: &str,
         request: serde_json::Value,
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
     ) -> Result<String> {
@@ -1804,7 +1808,12 @@ impl ControlPlane {
             .filter(|id| !id.is_empty())
             .ok_or_else(|| anyhow::anyhow!("missing assembly id"))?
             .to_string();
-        self.await_run_answer(&run_id, progress).await
+        let checkpoint = progress.and_then(|(_, _, chat)| pending_run::save(self, *chat, cid, &run_id));
+        let answer = self.await_run_answer(&run_id, progress).await;
+        if let Some(path) = checkpoint {
+            let _ = std::fs::remove_file(path);
+        }
+        answer
     }
 
     async fn project_env(&self, repo: &str) -> Result<serde_json::Value> {
@@ -4259,6 +4268,7 @@ impl ChatProvider for Telegram {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>> {
         let tg = self;
         Box::pin(async move {
+            pending_run::resume(&tg, &ctl);
             let reports = Telegram::from_state(Arc::clone(&state));
             let report_ctl = ctl.clone();
             tokio::spawn(async move {
@@ -4417,6 +4427,7 @@ impl ChatProvider for Telegram {
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
+                    let mut transcribed = false;
                     if text.trim().is_empty() {
                         if let Some(voice) = msg.get("voice") {
                             let file_id = voice
@@ -4435,7 +4446,15 @@ impl ChatProvider for Telegram {
                                         let b64 = base64::engine::general_purpose::STANDARD
                                             .encode(&bytes);
                                         match ctl.transcribe_voice(chat_id, b64, name).await {
-                                            Ok(t) => text = t,
+                                            Ok(t) if !t.trim().is_empty() => {
+                                                text = t;
+                                                transcribed = true;
+                                            }
+                                            Ok(_) => {
+                                                send_telegram_text(&client, &tg.url("sendMessage"), chat_id,
+                                                    "Не удалось разобрать речь. Повторите сообщение или напишите текст.", None).await;
+                                                continue;
+                                            }
                                             Err(e) => {
                                                 tracing::warn!("tg {chat_id}: transcription failed: {e}");
                                                 let err = "Не удалось распознать голосовое сообщение. Повторите попытку или отправьте текст.";
@@ -4483,7 +4502,11 @@ impl ChatProvider for Telegram {
                         .next()
                         .unwrap_or("")
                         .trim_start_matches('/');
+                    let message_id = msg["message_id"].as_i64().unwrap_or(0);
                     if matches!(cmd_only, "start" | "whoami") {
+                        if transcribed {
+                            receipt::send(&client, &tg.url("sendMessage"), chat_id, message_id, &text, true, false).await;
+                        }
                         tracing::info!("tg {chat_id}: open command {cmd_only}");
                         let how = if state.from_cp {
                             format!(
@@ -4522,9 +4545,7 @@ impl ChatProvider for Telegram {
                                 .insert(chat_id, id);
                         }
                     }
-                    let message_id = msg["message_id"].as_i64().unwrap_or(0);
-                    let preview: String = text.chars().take(100).collect();
-                    tracing::info!("tg {chat_id}: {preview}");
+                    tracing::info!("tg {chat_id}: received message {message_id}");
                     // Audit X-G1: handle each update on its own task —
                     // dispatch can wait up to 300 s for a task's answer, and
                     // awaiting it inline froze the whole bot (no /cancel, no
@@ -4553,6 +4574,7 @@ impl ChatProvider for Telegram {
                     let typing_url = tg.url("sendChatAction");
                     let typing_client = Arc::clone(&client);
                     tokio::spawn(async move {
+                        receipt::send(&client2, &reply_url, chat_id, message_id, &text, transcribed, show_typing).await;
                         // Send the first status before dispatch so even a
                         // quick answer shows "typing…", then keep it alive
                         // every 4 s while the agent works.
