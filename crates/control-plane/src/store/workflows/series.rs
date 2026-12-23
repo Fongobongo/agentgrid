@@ -70,7 +70,7 @@ impl Store {
              WHERE r.name=? AND r.push_mode='default' AND c.id=? AND t.chat_id=?")
             .bind(repo).bind(conversation).bind(chat).fetch_one(&mut *tx).await?;
         req.goal = goals[0].clone();
-        let run = Self::insert_assembly(&mut tx, &req, limit).await?;
+        let run = self.insert_assembly(&mut tx, &req, limit).await?;
         let id = Uuid::new_v4().to_string();
         sqlx::query("INSERT INTO assembly_series
             (id,chat_id,message_id,conversation_id,project_id,branch,goals,request,run_id,updated_at)
@@ -160,7 +160,7 @@ impl Store {
                 req.goal = goals[next].clone();
                 req.base_commit = Some(commit.to_owned());
                 // Every goal was validated against the server limit at registration.
-                let new = Self::insert_assembly(&mut tx, &req, req.goal.len()).await?;
+                let new = self.insert_assembly(&mut tx, &req, req.goal.len()).await?;
                 report.push_str(&format!("\nСледующий пункт · {}", new.id));
                 successor = Some(new.id);
                 status = "running";

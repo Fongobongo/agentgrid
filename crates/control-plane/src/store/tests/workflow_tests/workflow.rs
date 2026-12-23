@@ -1440,12 +1440,25 @@ async fn check_monitor_activity(reply: &str, resumed: bool) {
     s.write_one(sqlx::query(
         "UPDATE workflow_steps SET last_monitored_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 minutes') WHERE run_id=?",
     ).bind(&run.id)).await.unwrap();
+    s.ingest_events(&worker.attempt_id, &IngestEventsRequest {
+        events: vec![IncomingEvent {
+            sequence: 1,
+            r#type: agentgrid_common::EventType::Tool,
+            payload: serde_json::json!({"name":"edit","error":false,"input":"secret tool text"}),
+        }],
+    }).await.unwrap();
+    assert!(s.tick_workflow_run(&run.id).await.unwrap().is_empty());
+    s.write_one(sqlx::query(
+        "UPDATE task_events SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 minutes') WHERE attempt_id=?",
+    ).bind(&worker.attempt_id)).await.unwrap();
     let monitor_created = s.tick_workflow_run(&run.id).await.unwrap();
     assert_eq!(monitor_created.len(), 1, "one front-model health check");
     let monitor_task = monitor_created[0].clone();
     let view = s.show_task(&monitor_task).await.unwrap().unwrap();
     assert_eq!(view.adapter, "mock", "front adapter is used for monitoring");
     assert!(view.prompt.contains("watching one worker"));
+    assert!(view.prompt.contains("edit ok"));
+    assert!(!view.prompt.contains("secret tool text"));
     assert!(
         view.prompt.contains("running for 36"),
         "elapsed since start: {}",
@@ -1477,7 +1490,7 @@ async fn check_monitor_activity(reply: &str, resumed: bool) {
             &worker.attempt_id,
             &IngestEventsRequest {
                 events: vec![IncomingEvent {
-                    sequence: 1,
+                    sequence: 2,
                     r#type: agentgrid_common::EventType::Tool,
                     payload: serde_json::json!({"name":"bash","error":false}),
                 }],
@@ -1555,7 +1568,7 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
     let mut store = temp_store().await;
     let limits = std::sync::Arc::make_mut(&mut store.limits);
     limits.default_task_timeout_secs = 3600;
-    limits.assembly_worker_timeout_secs = Some(10_800);
+
     store
         .create_repository(&agentgrid_common::CreateRepositoryRequest {
             name: "demo".into(),
@@ -1581,11 +1594,16 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
     };
     store.register_or_touch_node(&poll).await.unwrap();
     for mode in ["default", "branch", "off"] {
+        let timed = mode == "branch";
+        let monitored = mode != "off";
+        std::sync::Arc::make_mut(&mut store.limits).assembly_worker_timeout_secs =
+            timed.then_some(10_800);
         store.set_project_push_mode("demo", mode).await.unwrap();
         let run = store
             .create_assembly_run(
                 &agentgrid_common::AssemblyRequest {
                     goal: "update docs".into(),
+                    monitor_interval_secs: if monitored { 90 } else { 0 },
                     repository: Some("demo".into()),
                     auto_push: true,
                     post_merge_review: true,
@@ -1596,6 +1614,10 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
             )
             .await
             .unwrap();
+        let tpl = store.get_workflow_template(&run.template_id).await.unwrap().unwrap();
+        let budget = tpl.budget.unwrap();
+        assert_eq!(budget.max_wall_seconds.is_none(), monitored && !timed);
+        assert_eq!(budget.max_rounds, Some(50));
         store.set_project_push_mode("demo", "off").await.unwrap();
         for step in ["front", "arch", "worker", "collect", "verify"] {
             if step == "worker" {
@@ -1614,7 +1636,9 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
                 .unwrap()
                 .pop()
                 .unwrap();
-            let expected = if step == "worker" { 10_800 } else { 3600 };
+            let expected = if timed && step == "worker" { 10_800 } else { 3600 };
+            assert_eq!(a.monitor_managed, monitored && !timed && step == "worker");
+            assert_eq!(a.monitor_managed, replay.monitor_managed);
             assert_eq!(a.timeout_secs, expected, "initial {step}");
             assert_eq!(replay.timeout_secs, expected, "redelivered {step}");
             assert_eq!(a.read_only, matches!(step, "front" | "arch" | "verify"));
@@ -1927,4 +1951,21 @@ async fn assembly_architect_inherits_only_a_shared_front_chain() {
         ).bind(&created[0]).fetch_one(&s.pool).await.unwrap();
         assert_eq!(got, (expected.to_owned(), budget));
     }
+}
+
+#[tokio::test]
+async fn monitored_assembly_preserves_explicit_wall_budget() {
+    let store = temp_store().await;
+    let run = store.create_assembly_run(&agentgrid_common::AssemblyRequest {
+        goal: "explicit budget".into(),
+        auto_approve_plan: true,
+        monitor_interval_secs: 90,
+        budget: Some(agentgrid_common::WorkflowBudget {
+            max_wall_seconds: Some(7200),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }, 65536).await.unwrap();
+    let tpl = store.get_workflow_template(&run.template_id).await.unwrap().unwrap();
+    assert_eq!(tpl.budget.unwrap().max_wall_seconds, Some(7200));
 }

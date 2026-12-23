@@ -224,12 +224,13 @@ impl Store {
         prompt_limit: usize,
     ) -> Result<WorkflowRun> {
         let mut tx = self.write_txn().await?;
-        let run = Self::insert_assembly(&mut tx, req, prompt_limit).await?;
+        let run = self.insert_assembly(&mut tx, req, prompt_limit).await?;
         tx.commit().await?;
         Ok(run)
     }
 
     pub(super) async fn insert_assembly(
+        &self,
         tx: &mut sqlx::SqliteConnection,
         req: &agentgrid_common::AssemblyRequest,
         prompt_limit: usize,
@@ -310,7 +311,11 @@ impl Store {
             &format!("assembly-{}", &Uuid::new_v4().to_string()[..8]),
             &[front, arch],
             &if req.auto_approve_plan && req.budget.is_none() {
-                Some(agentgrid_common::default_assembly_budget())
+                let mut budget = agentgrid_common::default_assembly_budget();
+                if req.monitor_interval_secs > 0 && self.limits.assembly_worker_timeout_secs.is_none() {
+                    budget.max_wall_seconds = None;
+                }
+                Some(budget)
             } else {
                 req.budget.clone()
             },
@@ -967,7 +972,32 @@ impl Store {
                     if kind == "result" || idle < run.monitor_interval_secs as i64 {
                         continue;
                     }
-                    format!("last {kind} event {idle}s ago")
+                    // Summarize tool history without passing the worker's raw
+                    // output, commands, credentials or file contents to the monitor.
+                    let tools = sqlx::query(
+                        "SELECT json_extract(payload,'$.name') AS name, \
+                         json_extract(payload,'$.error') AS failed, created_at FROM task_events \
+                         WHERE attempt_id=? AND type='tool' ORDER BY sequence DESC LIMIT 8",
+                    )
+                    .bind(&aid)
+                    .fetch_all(&self.pool)
+                    .await?;
+                    let mut history = Vec::new();
+                    for tool in tools {
+                        let name = tool.try_get::<String, _>("name").unwrap_or_default();
+                        if name.is_empty() || name.len() > 48 || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-. ".contains(&c)) {
+                            continue;
+                        }
+                        let outcome = match tool.try_get::<i64, _>("failed") {
+                            Ok(1) => "error",
+                            Ok(0) => "ok",
+                            _ => "started",
+                        };
+                        let at: String = tool.try_get("created_at")?;
+                        let age = now_unix - iso_to_unix(&at).unwrap_or(now_unix);
+                        history.push(format!("{name} {outcome} {age}s ago"));
+                    }
+                    format!("last {kind} event {idle}s ago. Recent tools, newest first: {}", history.join(", "))
                 } else {
                     "no activity recorded".to_owned()
                 };
@@ -979,7 +1009,7 @@ impl Store {
                 let elapsed = (now_unix - started).max(0);
                 let prompt = agentgrid_common::assembly_monitor_prompt(
                     &format!(
-                        "{}\nCurrent worker assignment: {}\nYou are in a separate checkout. Its files, Git status, remote and permissions do not show the worker's progress. Do not infer a stall from them. If evidence is insufficient, respond OK. A retry must preserve the scope of this step.",
+                        "{}\nCurrent worker assignment: {}\nYou are in a separate checkout. Its files, Git status, remote and permissions do not show the worker's progress. Do not infer a stall from them. Silence alone is not proof of failure. Builds, tests and model calls can take a long time. If evidence is insufficient, respond OK. A retry must preserve the scope of this step.",
                         run.context.as_deref().unwrap_or("the original goal"),
                         step.prompt
                     ),
@@ -997,7 +1027,7 @@ impl Store {
                     .or(run.adapter.as_deref())
                     .unwrap_or("mock");
                 let req = CreateTaskRequest {
-                    fallback_role: None,
+                    fallback_role: Some("front".into()),
                     role_id: None,
                     adapter_env_overrides,
                     opencode_override,

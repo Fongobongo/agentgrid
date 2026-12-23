@@ -462,7 +462,6 @@ struct AnswerState {
 }
 
 const ASSEMBLY_PROGRESS_AFTER: Duration = Duration::from_secs(30 * 60);
-const ASSEMBLY_WAIT_LIMIT: Duration = Duration::from_secs(24 * 3600);
 
 /// How long the gateway waits before giving up on a task. The old fixed
 /// 300 s cap made Telegram say "still running (timed out)" while the task
@@ -1058,9 +1057,6 @@ impl ControlPlane {
             ) {
                 self.add_step_routes(&mut proj).await;
                 return Ok(fmt_run_summary(run_id, st, &proj, &self.base));
-            }
-            if started.elapsed() >= ASSEMBLY_WAIT_LIMIT {
-                return Ok(format!("Завершено ожидание в чате. Статус сборки — {st}. Проверьте /show {run_id}"));
             }
             if let Some((client, url, chat_id)) = progress {
                 if last_update.elapsed() >= ASSEMBLY_PROGRESS_AFTER {
@@ -5246,9 +5242,9 @@ mod tests {
 
     #[test]
     fn long_assembly_keeps_polling_after_the_first_progress_notice() {
-        let elapsed = Duration::from_secs(102 * 60);
+        let elapsed = Duration::from_secs(25 * 3600);
         assert!(elapsed >= ASSEMBLY_PROGRESS_AFTER);
-        assert!(elapsed < ASSEMBLY_WAIT_LIMIT);
+        assert!(assembly_progress("wfr-long", &serde_json::json!({}), elapsed).contains("1500 мин"));
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub struct SupervisedRun {
 #[allow(clippy::too_many_arguments)]
 pub async fn supervise_adapter(
     req: SpawnRequest,
+    monitor_managed: bool,
     cancel_url: String,
     cancel_client: Client,
     sink: Arc<EventSink>,
@@ -47,7 +48,7 @@ pub async fn supervise_adapter(
     let rss_before = crate::completion::child_peak_rss_kb();
     let bp = ProcessBackend.spawn(req)?;
     let pid = bp.pid;
-    let timeout = bp.timeout;
+    let timeout = (!monitor_managed).then_some(bp.timeout);
     let stdout = bp.stdout;
     let stderr = bp.stderr;
     let mut child = bp.child;
@@ -290,6 +291,7 @@ mod guard_kill_tests {
     async fn supervise(script: &str, id: &str, sink: Arc<EventSink>) -> Result<SupervisedRun> {
         supervise_adapter(
             spawn_request(script, id),
+            false,
             format!("http://unused/v1/node/attempts/{id}/cancel"),
             Client::new(),
             sink,
@@ -299,6 +301,45 @@ mod guard_kill_tests {
             Arc::new(CommandGuard::new(vec![], vec![])),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn monitored_worker_outlives_the_legacy_timeout() {
+        for managed in [false, true] {
+            let id = if managed { "watch" } else { "timed" };
+            let mut req = spawn_request("sleep 0.3", id);
+            req.timeout = Duration::from_millis(40);
+            let run = supervise_adapter(
+                req, managed, format!("http://unused/v1/node/attempts/{id}/cancel"),
+                Client::new(), test_sink(id), vec![], None, id,
+                Arc::new(CommandGuard::new(vec![], vec![])),
+            ).await.unwrap();
+            assert_eq!(run.kill_reason.as_deref(), (!managed).then_some("timeout"));
+            if managed { assert_eq!(run.code, 0); }
+        }
+    }
+
+    #[tokio::test]
+    async fn monitored_worker_still_honors_cancel() {
+        let id = "watch-cancel";
+        let _guard = crate::completion::CancelGuard::new(id);
+        let run = supervise_adapter(
+            spawn_request("sleep 5", id),
+            true,
+            format!("http://unused/v1/node/attempts/{id}/cancel"),
+            Client::new(),
+            test_sink(id),
+            vec![],
+            None,
+            id,
+            Arc::new(CommandGuard::new(vec![], vec![])),
+        );
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            crate::completion::notify_cancel(id).await;
+        };
+        let (result, _) = tokio::join!(run, cancel);
+        assert_eq!(result.unwrap().kill_reason.as_deref(), Some("cancelled"));
     }
 
     #[tokio::test]

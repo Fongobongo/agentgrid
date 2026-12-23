@@ -148,7 +148,7 @@ pub async fn run_validation(
         g2,
     ));
 
-    let verdict = wait_bounded(&mut child, timeout, attempt_id, client.clone(), cancel_url).await?;
+    let verdict = wait_bounded(&mut child, Some(timeout), attempt_id, client.clone(), cancel_url).await?;
     if crate::sandbox::project_container().is_some() {
         crate::sandbox::remove_sandbox_container(attempt_id).await;
     }

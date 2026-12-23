@@ -207,7 +207,11 @@ pub struct Assignment {
     #[serde(default)]
     pub toolchains: Vec<String>,
     pub number: u32,
-    /// Seconds before the node should forcibly kill the attempt.
+    /// The CP watches this assembly worker for inactivity. Older nodes
+    /// retain the finite timeout below when they ignore this field.
+    #[serde(default)]
+    pub monitor_managed: bool,
+    /// Seconds before the node should forcibly kill a timed attempt.
     pub timeout_secs: u64,
     /// Git remote URL; empty when the task runs in a plain directory.
     #[serde(default)]

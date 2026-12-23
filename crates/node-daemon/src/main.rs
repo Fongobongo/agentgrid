@@ -644,7 +644,7 @@ async fn drive_acp_session(
             .await;
             AcpResult { success: false, error_code: Some("cancelled".into()), session_id: Some(session_id.clone()), rate_limited: false }
         }
-        _ = tokio::time::sleep(timeout) => {
+        _ = completion::deadline((!assignment.monitor_managed).then_some(timeout)) => {
             terminate_group(pid);
             sandbox::remove_sandbox_container(&assignment.attempt_id).await;
             // Bound the reap so a child that ignores SIGTERM (or a pidfd that

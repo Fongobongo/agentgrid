@@ -97,6 +97,7 @@ fn finish_assignment(
         github_create: !planning && f.github_create,
         max_tokens: f.max_tokens.map(|v| v.max(0) as u64),
         max_cost_cents: f.max_cost_cents.map(|v| v.max(0) as u64),
+        monitor_managed: false,
         workflow_role: f.workflow_role,
         publication: None,
         role: f.role,
@@ -112,6 +113,18 @@ impl Store {
     async fn attach_workflow_inputs(&self, assignment: &mut Assignment) -> Result<()> {
         let refs = self.upstream_refs_for_task(&assignment.task_id).await?;
         (assignment.upstream_commits, assignment.upstream_task_ids) = refs.into_iter().unzip();
+        if assignment.workflow_role.as_deref() == Some("worker")
+            && self.limits.assembly_worker_timeout_secs.is_none()
+        {
+            assignment.monitor_managed = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM role_runs rr JOIN workflow_steps s ON s.id=rr.step_run_id \
+                 JOIN workflow_runs w ON w.id=s.run_id WHERE rr.task_id=? AND w.assembly=1 \
+                 AND w.monitor_interval_secs>0 AND w.status='running' AND s.status='running')",
+            )
+            .bind(&assignment.task_id)
+            .fetch_one(&self.pool)
+            .await?;
+        }
         if assignment.workflow_role.as_deref() == Some("verifier") {
             assignment.publication = sqlx::query_as::<_, (String, String)>(
                 "SELECT w.id, w.push_mode FROM role_runs rr JOIN workflow_steps s ON s.id=rr.step_run_id \

@@ -1270,6 +1270,7 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
         };
         let run = match process_supervisor::supervise_adapter(
             req,
+            assignment.monitor_managed,
             cancel_url.clone(),
             client.clone(),
             sink.clone(),

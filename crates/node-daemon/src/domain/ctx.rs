@@ -654,6 +654,7 @@ mod tests {
             github_issue: None,
             github_base_ref: None,
             github_create: false,
+            monitor_managed: false,
             workflow_role: None,
             publication: None,
             max_tokens: None,

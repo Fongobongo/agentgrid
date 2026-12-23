@@ -67,12 +67,23 @@ setup after migration. The first transcription may download model weights.
 For an offline migration, also transfer the trusted Hugging Face model cache
 to `node1/stt/huggingface` on the destination.
 
-Production Compose gives each assembly worker three hours of wall-clock time
-per attempt. Set `AGENTGRID_ASSEMBLY_WORKER_TIMEOUT_SECS` in the Compose
-environment and recreate the control plane to change it for newly created
-worker tasks. Positive values are bounded to 60–86400 seconds. Set it to
-`0` to inherit the ordinary task timeout. Other steps retain their existing
-limits. A timeout can leave a partial patch in the attempt artifacts.
+Telegram assemblies use inactivity monitoring by default. After 90 seconds
+without a worker tool or output event, the control plane can schedule a
+read-only check by the intake model (`reception`). The check receives the age
+of the last event and a short tool history. If work resumes while the check
+runs, the control plane discards any stale request to stop or retry.
+Checks need a free execution slot. If none is available, the check waits
+in the queue. A failed or inconclusive check leaves the worker running.
+
+Set `AGENTGRID_ASSEMBLY_WORKER_TIMEOUT_SECS` in the Compose environment
+and recreate the control plane to change the policy. With the default `0`,
+monitored workers have no fixed deadline and new monitored assemblies omit
+the automatic four-hour ceiling. Unmonitored workers retain the ordinary
+task timeout. A positive value (60–86400 seconds) sets a fixed worker deadline
+and restores the standard automatic assembly budget. Explicit run budgets,
+manual cancellation, validation timeouts and resource limits still apply.
+Upgrade the node alongside the control plane. Older nodes use the finite
+compatibility timeout carried by each assignment.
 
 During an assembly the gateway sends a short progress report every 30 minutes.
 Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate

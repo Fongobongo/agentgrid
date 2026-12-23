@@ -203,9 +203,18 @@ pub enum BoundedExit {
     Cancelled,
 }
 
+/// Monitored workers are stopped by the CP's cancellation path. All other
+/// attempts and every validation command keep their ordinary deadline.
+pub async fn deadline(timeout: Option<std::time::Duration>) {
+    match timeout {
+        Some(duration) => tokio::time::sleep(duration).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 pub async fn wait_bounded(
     child: &mut tokio::process::Child,
-    timeout: std::time::Duration,
+    timeout: Option<std::time::Duration>,
     attempt_id: &str,
     cancel_client: reqwest::Client,
     cancel_url: String,
@@ -215,7 +224,7 @@ pub async fn wait_bounded(
             let code = status?.code().unwrap_or(-1);
             Ok(BoundedExit::Exited(code))
         }
-        _ = tokio::time::sleep(timeout) => Ok(BoundedExit::TimedOut),
+        _ = deadline(timeout) => Ok(BoundedExit::TimedOut),
         _ = wait_for_cancel(attempt_id, cancel_client, cancel_url) => Ok(BoundedExit::Cancelled),
     }
 }
