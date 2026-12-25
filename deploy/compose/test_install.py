@@ -53,11 +53,14 @@ class Deployment(unittest.TestCase):
             db.execute("INSERT INTO attempts VALUES(?)", (str(self.root / "node1/work/a"),))
 
     def test_roundtrip(self):
+        with (self.root / "compose/compose.env").open("a") as out:
+            out.write("AGENTGRID_MAX_CONCURRENCY=5\nAGENTGRID_RESERVE_FRONT_SLOT=1\n")
         install.backup(self.root)
         (archive,) = (self.root / "backups").glob("*.tar.gz")
         self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
         install.verify_backup(archive)
-        install.restore(archive, self.dest, Path("/other"))
+        settings = install.restore(archive, self.dest, Path("/other"))
+        self.assertEqual(settings, {"AGENTGRID_MAX_CONCURRENCY":"5", "AGENTGRID_RESERVE_FRONT_SLOT":"1"})
         self.assertEqual((self.dest / "compose/jwt").read_text(), "private")
         self.assertFalse((self.dest / "compose/compose.env").exists())
         self.assertEqual(

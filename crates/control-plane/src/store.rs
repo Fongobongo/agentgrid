@@ -166,6 +166,7 @@ pub(crate) struct StoreLimits {
     pub(crate) default_task_timeout_secs: u64,
     /// Optional wall-clock limit for implementation steps of an assembly.
     pub(crate) assembly_worker_timeout_secs: Option<u64>,
+    pub(crate) reserve_front_slot: bool,
 }
 
 impl Default for StoreLimits {
@@ -179,6 +180,7 @@ impl Default for StoreLimits {
             max_load_per_cpu: 2.0,
             default_task_timeout_secs: 3600,
             assembly_worker_timeout_secs: None,
+            reserve_front_slot: false,
         }
     }
 }
@@ -207,6 +209,7 @@ impl StoreLimits {
             min_free_disk_mb: u64_env("AGENTGRID_MIN_FREE_DISK_MB", defaults.min_free_disk_mb),
             cpus_per_node: f64_env("AGENTGRID_CPUS_PER_NODE", defaults.cpus_per_node),
             max_load_per_cpu: f64_env("AGENTGRID_MAX_LOAD_PER_CPU", defaults.max_load_per_cpu),
+            reserve_front_slot: u64_env("AGENTGRID_RESERVE_FRONT_SLOT", 0) == 1,
             assembly_worker_timeout_secs: std::env::var("AGENTGRID_ASSEMBLY_WORKER_TIMEOUT_SECS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())

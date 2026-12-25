@@ -98,6 +98,30 @@ it inherits the `front` fallback chain unless a separate `brain` chain is
 configured. A dedicated planning model or adapter keeps its own retry policy.
 Check the cost of each configured fallback before enabling automatic retries.
 
+## Parallel assembly workers
+
+The scheduler can run independent steps in separate worktrees. It honours
+dependencies and ordered publication. To run up to four workers and keep
+one slot for intake and monitoring, set these values in `compose/compose.env`
+and recreate the node and control plane.
+
+```dotenv
+AGENTGRID_MAX_CONCURRENCY=5
+AGENTGRID_RESERVE_FRONT_SLOT=1
+AGENTGRID_MAX_RSS_MIB=2048
+AGENTGRID_NVIDIA_WORKER_KEY_ROLES=programmer,designer,integrator,collector
+```
+
+The last setting opts the listed roles into sharing their NVIDIA credentials
+for OMP workflow workers, integrators and collectors on the same node.
+Only enable it for interchangeable credentials with the same permissions.
+Configure the corresponding `NVIDIA_API_KEY_<ROLE>` entries in the control
+plane. Each attempt prefers its own role and leases a free key for repair
+rounds too. If the pool is unavailable the ordinary role key is used.
+The node keeps capacity checks enabled. Reduce concurrency on smaller hosts.
+Backup restore carries these settings over. Fresh installations default to
+two slots and no credential sharing.
+
 ## Back up and move a server
 
 ```bash

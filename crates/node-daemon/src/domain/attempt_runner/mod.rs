@@ -36,6 +36,7 @@ mod output;
 mod phase;
 mod plans;
 mod run;
+mod worker_keys;
 
 #[cfg(test)]
 mod tests;

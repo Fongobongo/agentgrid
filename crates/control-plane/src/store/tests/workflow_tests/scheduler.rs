@@ -210,3 +210,42 @@ async fn reconcile_on_startup_runs_maintenance_and_audits() {
     let audits = s.list_audit(None, None, 100).await.unwrap();
     assert!(audits.iter().any(|a| a.action == "startup_reconcile"));
 }
+
+#[tokio::test]
+async fn four_independent_workers_leave_room_for_reception() {
+    let mut store = temp_store().await;
+    std::sync::Arc::make_mut(&mut store.limits).reserve_front_slot = true;
+    store.register_or_touch_node(&agentgrid_common::PollRequest {
+        node_id: "parallel".into(),
+        name: "parallel".into(),
+        adapters: vec!["mock".into()],
+        repositories: vec!["*".into()],
+        max_concurrency: 5,
+        protocol_version: None,
+    }).await.unwrap();
+    store.write_one(sqlx::query(
+        "UPDATE nodes SET max_rss_mib = 2048 WHERE id = 'parallel'",
+    )).await.unwrap();
+    let mut steps: Vec<_> = (1..=5)
+        .map(|n| step(&format!("w{n}"), &[], WorkflowRole::Worker))
+        .collect();
+    steps.push(step("dependent", &["w1"], WorkflowRole::Worker));
+    let tpl = store.create_workflow_template("parallel", &steps, &None).await.unwrap();
+    let run = store.create_workflow_run(&tpl.id, None, Some("demo"), None).await.unwrap();
+    let ready = store.tick_workflow_run(&run.id).await.unwrap();
+    assert_eq!(ready.len(), 5);
+    let batch = store.try_assign_batch("parallel", 5).await.unwrap();
+    assert_eq!(batch.len(), 4);
+    for a in &batch {
+        assert!(ready.contains(&a.task_id));
+        assert_eq!(a.workflow_role.as_deref(), Some("worker"));
+        store.ack_attempt(&a.attempt_id).await.unwrap();
+    }
+    assert!(store.try_assign("parallel").await.unwrap().is_none());
+    let mut check = CreateTaskRequest::new("monitor", "demo", "mock");
+    check.fallback_role = Some("front".into());
+    let task = store.create_task(&check).await.unwrap();
+    let fifth = store.try_assign("parallel").await.unwrap().unwrap();
+    assert_eq!(fifth.task_id, task.id);
+    assert!(fifth.read_only);
+}

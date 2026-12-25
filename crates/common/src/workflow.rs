@@ -1448,6 +1448,11 @@ pub fn assembly_architect_prompt(goal: &str, adapter: &str) -> String {
          Rules:\n\
          - cover the whole goal; respect requested ordering with depends_on; for a \
          sequential checklist use one worker per item and include the checklist update;\n\
+         - schedule independent work in parallel, with up to four workers per wave. \
+         Use depends_on: [] for independent roots. Checklist numbering alone does not impose order. \
+         Only add edges for actual prerequisites, overlapping edits or explicit sequencing. \
+         Keep each worker's edits disjoint. Give shared checklist updates to one final dependent \
+         worker when needed. Do not split a small task just to fill slots;\n\
          - for a small documentation-only change use one worker with a source-to-output check. \
          The system will collect and review it. Avoid redundant reviews and builds;\n\
          - workers edit and test files only. The host commits changes and publishes \

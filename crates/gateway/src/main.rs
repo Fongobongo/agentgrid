@@ -1632,6 +1632,9 @@ impl ControlPlane {
             if plan_question {
                 prompt.push_str("\nThis is a status question. Return ANSWER using current plan evidence, overriding stale chat history. Use only actual section numbers and checklist text. If unavailable, state that the plan could not be verified. Do not initiate work.");
             }
+            if !ordered && !plan_question {
+                prompt.push_str("\nPreserve explicit ordering and real prerequisites. Allow independent work in parallel. Do not infer a sequential schedule from checklist numbers or add a new ordering requirement.");
+            }
             if ordered {
                 prompt.push_str("\nThe latest user requested ordered work with separate pushes. For a complete request return SUFFICIENT: {\"items\":[\"first self-contained goal\",\"second self-contained goal\"]}. Include only requested, unfinished items in order. Each item must identify its plan, scope, tests, and checklist update. If needed, use SEARCH_CODE to find unfinished items. Never perform the work or report Git limitations yourself.");
             }

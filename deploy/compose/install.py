@@ -110,8 +110,9 @@ def initialize(args, root, envfile):
         require(re.fullmatch(r"[a-zA-Z0-9_./+-]+", str(path)), "Use simple absolute paths")
     require(not any(root.iterdir()), "Use an empty --root for installation or restore")
     root.chmod(0o700)
+    concurrency = {}
     if args.restore:
-        restore(args.restore.resolve(), root, repo)
+        concurrency = restore(args.restore.resolve(), root, repo)
     for name in (
         "local",
         "compose/cp",
@@ -179,6 +180,7 @@ def initialize(args, root, envfile):
             if args.prebuilt
             else f"{project}-runtime:local",
             AG_BUILD_CONTEXT=REPO / "target" / f"compose-{project}",
+            **concurrency,
         ),
     )
 
@@ -394,6 +396,14 @@ def restore(archive, root, repo, verify=False):
             print(
                 "Restored. Telegram autostart disabled. Verify external repositories and Git credentials."
             )
+        return {
+            key: original[key]
+            for key in (
+                "AGENTGRID_MAX_CONCURRENCY", "AGENTGRID_MAX_RSS_MIB",
+                "AGENTGRID_RESERVE_FRONT_SLOT", "AGENTGRID_NVIDIA_WORKER_KEY_ROLES",
+            )
+            if key in original
+        }
 
 
 def schedule(root, time):

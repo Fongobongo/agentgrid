@@ -955,6 +955,9 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
     #[allow(unused_assignments)]
     let mut last_spawn_env: Vec<(String, String)> = Vec::new();
 
+    // Keep the same slot for repair rounds. Drop releases it on every exit.
+    let mut worker_key = None;
+    let shared_roles = std::env::var("AGENTGRID_NVIDIA_WORKER_KEY_ROLES").unwrap_or_default();
     let mut validation_passed = loop {
         // Hardening P1 item 27: forward profile-declared secrets explicitly —
         // ProcessBackend env_clears the child, so daemon-env secrets must be
@@ -1075,7 +1078,25 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
                     .collect();
                 format!("{key_name}_{suffix}")
             });
-            let role_key = role_key_name.as_deref().and_then(|role_key_name| {
+            let pooled = provider.eq_ignore_ascii_case("nvidia")
+                && assignment.adapter == "omp"
+                && matches!(assignment.workflow_role.as_deref(), Some("worker" | "integrator" | "collector"))
+                && !shared_roles.is_empty()
+                && managed.iter().any(|e| {
+                    e.key == base_name && (e.adapter == "*" || e.adapter == assignment.adapter)
+                        && assignment.adapter_env_overrides.get(&base_name)
+                            .is_none_or(|url| url.trim_end_matches('/') == e.value.trim_end_matches('/'))
+                });
+            if pooled && worker_key.is_none() {
+                if let Some(preferred) = role_key_name.as_deref() {
+                    worker_key = super::worker_keys::Lease::acquire(
+                        &shared_roles, preferred, &assignment.adapter, &managed,
+                    );
+                }
+            }
+            let role_key_name = worker_key.as_ref().filter(|_| pooled)
+                .map(|lease| lease.name()).or(role_key_name.as_deref());
+            let role_key = role_key_name.and_then(|role_key_name| {
                 managed
                     .iter()
                     .find(|entry| {

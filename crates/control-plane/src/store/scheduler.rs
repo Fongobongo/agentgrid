@@ -535,6 +535,20 @@ impl Store {
                 repo_reqs.insert(name, reqs);
             }
         }
+        // Retain capacity for intake and idle-worker checks even when the
+        // queue starts with more ready implementation tasks than slots.
+        let mut ordinary_slots = cap;
+        if self.limits.reserve_front_slot && nv.max_concurrency > 1 {
+            let busy: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.id=a.task_id \
+                 WHERE a.node_id=? AND a.status IN ('assigned','running') \
+                 AND COALESCE(t.fallback_role,'') <> 'front'",
+            )
+            .bind(node_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            ordinary_slots = (nv.max_concurrency as usize - 1).saturating_sub(busy as usize);
+        }
         let mut eligible: Vec<_> = Vec::new();
         for c in &cands {
             if eligible.len() >= cap {
@@ -556,6 +570,12 @@ impl Store {
             .is_empty()
             {
                 continue;
+            }
+            if c.try_get::<Option<String>, _>("fallback_role")?.as_deref() != Some("front") {
+                if ordinary_slots == 0 {
+                    continue;
+                }
+                ordinary_slots -= 1;
             }
             eligible.push(c);
         }
