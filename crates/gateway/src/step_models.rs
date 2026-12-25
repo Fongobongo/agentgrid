@@ -38,11 +38,39 @@ pub(super) fn route(task: &Value) -> Option<String> {
     Some(format!("{provider} · {model}"))
 }
 
+pub(super) fn pending(step: &Value) -> bool {
+    step["status"].as_str().or_else(|| step["verdict"].as_str()) == Some("pending")
+        && step["verdict"] != "failed"
+}
+
+// Fetch routes for the same rows the chat will display. Missing start
+// timestamps must never displace a failed worker from the visible list.
+pub(super) fn prioritize(steps: &mut [Value]) {
+    steps.sort_by_key(|s| {
+        let rank = if matches!(s["status"].as_str(), Some("failed" | "blocked"))
+            || s["verdict"] == "failed"
+        {
+            0
+        } else if pending(s) {
+            3
+        } else if s["status"] == "running" || s["verdict"] == "running" {
+            1
+        } else {
+            2
+        };
+        (
+            rank,
+            std::cmp::Reverse(s["started_at"].as_str().unwrap_or("").to_owned()),
+        )
+    });
+}
+
 impl ControlPlane {
     pub(super) async fn add_step_routes(&self, projection: &mut Value) {
         let Some(steps) = projection["steps"].as_array_mut() else {
             return;
         };
+        prioritize(steps);
         // Bound extra lookups to visible rows, outside the regular polling loop.
         let _ = tokio::time::timeout(Duration::from_secs(4), async {
             for step in steps.iter_mut().take(20) {

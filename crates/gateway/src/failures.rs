@@ -16,12 +16,19 @@ fn brief(s: &Value) -> String {
     if matches!(code, "timeout" | "agent_timeout") {
         let mut reason = "Истекло время выполнения задачи.".to_owned();
         if let Some(secs) = diagnostic["seconds"].as_u64() {
-            reason.push_str(&format!(" Шаг выполнялся {} мин {} с.", secs / 60, secs % 60));
+            reason.push_str(&format!(
+                " Шаг выполнялся {} мин {} с.",
+                secs / 60,
+                secs % 60
+            ));
         }
         if s["has_patch"] == true {
             reason.push_str(" Сохранён незавершённый патч.");
         }
         return reason;
+    }
+    if diagnostic["reason"] == "omp_output_limit" {
+        return "Модель несколько раз исчерпала лимит длины ответа без текста или вызова инструмента.".into();
     }
     let reason = match diagnostic["http"].as_u64() {
         Some(401) => "Провайдер отклонил авторизацию (HTTP 401).",
@@ -75,6 +82,30 @@ fn extract(events: &[Value], attempt: &Value, task: &Value) -> Value {
         .filter(|e| e["attempt_id"] == attempt["id"])
     {
         let payload = &event["payload"];
+        // Older OMP adapters recorded terminal notices as JSON log lines.
+        if attempt["adapter"] == "omp" && result["reason"].is_null() {
+            let exhausted = match event["type"].as_str() {
+                Some("error") => payload["kind"] == "omp_output_limit",
+                Some("stdout") => payload["text"]
+                    .as_str()
+                    .filter(|text| {
+                        text.len() <= 4096 && text.contains("Length-stop recovery gave up")
+                    })
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok())
+                    .is_some_and(|v| {
+                        v["type"] == "notice"
+                            && v["level"] == "error"
+                            && v["source"] == "compaction"
+                            && v["message"]
+                                .as_str()
+                                .is_some_and(|m| m.starts_with("Length-stop recovery gave up"))
+                    }),
+                _ => false,
+            };
+            if exhausted {
+                result["reason"] = "omp_output_limit".into();
+            }
+        }
         match event["type"].as_str() {
             Some("tool") if result["tool"].is_null() => {
                 if let Some(name) = label(&payload["name"]) {
@@ -239,6 +270,20 @@ mod tests {
         assert!(details.contains("5 мин 48 с") && details.contains("попытка 1 из 1"));
         assert!(details.contains("read"));
         assert!(!details.contains("private") && !details.contains("HTTP"));
+    }
+
+    #[test]
+    fn recognizes_both_omp_limit_formats_without_echoing_logs() {
+        let notice = json!({"type":"notice","source":"compaction","level":"error",
+            "message":"Length-stop recovery gave up after 3 consecutive attempts private"});
+        for event in [
+            json!({"type":"stdout","attempt_id":"a","payload":{"text":notice.to_string()}}),
+            json!({"type":"error","attempt_id":"a","payload":{"kind":"omp_output_limit"}}),
+        ] {
+            let data = extract(&[event], &json!({"id":"a","adapter":"omp"}), &Value::Null);
+            assert_eq!(data["reason"], "omp_output_limit");
+            assert!(!data.to_string().contains("private"));
+        }
     }
 
     #[test]

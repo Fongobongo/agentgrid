@@ -3642,8 +3642,11 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
         return out;
     }
     let mut steps = steps;
-    steps.sort_by(|a, b| a["started_at"].as_str().cmp(&b["started_at"].as_str()));
-    if let Some(final_step) = steps.iter().rev().find(|s| {
+    let total = steps.len();
+    steps.retain(|s| !step_models::pending(s));
+    let pending = total - steps.len();
+    step_models::prioritize(&mut steps);
+    if let Some(final_step) = steps.iter().find(|s| {
         s["publication"].is_object()
             || matches!(s["role"].as_str(), Some("collector" | "verifier"))
                 && s["has_patch"] == true
@@ -3705,7 +3708,10 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
         }
     }
     if steps.len() > 20 {
-        out.push_str(&format!("... ({} more)\n", steps.len() - 20));
+        out.push_str(&format!("Ещё шагов — {}.\n", steps.len() - 20));
+    }
+    if pending > 0 {
+        out.push_str(&format!("Шагов без запуска — {pending}.\n"));
     }
     out
 }
@@ -5248,6 +5254,25 @@ mod tests {
         let elapsed = Duration::from_secs(25 * 3600);
         assert!(elapsed >= ASSEMBLY_PROGRESS_AFTER);
         assert!(assembly_progress("wfr-long", &serde_json::json!({}), elapsed).contains("1500 мин"));
+    }
+
+    #[test]
+    fn large_failed_assembly_reports_the_failure_and_collapses_pending_steps() {
+        let mut steps: Vec<_> = (5..=44).map(|id| serde_json::json!({
+            "step_id":format!("w{id}"),"status":"pending","verdict":"pending"
+        })).collect();
+        for id in ["collect", "verify"] {
+            steps.push(serde_json::json!({"step_id":id,"status":"pending"}));
+        }
+        for id in ["front", "arch", "w1", "w2", "w3"] {
+            steps.push(serde_json::json!({"step_id":id,"status":"succeeded","verdict":"succeeded"}));
+        }
+        steps.push(serde_json::json!({"step_id":"w4","status":"failed","verdict":"failed",
+            "route":"nvidia · nemotron","diagnostic":{"reason":"omp_output_limit"}}));
+        let out = fmt_run_summary("wfr-test", "failed", &serde_json::json!({"steps":steps}), "");
+        assert!(out.contains("w4 [nvidia · nemotron] failed"));
+        assert!(out.contains("лимит длины") && out.contains("Шагов без запуска — 42"));
+        assert!(out.contains("w3") && !out.contains("pending") && !out.contains("more)"));
     }
 
     #[test]

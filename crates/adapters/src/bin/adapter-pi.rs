@@ -57,6 +57,10 @@ fn pi_args(prompt: &str) -> Vec<String> {
     args
 }
 
+// OMP otherwise defaults this custom route to 8192 tokens and high
+// reasoning effort, which can exhaust several turns before a tool call.
+const NEMOTRON_WORKER: &str = "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b";
+
 fn yaml_string(value: &str) -> String {
     // JSON double-quoted scalars are valid YAML and avoid provider/model values
     // being interpreted as YAML syntax.
@@ -132,8 +136,13 @@ fn omp_provider_config(route: &str) -> std::io::Result<Option<PathBuf>> {
     } else {
         ""
     };
+    let output_limit = if route == NEMOTRON_WORKER {
+        "        maxTokens: 16384\n"
+    } else {
+        ""
+    };
     let config = format!(
-        "providers:\n  {}:\n    baseUrl: {}\n    apiKey: {}\n    api: {}\n{}{}    models:\n      - id: {}\n        name: {}\n",
+        "providers:\n  {}:\n    baseUrl: {}\n    apiKey: {}\n    api: {}\n{}{}    models:\n      - id: {}\n        name: {}\n{output_limit}",
         yaml_string(provider),
         yaml_string(base_url.trim_end_matches('/')),
         yaml_string(&api_key),
@@ -185,6 +194,9 @@ fn omp_args(prompt: &str, unsafe_unattended: bool) -> std::io::Result<(Vec<Strin
         if !model.is_empty() {
             let model = model.strip_prefix("ag-").unwrap_or(model);
             config = omp_provider_config(model)?;
+            if model == NEMOTRON_WORKER {
+                args.extend(["--thinking".to_owned(), "medium".to_owned()]);
+            }
             args.push("--model".into());
             args.push(model.to_string());
         }
@@ -277,6 +289,14 @@ fn translate(line: &str, terminal_error: &mut bool, usage: &mut Usage) -> Vec<se
                     }
                 }
             }
+        }
+        "notice" if v["level"] == "error" && v["source"] == "compaction"
+            && v["message"].as_str().is_some_and(|s| s.starts_with("Length-stop recovery gave up")) =>
+        {
+            *terminal_error = true;
+            out.push(json!({"type":"error","payload":{
+                "kind":"omp_output_limit", "text":"OMP exhausted the model output limit repeatedly"
+            }}));
         }
         "agent_end" => {
             // Emit a result event with the last assistant text + aggregate
@@ -445,6 +465,18 @@ mod tests {
         let evs = translate(&line, &mut err, &mut u);
         assert_eq!(types(&evs), vec!["log"]);
         assert_eq!(evs[0]["payload"]["text"], "done");
+    }
+
+    #[test]
+    fn exhausted_length_recovery_reports_a_safe_error() {
+        let mut failed = false;
+        let mut usage = Usage::default();
+        let notice = json!({"type":"notice","level":"error","source":"compaction",
+            "message":"Length-stop recovery gave up after 3 consecutive responses from private"});
+        let events = translate(&notice.to_string(), &mut failed, &mut usage);
+        assert!(failed);
+        assert_eq!(events[0]["payload"]["kind"], "omp_output_limit");
+        assert!(!events[0].to_string().contains("private"));
     }
 
     #[test]
