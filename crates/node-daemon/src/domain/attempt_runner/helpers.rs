@@ -162,22 +162,22 @@ pub(crate) fn render_digest(v: &serde_json::Value) -> String {
 /// Audit ND-3: finalize the workspace without `?`-aborting the attempt. A
 /// finalize error used to propagate out of `run_attempt` - no completion was
 /// reported (the CP kept the attempt `running` until the reaper) and the
-/// worktree leaked until the 24h prune. Returns `(sha, failed)`; a `None`
+/// worktree leaked until the 24h prune. Returns `(sha, error_code)`; a `None`
 /// sha from a successful non-git / no-commit finalize is NOT a failure.
 pub(crate) async fn finalize_or_fail(
     ws: git::Workspace,
     node_name: String,
     attempt_id: &str,
-) -> (Option<String>, bool) {
+) -> (Option<String>, Option<String>) {
     match tokio::task::spawn_blocking(move || git::finalize_workspace(ws, &node_name)).await {
-        Ok(Ok(sha)) => (sha, false),
+        Ok(Ok(sha)) => (sha, None),
         Ok(Err(e)) => {
             tracing::error!(attempt_id = %attempt_id, "workspace finalize failed: {e:#}");
-            (None, true)
+            (None, Some(git::failure_code(&e)))
         }
         Err(e) => {
             tracing::error!(attempt_id = %attempt_id, "workspace finalize task panicked: {e}");
-            (None, true)
+            (None, Some("infrastructure_failed".into()))
         }
     }
 }

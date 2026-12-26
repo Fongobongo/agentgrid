@@ -13,6 +13,11 @@ use anyhow::Result;
 use sqlx::Row;
 use uuid::Uuid;
 
+pub(super) fn input_failure(code: &str) -> bool {
+    matches!(code.split_once(':').map(|(kind, _)| kind),
+        Some("merge_conflict" | "upstream_missing" | "upstream_apply_failed"))
+}
+
 impl Store {
     pub async fn complete_attempt(
         &self,
@@ -70,6 +75,40 @@ impl Store {
             }
         }
 
+        // A successful process exit does not constitute a review. Read only the
+        // last structured result of this attempt, under the completion lock.
+        let reviewed;
+        let req = if req.exit_code == 0 && req.error_code.is_none() && cancel_requested == 0
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM role_runs r JOIN workflow_steps s ON s.id=r.step_run_id
+                 JOIN workflow_runs w ON w.id=s.run_id WHERE r.task_id=? AND w.assembly=1
+                 AND s.role IN ('verifier','reviewer'))",
+            ).bind(&task_id).fetch_one(&mut *tx).await?
+        {
+            let result: Option<String> = sqlx::query_scalar(
+                "SELECT payload FROM task_events WHERE attempt_id=? AND type='result' ORDER BY sequence DESC LIMIT 1",
+            ).bind(attempt_id).fetch_optional(&mut *tx).await?;
+            let result = result.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
+            let approved = result.as_ref().is_some_and(|v| {
+                v["text"].as_str().is_some_and(|s| s.trim() == "APPROVE") && v["is_error"] != true
+            });
+            if approved && req.plan.is_none() {
+                req
+            } else {
+                reviewed = CompleteAttemptRequest {
+                    error_code: Some(if result.is_none() && req.plan.is_none() {
+                        "verification_missing".into()
+                    } else {
+                        "verification_rejected".into()
+                    }),
+                    ..req.clone()
+                };
+                &reviewed
+            }
+        } else {
+            req
+        };
+
         // Success requires a clean exit AND no distinct failure category. The
         // node reports validation/timeout failures via `error_code` even when the
         // agent process exits 0, so exit 0 alone must not be treated as success.
@@ -104,9 +143,22 @@ impl Store {
             })
             .into());
         };
-        let attempt_target: AttemptStatus = next_attempt_status(current_attempt_status, at)?;
+        // HTTP nodes prepare the worktree before ACK. A fenced preparation
+        // failure acknowledges the assignment and fails it atomically. Never
+        // accept a success or a stale holder through this path.
+        let setup_failed = current_attempt_status == AttemptStatus::Assigned
+            && req.exit_code != 0
+            && req.error_code.as_deref().is_some_and(|code| {
+                input_failure(code) || code == "infrastructure_failed"
+            });
+        let attempt_target = if setup_failed {
+            let started = next_attempt_status(current_attempt_status, AttemptTransition::Start)?;
+            next_attempt_status(started, at)?
+        } else {
+            next_attempt_status(current_attempt_status, at)?
+        };
 
-        let task_row = sqlx::query("SELECT status FROM tasks WHERE id = ?")
+        let task_row = sqlx::query("SELECT status, assigned_attempt_id FROM tasks WHERE id = ?")
             .bind(&task_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -119,7 +171,14 @@ impl Store {
             })
             .into());
         };
-        let task_target: TaskStatus = next_task_status(current_task_status, tt)?;
+        let task_target = if setup_failed {
+            let holder: Option<String> = task_row.try_get("assigned_attempt_id")?;
+            anyhow::ensure!(holder.as_deref() == Some(attempt_id), "stale assignment");
+            let started = next_task_status(current_task_status, TaskTransition::Start)?;
+            next_task_status(started, tt)?
+        } else {
+            next_task_status(current_task_status, tt)?
+        };
 
         // If cancellation was requested, the attempt ends as cancelled
         // regardless of the adapter's exit code.
@@ -331,7 +390,12 @@ impl Store {
                 .fetch_one(&mut *tx)
                 .await?;
         }
-        if task_target == TaskStatus::Failed {
+        // Re-running the same merge or changing providers cannot resolve a
+        // deterministic input conflict or turn a rejected review into approval.
+        let deterministic = req.error_code.as_deref().is_some_and(|code|
+            input_failure(code)
+                || matches!(code, "verification_rejected" | "verification_missing" | "assembly_verification_failed"));
+        if task_target == TaskStatus::Failed && !deterministic {
             let row = sqlx::query("SELECT max_attempts, prompt FROM tasks WHERE id = ?")
                 .bind(&task_id)
                 .fetch_one(&mut *tx)

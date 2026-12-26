@@ -1766,3 +1766,49 @@ fn text_only_attempts_never_commit_or_export_even_if_the_worktree_was_written() 
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn collector_resolves_text_conflicts_without_publishing_marker_commits() {
+    let dir = std::env::temp_dir().join(format!("ag-collect-{}", uuid::Uuid::new_v4()));
+    let origin = init_origin(&dir);
+    commit_file(&origin, "src.rs", "base\n", "base");
+    git(&origin, &["checkout", "-qb", "worker"]).unwrap();
+    commit_file(&origin, "src.rs", "worker\n", "worker");
+    let worker = git_out(&origin, &["rev-parse", "HEAD"]).unwrap();
+    git(&origin, &["checkout", "-q", "main"]).unwrap();
+    git(&origin, &["checkout", "-qb", "another"]).unwrap();
+    commit_file(&origin, "more.txt", "later\n", "another worker");
+    let later = git_out(&origin, &["rev-parse", "HEAD"]).unwrap();
+    git(&origin, &["checkout", "-q", "main"]).unwrap();
+    commit_file(&origin, "src.rs", "current\n", "current");
+    let base = git_out(&origin, &["rev-parse", "HEAD"]).unwrap();
+
+    for role in ["worker", "collector", "integrator"] {
+        let mut a = make_attempt(origin.to_str().unwrap(), "main", role, role);
+        a.workflow_role = Some(role.into());
+        let result = prepare_workspace(&dir.join("repos"), &dir.join("ws"), &a,
+            &[worker.clone(), later.clone()], &[]);
+        let expected = format!("merge_conflict:{}:src.rs", &worker[..8]);
+        if role == "worker" {
+            assert_eq!(failure_code(&result.unwrap_err()), expected);
+            continue;
+        }
+        let ws = result.unwrap();
+        assert!(ws.conflict_prompt().unwrap().contains("src.rs"));
+        let src = ws.path.join("src.rs");
+        let text = std::fs::read_to_string(&src).unwrap();
+        assert!(text.contains("<<<<<<<") && text.contains("worker") && text.contains("current"));
+        assert!(ws.path.join("more.txt").exists());
+        assert_eq!(workspace_head(&ws).unwrap(), base);
+        if role == "collector" {
+            assert_eq!(failure_code(&finalize_workspace(ws, "node").unwrap_err()), expected);
+        } else {
+            std::fs::write(&src, "current and worker\n").unwrap();
+            let repo = ws.repo_dir.clone().unwrap();
+            let sha = finalize_workspace(ws, "node").unwrap().unwrap();
+            assert_eq!(git_out(&repo, &["rev-parse", &format!("{sha}^")]).unwrap(), base);
+            assert_eq!(git_out(&repo, &["show", &format!("{sha}:more.txt")]).unwrap(), "later");
+        }
+    }
+    std::fs::remove_dir_all(dir).ok();
+}

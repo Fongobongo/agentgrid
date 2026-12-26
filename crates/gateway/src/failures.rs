@@ -12,6 +12,36 @@ fn failed(s: &Value) -> bool {
 fn brief(s: &Value) -> String {
     let code = s["error_code"].as_str().unwrap_or("");
     let diagnostic = &s["diagnostic"];
+    // Workspace preparation may fail before the first event is recorded.
+    // Accept only structured Git metadata, never raw git stderr.
+    if let Some((kind, rest)) = code.split_once(':') {
+        let reason = match kind {
+            "merge_conflict" => Some("Unresolved Git merge conflict"),
+            "upstream_missing" => Some("Upstream commit and patch unavailable"),
+            "upstream_apply_failed" => Some("Could not apply upstream changes"),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            let mut message = reason.to_owned();
+            if let Some((sha, file)) = rest.split_once(':') {
+                if sha.len() == 8 && sha.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    message.push_str(&format!(" · commit {sha}"));
+                }
+                if file != "unknown" && file.len() <= 120 && file.split('/').all(|c|
+                    !c.is_empty() && !c.starts_with('.') && c.bytes().all(|b|
+                        b.is_ascii_alphanumeric() || b"-_.".contains(&b))) {
+                    message.push_str(&format!(" · {file}"));
+                }
+            }
+            return message;
+        }
+    }
+    match code {
+        "verification_rejected" => return "The verifier did not approve the changes. Review the findings before continuing.".into(),
+        "verification_missing" => return "The verifier returned no final verdict. Approval is required.".into(),
+        "assembly_verification_failed" => return "Assembly approval or commit validation failed.".into(),
+        _ => {}
+    }
     // A hard deadline takes precedence over incidental HTTP errors in tool logs.
     if matches!(code, "timeout" | "agent_timeout") {
         let mut reason = "Task timed out.".to_owned();
@@ -243,6 +273,19 @@ pub(super) fn explain(id: &str, projection: &Value, details: bool) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn pre_agent_conflict_is_explained_without_events() {
+        let run = json!({"steps":[{"status":"blocked","step_id":"collect",
+            "error_code":"merge_conflict:25e3d25b:crates/gateway/src/main.rs"}]});
+        for detailed in [false,true] {
+            let msg = explain("wfr-test",&run,detailed);
+            assert!(msg.contains("Git merge conflict") && msg.contains("25e3d25b") && msg.contains("main.rs"));
+        }
+        let unsafe_code = json!({"error_code":"merge_conflict:secret:../.env"});
+        assert_eq!(brief(&unsafe_code), "Unresolved Git merge conflict");
+        assert!(brief(&json!({"error_code":"verification_rejected"})).contains("did not approve"));
+    }
 
     #[test]
     fn failed_arch_is_explained_without_leaking_transcripts() {

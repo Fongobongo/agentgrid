@@ -181,7 +181,7 @@ pub async fn dispatch_batch(
                     &aid,
                     1,
                     None,
-                    Some("infrastructure_failed".into()),
+                    Some(crate::git::failure_code(&e)),
                     None,
                     None,
                     None,

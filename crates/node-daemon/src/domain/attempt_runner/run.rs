@@ -188,6 +188,9 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
     .await??;
     tracing::info!(attempt_id = %assignment.attempt_id, git = ws.is_git, "starting attempt");
     clock.close("workspace");
+    if let Some(instructions) = ws.conflict_prompt() {
+        assignment.prompt.insert_str(0, &instructions);
+    }
 
     // Hardening P1 item 32 / audit X-B9: capture the remote HEAD at attempt
     // *start* — the capture used to sit after the agent finished, making it
@@ -441,9 +444,9 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
             exit_code = 1;
             error_code = Some("spool_full".into());
         }
-        if finalize_failed {
+        if let Some(reason) = finalize_failed {
             exit_code = 1;
-            error_code = Some("infrastructure_failed".into());
+            error_code = Some(reason);
         }
         if exit_code == 0 {
             if let Some(cmd) = &assignment.validation_command {
@@ -575,7 +578,11 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
             {
                 tracing::warn!("assembly finalization failed: {e}");
                 exit_code = 1;
-                error_code = Some("assembly_verification_failed".into());
+                error_code = Some(if assignment.publication.is_some() && !sink.review_approved() {
+                    "verification_rejected".into()
+                } else {
+                    "assembly_verification_failed".into()
+                });
             }
         }
         // Competitor-gap feature (GitHub write-back), ACP parity: same
@@ -1349,8 +1356,9 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
         // always record; a success records only when no later stage can flip
         // the verdict. Losing an unverdicted success is safe — the CP reaper
         // fails the attempt and the task retries.
-        let verdict_already_final =
-            assignment.validation_command.is_none() && assignment.eval_cases.is_empty();
+        let verdict_already_final = assignment.validation_command.is_none()
+                && assignment.eval_cases.is_empty()
+                && !matches!(assignment.workflow_role.as_deref(), Some("collector" | "integrator" | "verifier"));
         if code != 0 || (code == 0 && verdict_already_final) {
             let early_req = CompleteAttemptRequest {
                 exit_code: code,
@@ -1588,9 +1596,9 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
     // Audit ND-3: the finalize verdict outranks agent/validation outcomes —
     // without a finalized worktree there is no deliverable result even when
     // the agent itself exited 0.
-    if finalize_failed {
+    if let Some(reason) = finalize_failed {
         code = code.max(1);
-        error_code = Some("infrastructure_failed".into());
+        error_code = Some(reason);
     }
 
     // Upload produced artifacts (changes.patch for git tasks; validation.log;
@@ -1661,7 +1669,11 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
         {
             tracing::warn!("assembly finalization failed: {e}");
             code = 1;
-            error_code = Some("assembly_verification_failed".into());
+            error_code = Some(if assignment.publication.is_some() && !sink.review_approved() {
+                "verification_rejected".into()
+            } else {
+                "assembly_verification_failed".into()
+            });
         }
     }
     // Competitor-gap feature (GitHub write-back): on a successful git task

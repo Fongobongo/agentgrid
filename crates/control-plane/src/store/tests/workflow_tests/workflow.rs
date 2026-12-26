@@ -1679,6 +1679,12 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
                 assert!(a.publication.is_none());
             }
             store.ack_attempt(&a.attempt_id).await.unwrap();
+            if step == "verify" {
+                store.ingest_events(&a.attempt_id, &IngestEventsRequest { events: vec![IncomingEvent {
+                    sequence: 1, r#type: agentgrid_common::EventType::Result,
+                    payload: serde_json::json!({"text":"APPROVE"}),
+                }]}).await.unwrap();
+            }
             store
                 .complete_attempt(
                     &a.attempt_id,
@@ -1812,7 +1818,8 @@ async fn assembly_series_recovers_across_restarts_without_replaying_a_push() {
         store.ack_attempt(&a.attempt_id).await.unwrap();
         if step == "verify" {
             store.ingest_events(&a.attempt_id,&IngestEventsRequest{events:vec![IncomingEvent{
-                sequence:1,r#type:EventType::Status,
+                sequence:1,r#type:EventType::Result,payload:serde_json::json!({"text":"APPROVE"}),
+            }, IncomingEvent { sequence:2,r#type:EventType::Status,
                 payload:serde_json::json!({"kind":"assembly_publish","status":"pushed","branch":"trunk","sha":sha}),
             }]}).await.unwrap();
         }
@@ -2083,4 +2090,65 @@ async fn serial_assembly_gets_one_review_then_dispatches_in_parallel_and_collect
         assert_eq!(a.adapter_env_overrides["CARGO_BUILD_JOBS"], "1");
         assert!(a.publication.is_none());
     }
+}
+
+#[tokio::test]
+async fn successful_process_cannot_approve_a_rejected_assembly_review() {
+    for (reply, code) in [
+        (Some("REJECT: tests failed"), "verification_rejected"),
+        (Some("All other checks pass. The implementation is missing."), "verification_rejected"),
+        (None, "verification_missing"),
+    ] {
+        let s = temp_store().await;
+        let steps = [step("check", &[], WorkflowRole::Verifier),
+                     step("mark", &["check"], WorkflowRole::Worker)];
+        let tpl = s.create_workflow_template("check", &steps, &None).await.unwrap();
+        let run = s.create_workflow_run(&tpl.id, None, None, None).await.unwrap();
+        sqlx::query("UPDATE workflow_runs SET assembly=1 WHERE id=?")
+            .bind(&run.id).execute(&s.pool).await.unwrap();
+        s.register_or_touch_node(&agentgrid_common::PollRequest {
+            node_id: "n1".into(), name: "n1".into(), adapters: vec!["mock".into()],
+            repositories: vec!["*".into()], max_concurrency: 2, protocol_version: None,
+        }).await.unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let a = s.try_assign("n1").await.unwrap().unwrap();
+        s.ack_attempt(&a.attempt_id).await.unwrap();
+        if let Some(text) = reply {
+            s.ingest_events(&a.attempt_id, &IngestEventsRequest { events: vec![IncomingEvent {
+                sequence: 1, r#type: agentgrid_common::EventType::Result,
+                payload: serde_json::json!({"text": text}),
+            }]}).await.unwrap();
+        }
+        s.complete_attempt(&a.attempt_id, &CompleteAttemptRequest::default()).await.unwrap();
+        assert_eq!(s.show_task(&a.task_id).await.unwrap().unwrap().error_code.as_deref(), Some(code));
+        assert!(s.tick_workflow_run(&run.id).await.unwrap().is_empty());
+        assert!(s.try_assign("n1").await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn merge_conflict_blocks_once_and_survives_projection_without_events() {
+    let store = temp_store().await;
+    let mut task = step("collect", &[], WorkflowRole::Collector);
+    task.retryable = Some(true);
+    task.max_attempts = Some(100);
+    let tpl = store.create_workflow_template("merge", &[task], &None).await.unwrap();
+    let run = store.create_workflow_run(&tpl.id, None, None, None).await.unwrap();
+    store.register_or_touch_node(&agentgrid_common::PollRequest {
+        node_id: "n1".into(), name: "n1".into(), adapters: vec!["mock".into()],
+        repositories: vec!["*".into()], max_concurrency: 2, protocol_version: None,
+    }).await.unwrap();
+    store.tick_workflow_run(&run.id).await.unwrap();
+    let a = store.try_assign("n1").await.unwrap().unwrap();
+    sqlx::query("UPDATE tasks SET max_attempts=101 WHERE id=?")
+        .bind(&a.task_id).execute(&store.pool).await.unwrap();
+    let code = "merge_conflict:25e3d25b:crates/gateway/src/main.rs";
+    store.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
+        exit_code: 1, error_code: Some(code.into()), ..Default::default()
+    }).await.unwrap();
+    assert!(store.tick_workflow_run(&run.id).await.unwrap().is_empty());
+    let projection = store.get_workflow_run_projection(&run.id).await.unwrap().unwrap();
+    assert_eq!(projection.run.status, WorkflowRunStatus::Blocked);
+    assert_eq!(projection.steps[0].error_code.as_deref(), Some(code));
+    assert!(store.try_assign("n1").await.unwrap().is_none());
 }

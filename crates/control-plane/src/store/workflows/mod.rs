@@ -69,6 +69,7 @@ impl Store {
 mod messages;
 mod misc;
 mod query;
+mod assembly_plan;
 mod runs;
 mod schedules;
 mod series;

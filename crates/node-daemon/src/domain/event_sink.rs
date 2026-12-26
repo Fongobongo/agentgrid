@@ -424,6 +424,7 @@ impl EventSink {
 
     pub fn review_approved(&self) -> bool {
         self.review_approved.load(Ordering::Acquire)
+            && self.plan.lock().is_ok_and(|plan| plan.is_none())
     }
 
     pub async fn push(&self, ty: EventType, payload: Value) {
@@ -1033,6 +1034,9 @@ mod plan_capture_tests {
         assert!(!sink.review_approved());
         sink.push(EventType::Result, json!({"text":" APPROVE " })).await;
         assert!(sink.review_approved());
+        sink.note_plan("repair".to_string());
+        assert!(!sink.review_approved());
+        let _ = sink.take_plan();
         sink.push(EventType::Result, json!({"text":"APPROVE", "is_error":true})).await;
         assert!(!sink.review_approved());
         sink.push(EventType::Result, json!({"text":"do not APPROVE"})).await;

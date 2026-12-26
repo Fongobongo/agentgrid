@@ -345,7 +345,8 @@ impl Store {
         };
         let arch = agentgrid_common::WorkflowStep {
             id: "arch".into(),
-            prompt: agentgrid_common::assembly_architect_prompt(&req.goal, &brain_adapter),
+            prompt: format!("{}\nEvery step must include depends_on. Encode each prerequisite in the array, including ordering written in the prompt. Use role: verifier for read-only checks and gate completion checklists on those checks. Avoid repository-wide formatting or edits outside the assigned files.",
+                agentgrid_common::assembly_architect_prompt(&req.goal, &brain_adapter)),
             depends_on: vec!["front".into()],
             role: agentgrid_common::WorkflowRole::Architect,
             adapter: Some(brain_adapter.clone()),
@@ -587,7 +588,11 @@ impl Store {
             .get_workflow_run_plan(run_id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("no plan to approve for run {run_id}"))?;
-        let steps = agentgrid_common::parse_plan_steps(&plan).map_err(anyhow::Error::msg)?;
+        let steps = if run.assembly {
+            super::assembly_plan::parse(&plan)
+        } else {
+            agentgrid_common::parse_plan_steps(&plan)
+        }.map_err(anyhow::Error::msg)?;
         let now = now_iso();
         let mut tx = self.write_txn().await?;
         for step in &steps {
@@ -743,7 +748,7 @@ impl Store {
         if round > MAX_REPAIR_ROUNDS {
             return Ok(false);
         }
-        let steps = match agentgrid_common::parse_plan_steps(plan) {
+        let steps = match super::assembly_plan::parse(plan) {
             Ok(s) if !s.is_empty() => s,
             _ => return Ok(false),
         };
@@ -755,12 +760,15 @@ impl Store {
         let now = now_iso();
         let mut tx = self.write_txn().await?;
         let mut repair_ids = Vec::new();
+        // The verifier often starts again at w1. Keep each round disjoint
+        // from the original DAG, including references between repair steps.
+        let repair_id = |id: &str| format!("repair-{round}-{id}");
         for step in &steps {
             let id = format!("wfs-{}", Uuid::new_v4());
             let depends = if step.depends_on.is_empty() {
                 vec![merge_id.clone()]
             } else {
-                step.depends_on.clone()
+                step.depends_on.iter().map(|id| repair_id(id)).collect()
             };
             sqlx::query(
                 "INSERT INTO workflow_steps \
@@ -769,7 +777,7 @@ impl Store {
             )
             .bind(&id)
             .bind(run.id.as_str())
-            .bind(step.id.as_str())
+            .bind(repair_id(&step.id))
             .bind(step.prompt.as_str())
             .bind(serde_json::to_string(&depends)?)
             .bind(role_str_status(step.role))
@@ -793,7 +801,7 @@ impl Store {
             .bind(&now)
             .execute(&mut *tx)
             .await?;
-            repair_ids.push(step.id.clone());
+            repair_ids.push(repair_id(&step.id));
         }
         let verifier_id = format!("wfs-{}", Uuid::new_v4());
         let goal = run
@@ -1510,7 +1518,14 @@ impl Store {
                                     }
                                     let max = step.max_attempts.unwrap_or(1);
                                     let retryable = step.retryable.unwrap_or(false);
-                                    if retryable && attempts < max {
+                                    let failure = self.show_task(&task_id).await?
+                                        .and_then(|task| task.error_code).unwrap_or_default();
+                                    if crate::store::attempts::input_failure(&failure) {
+                                        // Neither a different model nor a corrected agent prompt
+                                        // can change the Git inputs to workspace preparation.
+                                        self.set_step_status(&step.id, WorkflowStepStatus::Blocked).await?;
+                                        self.set_role_run_status_by_step(&step.id, WorkflowStepStatus::Blocked).await?;
+                                    } else if retryable && attempts < max {
                                         let req = CreateTaskRequest {
                                             fallback_role: None,
                                             role_id: None,
@@ -1629,7 +1644,10 @@ impl Store {
                                         // rejection may carry a repair plan.
                                         // Dispatch it to workers, then let the
                                         // same brain actor verify again.
-                                        if run.post_merge_review {
+                                        // A pre-merge gate has downstream consumers. Skipping it
+                                        // for a post-merge repair would strand those steps.
+                                        if run.post_merge_review && (step.step_id == "verify"
+                                            || (step.repair_round > 0 && step.step_id == format!("verify-r{}", step.repair_round))) {
                                             if let Some(plan) =
                                                 self.attempt_plan_for_task(&task_id).await?
                                             {
@@ -1817,11 +1835,14 @@ impl Store {
                             .messages_for_step(run_id, &step.step_id)
                             .await
                             .unwrap_or_default();
-                        let prompt = if msgs.is_empty() {
+                        let mut prompt = if msgs.is_empty() {
                             step.prompt.clone()
                         } else {
                             agentgrid_common::render_handoff_block(&step.prompt, &msgs)
                         };
+                        if run.assembly && step.role == WorkflowRole::Verifier {
+                            prompt.push_str("\n\nFinal verdict required. Only if every required check passed, reply exactly APPROVE. Otherwise report REJECT with the blocking evidence or return the requested fenced repair plan. Never approve incomplete checks.");
+                        }
                         let (opencode_override, adapter_env_overrides) =
                             role_model(&run, step.role, step.expandable);
                         // Stage 20: map the workflow role onto a specialized
