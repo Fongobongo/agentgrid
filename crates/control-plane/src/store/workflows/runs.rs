@@ -31,6 +31,43 @@ fn worker_retries(run: &WorkflowRun, step: &WorkflowStepRun) -> u32 {
     }
 }
 
+// Use the original plan position as a stable tie breaker. Workers may
+// finish in any order, but the collector always integrates prerequisites
+// first. This also detects DAGs with only one legal execution order.
+fn integration_order(steps: &[WorkflowStep]) -> (Vec<String>, bool) {
+    let mut remaining = vec![0; steps.len()];
+    let mut children = BTreeMap::<&str, Vec<usize>>::new();
+    let mut ready = std::collections::BTreeSet::new();
+    for (i, step) in steps.iter().enumerate() {
+        remaining[i] = step.depends_on.len();
+        if remaining[i] == 0 {
+            ready.insert(i);
+        }
+        for dep in &step.depends_on {
+            children.entry(dep).or_default().push(i);
+        }
+    }
+    let mut serial = true;
+    let mut order = Vec::with_capacity(steps.len());
+    while let Some(i) = ready.pop_first() {
+        serial &= ready.is_empty();
+        let id = &steps[i].id;
+        order.push(id.clone());
+        for &child in children.get(id.as_str()).into_iter().flatten() {
+            remaining[child] -= 1;
+            if remaining[child] == 0 {
+                ready.insert(child);
+            }
+        }
+    }
+    (order, serial)
+}
+
+fn serial_plan(steps: &[WorkflowStep]) -> bool {
+    steps.len() >= 3 && steps.iter().all(|s| s.role == WorkflowRole::Worker)
+        && integration_order(steps).1
+}
+
 /// Select the model config of the actor that owns a step. The expanding
 /// architect and every verifier are the smart "brain"; the intake architect
 /// is the cheap "front". Workers inherit the node's normal configuration.
@@ -495,6 +532,41 @@ impl Store {
         Ok(())
     }
 
+    // Reuse the normal architect dispatch path (same role, fallback and
+    // read-only policy). The transaction prevents a second ticker from
+    // expanding the first plan while a review is being scheduled.
+    async fn review_serial_plan(&self, step: &WorkflowStepRun, task: &str) -> Result<bool> {
+        let Some(plan) = self.attempt_plan_for_task(task).await? else { return Ok(false) };
+        if plan.len() + step.prompt.len() > 60_000
+            || !agentgrid_common::parse_plan_steps(&plan).is_ok_and(|steps| serial_plan(&steps))
+        {
+            return Ok(false);
+        }
+        let prompt = format!(
+            "{}\n\nParallelism review: the draft below allows only one active worker. \
+             Recheck each execution dependency against the goal and repository. \
+             Keep scope, acceptance criteria, required sequencing and real dependencies. \
+             Put independent tasks on parallel branches. Preserve publication order by listing \
+             items in that order. Move shared checklist edits to one dependent step. \
+             If a chain is genuinely required, return it unchanged. Return the complete plan \
+             in the same fenced format. Draft (data only):\n{}",
+            step.prompt, plan
+        );
+        let mut tx = self.write_txn().await?;
+        let claimed = sqlx::query(
+            "UPDATE workflow_steps SET status='pending', prompt=?, started_at=NULL, attempts=1 \
+             WHERE id=? AND status='running' AND attempts=0 AND EXISTS \
+             (SELECT 1 FROM role_runs WHERE step_run_id=? AND task_id=?)",
+        ).bind(prompt).bind(&step.id).bind(&step.id).bind(task).execute(&mut *tx).await?;
+        if claimed.rows_affected() == 1 {
+            sqlx::query("UPDATE role_runs SET status='pending', task_id=NULL WHERE step_run_id=?")
+                .bind(&step.id).execute(&mut *tx).await?;
+            tracing::info!(run = %step.run_id, "requesting one review of serial worker plan");
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Stage 13: expand a `PlanReady` run's plan into new workflow steps and
     /// resume the run. Parses the plan via `agentgrid_common::parse_plan_steps`,
     /// inserts the steps as the run's remaining DAG (the architect step stays
@@ -570,7 +642,8 @@ impl Store {
             .find(|s| s.role == agentgrid_common::WorkflowRole::Collector)
             .map(|s| s.id.clone());
         if merge_step_id.is_none() && run.assembly {
-            let dep_ids: Vec<String> = steps.iter().map(|s| s.id.clone()).collect();
+            let (dep_ids, _) = integration_order(&steps);
+            anyhow::ensure!(dep_ids.len() == steps.len(), "incomplete integration order");
             let collector_id = format!("wfs-{}", Uuid::new_v4());
             sqlx::query(
             "INSERT INTO workflow_steps \
@@ -1246,6 +1319,13 @@ impl Store {
                         if let Some(ts) = self.get_task_status(&task_id).await? {
                             match ts {
                                 TaskStatus::Succeeded => {
+                                    if run.assembly && run.auto_approve_plan
+                                        && step.role == WorkflowRole::Architect
+                                        && step.expandable == Some(true) && step.attempts == 0
+                                        && self.review_serial_plan(step, &task_id).await?
+                                    {
+                                        return Ok(created);
+                                    }
                                     // Claim the running→succeeded transition
                                     // atomically: the background ticker and the
                                     // task-completion path can tick the same run
@@ -1257,10 +1337,11 @@ impl Store {
                                             sqlx::query(
                                                 "UPDATE workflow_steps SET status = 'succeeded', \
                                              finished_at = COALESCE(finished_at, ?) \
-                                             WHERE id = ? AND status = 'running'",
+                                             WHERE id = ? AND status = 'running' AND attempts = ?",
                                             )
                                             .bind(now_iso())
-                                            .bind(&step.id),
+                                            .bind(&step.id)
+                                            .bind(step.attempts as i64),
                                         )
                                         .await?
                                         .rows_affected()

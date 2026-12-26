@@ -78,6 +78,33 @@ impl ControlPlane {
             .map(str::to_owned);
         // Bound extra lookups to visible rows, outside the regular polling loop.
         let _ = tokio::time::timeout(Duration::from_secs(4), async {
+            // Only dispatched tasks have a scheduler decision. Unstarted
+            // dependencies are explained locally from the workflow graph.
+            for step in steps
+                .iter_mut()
+                .filter(|s| {
+                    worker(s) && pending(s) && s["status"] == "running" && s["task_id"].is_string()
+                })
+                .take(4)
+            {
+                let id = step["task_id"].as_str().unwrap();
+                let path = format!("/v1/tasks/{}/eligibility", enc(id));
+                if let Ok(Ok(data)) = tokio::time::timeout(Duration::from_millis(400), async {
+                    self.get(&path)
+                        .send()
+                        .await?
+                        .error_for_status()?
+                        .json::<Value>()
+                        .await
+                })
+                .await
+                {
+                    if data["task_id"] == id {
+                        step["wait_reason"] =
+                            super::assembly_report::placement_reason(&data).into();
+                    }
+                }
+            }
             for step in steps
                 .iter_mut()
                 .filter(|s| {

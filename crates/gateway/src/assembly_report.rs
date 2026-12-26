@@ -97,6 +97,85 @@ fn capacity() -> usize {
         .map_or(4, |n| n.saturating_sub(reserve).max(1))
 }
 
+// Only expose known scheduler categories, never arbitrary diagnostics.
+pub(super) fn placement_reason(data: &Value) -> &'static str {
+    let reasons = data["no_eligible_nodes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for (marker, message) in [
+        ("low host memory", "low memory"),
+        ("worker memory budget", "memory reserved for active builds"),
+        ("high load", "high CPU load"),
+        ("worker CPU budget", "high CPU load"),
+        ("low disk", "low disk space"),
+        ("worker slots occupied", "worker capacity in use"),
+        ("at capacity", "node at capacity"),
+        (" is degraded", "node degraded"),
+        (" is offline", "node offline"),
+        ("missing adapter", "adapter unavailable"),
+    ] {
+        if reasons
+            .iter()
+            .any(|r| r.as_str().is_some_and(|s| s.contains(marker)))
+        {
+            return message;
+        }
+    }
+    if data["nodes"].as_array().is_some_and(Vec::is_empty) || !reasons.is_empty() {
+        "no eligible node"
+    } else {
+        "awaiting assignment"
+    }
+}
+
+fn idle_reasons(steps: &[Value], status: &str, slots: usize) -> Vec<String> {
+    if !matches!(status, "running" | "pending") {
+        return vec![format!("assembly {status}"); slots];
+    }
+    let mut reasons = Vec::new();
+    let mut blockers = std::collections::BTreeSet::new();
+    let by_id: std::collections::HashMap<_, _> = steps
+        .iter()
+        .filter_map(|s| Some((s["step_id"].as_str()?, s)))
+        .collect();
+    for task in steps.iter().filter(|s| worker(s) && state(s) == "pending") {
+        let mut blocked = false;
+        for dep in task["depends_on"].as_array().into_iter().flatten() {
+            if let Some(parent) = dep.as_str().and_then(|id| by_id.get(id)) {
+                if state(parent) != "succeeded" {
+                    blocked = true;
+                    if state(parent) == "running" {
+                        blockers.insert(name(parent));
+                    }
+                }
+            }
+        }
+        if !blocked && reasons.len() < slots {
+            reasons.push(
+                task["wait_reason"]
+                    .as_str()
+                    .unwrap_or("awaiting assignment")
+                    .to_owned(),
+            );
+        }
+    }
+    let rest = if !blockers.is_empty() {
+        format!(
+            "waiting for {}",
+            blockers.into_iter().take(3).collect::<Vec<_>>().join(", ")
+        )
+    } else if steps.iter().any(|s| worker(s) && state(s) == "pending") {
+        "no other ready tasks".to_owned()
+    } else if steps.iter().any(|s| worker(s) && state(s) == "running") {
+        "no additional tasks".to_owned()
+    } else {
+        "worker phase complete".to_owned()
+    };
+    reasons.resize(slots, rest);
+    reasons
+}
+
 pub(super) fn workers(steps: &[Value], status: &str) -> String {
     let tasks: Vec<_> = steps.iter().filter(|s| worker(s)).collect();
     if tasks.is_empty() {
@@ -112,11 +191,17 @@ pub(super) fn workers(steps: &[Value], status: &str) -> String {
         tasks.len(),
         active.len()
     );
+    let idle = idle_reasons(steps, status, slots.min(8).saturating_sub(active.len()));
     for i in 0..slots.min(8) {
         if let Some(s) = active.get(i) {
             let _ = writeln!(out, "• Worker {} — {} · running", i + 1, label(s));
         } else {
-            let _ = writeln!(out, "• Worker {} — idle", i + 1);
+            let _ = writeln!(
+                out,
+                "• Worker {} — idle ({})",
+                i + 1,
+                idle[i - active.len()]
+            );
         }
     }
     if status == "succeeded" {
@@ -157,5 +242,28 @@ mod tests {
         assert!(report.contains("Worker 2 — Task #2 [vendor · model] [Add regression tests]"));
         assert!(report.contains("Queued: 1"));
         assert!(!report.contains("private") && !report.contains("secret"));
+    }
+
+    #[test]
+    fn distinguishes_dependencies_from_resource_pressure() {
+        let mut steps = vec![
+            json!({"step_id":"w7","status":"running","verdict":"running"}),
+            json!({"step_id":"w8","depends_on":["w7"],"status":"pending"}),
+            json!({"step_id":"w9","depends_on":["w8"],"status":"pending"}),
+        ];
+        let report = workers(&steps, "running");
+        assert_eq!(report.matches("idle (waiting for Task #7)").count(), 3);
+        assert!(!report.contains("waiting for Task #8"));
+        let reason = placement_reason(
+            &json!({"no_eligible_nodes":["node x is degraded","low host memory (private)"]}),
+        );
+        steps.push(
+            json!({"step_id":"w10","status":"running","verdict":"pending","wait_reason":reason}),
+        );
+        let report = workers(&steps, "running");
+        assert_eq!(report.matches("idle (low memory)").count(), 1);
+        assert_eq!(report.matches("idle (waiting for Task #7)").count(), 2);
+        assert!(!report.contains("private"));
+        assert!(!workers(&steps, "failed").contains("waiting for"));
     }
 }

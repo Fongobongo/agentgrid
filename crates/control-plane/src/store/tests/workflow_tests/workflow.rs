@@ -1989,3 +1989,98 @@ async fn monitored_assembly_preserves_explicit_wall_budget() {
     let tpl = store.get_workflow_template(&run.template_id).await.unwrap().unwrap();
     assert_eq!(tpl.budget.unwrap().max_wall_seconds, Some(7200));
 }
+#[tokio::test]
+async fn serial_assembly_gets_one_review_then_dispatches_in_parallel_and_collects_in_order() {
+    let mut store = temp_store().await;
+    let limits = std::sync::Arc::make_mut(&mut store.limits);
+    limits.reserve_front_slot = true;
+    limits.worker_memory_mb = 1024;
+    limits.worker_build_jobs = 1;
+    store
+        .register_or_touch_node(&agentgrid_common::PollRequest {
+            node_id: "n1".into(),
+            name: "n1".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 5,
+            protocol_version: None,
+        })
+        .await
+        .unwrap();
+    store
+        .write_one(sqlx::query(
+            "UPDATE nodes SET free_memory_mb=2048,max_rss_mib=4096,cpu_count=4",
+        ))
+        .await
+        .unwrap();
+    let run = store
+        .create_assembly_run(
+            &agentgrid_common::AssemblyRequest {
+                goal: "Build independent modules".into(),
+                repository: Some("demo".into()),
+                auto_approve_plan: true,
+                ..Default::default()
+            },
+            65536,
+        )
+        .await
+        .unwrap();
+    let chain = "- id: a\n  prompt: A\n- id: b\n  prompt: B\n  depends_on: [a]\n- id: c\n  prompt: C\n  depends_on: [b]";
+    let revised = "- id: final\n  prompt: checklist\n  depends_on: [a, b, c, d]\n- id: a\n  prompt: A\n- id: c\n  prompt: C\n- id: b\n  prompt: B\n- id: d\n  prompt: D";
+    for (i, plan) in [None, Some(chain), Some(revised)].into_iter().enumerate() {
+        store.tick_workflow_run(&run.id).await.unwrap();
+        let a = store
+            .try_assign("n1")
+            .await
+            .unwrap()
+            .expect("planning assignment");
+        assert!(a.read_only);
+        assert_eq!(a.prompt.contains("Parallelism review:"), i == 2);
+        store.ack_attempt(&a.attempt_id).await.unwrap();
+        store
+            .complete_attempt(
+                &a.attempt_id,
+                &CompleteAttemptRequest {
+                    exit_code: 0,
+                    commit_sha: None,
+                    error_code: None,
+                    resolved_base_sha: None,
+                    remote_head_at_start: None,
+                    remote_head_at_finish: None,
+                    acp_session_id: None,
+                    provenance: None,
+                    pending_artifacts: vec![],
+                    validation_rounds: 0,
+                    plan: plan.map(str::to_owned),
+                },
+            )
+            .await
+            .unwrap();
+        store.tick_workflow_run(&run.id).await.unwrap();
+    }
+    store.tick_workflow_run(&run.id).await.unwrap();
+    let steps = store.get_workflow_run_steps(&run.id).await.unwrap();
+    let collect = steps.iter().find(|s| s.step_id == "collect").unwrap();
+    assert_eq!(collect.depends_on, ["a", "c", "b", "d", "final"]);
+    let mut batch = store.try_assign_batch("n1", 5).await.unwrap();
+    assert_eq!(batch.len(), 2);
+    assert!(store.try_assign("n1").await.unwrap().is_none());
+    store
+        .write_one(sqlx::query(
+            "UPDATE nodes SET free_memory_mb=5000,load_avg=6.0",
+        ))
+        .await
+        .unwrap();
+    assert!(store.try_assign("n1").await.unwrap().is_none());
+    store
+        .write_one(sqlx::query("UPDATE nodes SET load_avg=1.0"))
+        .await
+        .unwrap();
+    batch.extend(store.try_assign_batch("n1", 5).await.unwrap());
+    assert_eq!(batch.len(), 4);
+    for a in batch {
+        assert_eq!(a.workflow_role.as_deref(), Some("worker"));
+        assert_eq!(a.adapter_env_overrides["CARGO_BUILD_JOBS"], "1");
+        assert!(a.publication.is_none());
+    }
+}

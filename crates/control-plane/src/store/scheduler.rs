@@ -106,6 +106,36 @@ fn finish_assignment(
     }
 }
 
+// Keep a reserve for running builds even when their agents are currently
+// idle waiting for a model. Re-evaluate the headroom on every heartbeat.
+fn ordinary_capacity(node: &NodeView, limits: &super::StoreLimits) -> (usize, &'static str) {
+    let reserved = usize::from(limits.reserve_front_slot && node.max_concurrency > 1);
+    let mut cap = node.max_concurrency as usize - reserved;
+    let mut reason = "worker slots occupied";
+    if limits.worker_memory_mb > 0 {
+        let free = if node.free_memory_mb > 0 { node.free_memory_mb } else { node.mem_available_mb };
+        if free > 0 {
+            let memory = (free / limits.worker_memory_mb).max(1) as usize;
+            if memory < cap {
+                cap = memory;
+                reason = "worker memory budget";
+            }
+        }
+        let cpus = if limits.cpus_per_node > 0.0 { limits.cpus_per_node } else { node.cpu_count as f64 };
+        if cpus > 0.0 && limits.max_load_per_cpu > 0.0 {
+            let available = (cpus * limits.max_load_per_cpu - node.load_avg).floor().max(1.0) as usize;
+            if available < cap {
+                cap = available;
+                reason = "worker CPU budget";
+            }
+        }
+    }
+    (cap, reason)
+}
+
+const BUSY_SQL: &str = "SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.id=a.task_id
+    WHERE a.node_id=? AND a.status IN ('assigned','running') AND COALESCE(t.fallback_role,'') <> 'front'";
+
 impl Store {
     // Replayed assignments must carry the same upstreams and publication
     // policy as their first delivery. Never grant a plan-defined verifier
@@ -113,6 +143,12 @@ impl Store {
     async fn attach_workflow_inputs(&self, assignment: &mut Assignment) -> Result<()> {
         let refs = self.upstream_refs_for_task(&assignment.task_id).await?;
         (assignment.upstream_commits, assignment.upstream_task_ids) = refs.into_iter().unzip();
+        if assignment.workflow_role.as_deref() == Some("worker") && self.limits.worker_build_jobs > 0 {
+            let jobs = self.limits.worker_build_jobs.to_string();
+            for key in ["CARGO_BUILD_JOBS", "RAYON_NUM_THREADS", "CMAKE_BUILD_PARALLEL_LEVEL", "RUST_TEST_THREADS", "GOMAXPROCS"] {
+                assignment.adapter_env_overrides.insert(key.into(), jobs.clone());
+            }
+        }
         if assignment.workflow_role.as_deref() == Some("worker")
             && self.limits.assembly_worker_timeout_secs.is_none()
         {
@@ -538,16 +574,11 @@ impl Store {
         // Retain capacity for intake and idle-worker checks even when the
         // queue starts with more ready implementation tasks than slots.
         let mut ordinary_slots = cap;
-        if self.limits.reserve_front_slot && nv.max_concurrency > 1 {
-            let busy: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM attempts a JOIN tasks t ON t.id=a.task_id \
-                 WHERE a.node_id=? AND a.status IN ('assigned','running') \
-                 AND COALESCE(t.fallback_role,'') <> 'front'",
-            )
-            .bind(node_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            ordinary_slots = (nv.max_concurrency as usize - 1).saturating_sub(busy as usize);
+        let (capacity, _) = ordinary_capacity(&nv, &self.limits);
+        if capacity < nv.max_concurrency as usize {
+            let busy: i64 = sqlx::query_scalar(BUSY_SQL)
+                .bind(node_id).fetch_one(&mut *tx).await?;
+            ordinary_slots = capacity.saturating_sub(busy as usize);
         }
         let mut eligible: Vec<_> = Vec::new();
         for c in &cands {
@@ -892,7 +923,7 @@ impl Store {
     /// summary (why it stays queued). Returns None if the task does not exist.
     pub async fn task_eligibility(&self, task_id: &str) -> Result<Option<TaskEligibility>> {
         let row =
-            sqlx::query("SELECT repository, adapter, requested_node_id, security_profile, network_mode, avoid_node_id FROM tasks WHERE id = ?")
+            sqlx::query("SELECT repository, adapter, requested_node_id, security_profile, network_mode, avoid_node_id, fallback_role FROM tasks WHERE id = ?")
                 .bind(task_id)
                 .fetch_optional(&self.pool)
                 .await?;
@@ -947,6 +978,16 @@ impl Store {
                 repo_requirements.as_ref(),
                 &self.limits,
             );
+            let (capacity, reason) = ordinary_capacity(n, &self.limits);
+            if reasons.is_empty() && capacity < n.max_concurrency as usize
+                && row.try_get::<Option<String>, _>("fallback_role")?.as_deref() != Some("front")
+            {
+                let busy: i64 = sqlx::query_scalar(BUSY_SQL)
+                    .bind(&n.id).fetch_one(&self.pool).await?;
+                if busy as usize >= capacity {
+                    reasons.push(reason.into());
+                }
+            }
             if avoid_blocked && avoided.as_deref() == Some(n.id.as_str()) {
                 reasons.push(
                     "lost the previous attempt; retrying on a different node (this one is \

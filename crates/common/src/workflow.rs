@@ -1446,13 +1446,18 @@ pub fn assembly_architect_prompt(goal: &str, adapter: &str) -> String {
          - adapter: omit to use \"{adapter}\"\n\
          \n\
          Rules:\n\
-         - cover the whole goal; respect requested ordering with depends_on; for a \
-         sequential checklist use one worker per item and include the checklist update;\n\
+         - list steps in integration order, prerequisites first. The collector integrates in this \
+         order regardless of completion time. A requested commit or push order does not require \
+         sequential execution. Keep explicit execution order and actual prerequisites in depends_on;\n\
          - schedule independent work in parallel, with up to four workers per wave. \
          Use depends_on: [] for independent roots. Checklist numbering alone does not impose order. \
-         Only add edges for actual prerequisites, overlapping edits or explicit sequencing. \
-         Keep each worker's edits disjoint. Give shared checklist updates to one final dependent \
-         worker when needed. Do not split a small task just to fill slots;\n\
+         Check every edge: which output is consumed, which edits would conflict, or what explicit \
+         execution constraint requires waiting? Remove all other edges. For example, storage tests, \
+         gateway fixtures and dashboard benchmarks can start together after a common prerequisite. \
+         Split independent UI work from API integration when useful;\n\
+         - keep edits disjoint. If several tasks need the same checklist updated, assign all its \
+         updates to one final worker depending on those tasks. Tell the other workers to leave \
+         the checklist untouched. Do not split a small task just to fill slots;\n\
          - for a small documentation-only change use one worker with a source-to-output check. \
          The system will collect and review it. Avoid redundant reviews and builds;\n\
          - workers edit and test files only. The host commits changes and publishes \

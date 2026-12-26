@@ -1681,7 +1681,7 @@ impl ControlPlane {
                 prompt.push_str("\nThis is a status question. Return ANSWER using current plan evidence, overriding stale chat history. Use only actual section numbers and checklist text. If unavailable, state that the plan could not be verified. Do not initiate work.");
             }
             if !ordered && !plan_question {
-                prompt.push_str("\nPreserve explicit ordering and real prerequisites. Allow independent work in parallel. Do not infer a sequential schedule from checklist numbers or add a new ordering requirement.");
+                prompt.push_str("\nPreserve explicit execution constraints and real prerequisites. Separate publication order from execution order. Run independent work in parallel even when commits must be integrated in order. Never infer sequential execution from checklist numbers, priorities or a shared checklist.");
             }
             if ordered {
                 prompt.push_str("\nThe latest user requested ordered work with separate pushes. For a complete request return SUFFICIENT: {\"items\":[\"first self-contained goal\",\"second self-contained goal\"]}. Include only requested, unfinished items in order. Start each item string with Task: followed by a short public English action and target (max 70 ASCII characters, no secrets), then a newline. Each item must identify its plan, scope, tests, and checklist update. If needed, use SEARCH_CODE to find unfinished items. Never perform the work or report Git limitations yourself.");
@@ -1820,7 +1820,7 @@ impl ControlPlane {
             // Branch/off cannot chain via the default branch. The existing
             // single assembly already survives restarts as a workflow DAG.
             request["goal"] = format!(
-                "Execute these items sequentially with one dependent worker per item:\n{}",
+                "Integrate these items in list order. Execute independent items in parallel unless explicitly required to run sequentially:\n{}",
                 serde_json::to_string(&briefs)?
             )
             .into();

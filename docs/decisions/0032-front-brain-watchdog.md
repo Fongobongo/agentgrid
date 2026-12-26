@@ -44,6 +44,31 @@ post-merge check was not guaranteed to be the same actor that made the plan.
    and an unavailable brain node leave the run `PlanReady`/`Blocked` for an
    operator — no silent fallback to a different model.
 
+## Parallel work and publication
+
+Workers start when their execution prerequisites succeed. For automatic
+assemblies the control plane checks whether a plan with at least three
+workers and no other roles permits only one execution order. If the draft
+and the original prompt fit in 60,000 bytes, the architect gets one extra
+pass to separate independent changes and assign shared checklist edits to
+one dependent worker. A genuinely serial plan can stay serial. Manual
+approval and already expanded workflows retain their original dependencies.
+
+The system collector merges commits in topological order, breaking ties by
+the declared plan position. Workers can finish in any order. The final
+verifier publishes the reviewed tree. A series requiring separate pushes
+still waits for the previous publication receipt before starting its next
+assembly on the confirmed commit.
+
+Production Compose sets `AGENTGRID_WORKER_MEMORY_MB=1024`. The control
+plane divides available memory by this estimate and checks CPU headroom
+before assigning more ordinary work. It subtracts occupied slots, preserves
+the configured reception reservation and keeps existing hard admission
+checks. A value of zero disables this additional forecast.
+`AGENTGRID_WORKER_BUILD_JOBS=1` sets parallelism for Cargo, Rust tests,
+Rayon, CMake and Go in worker assignments. Zero leaves those settings
+alone. These estimates and build defaults do not enforce a memory ceiling.
+
 ## Consequences
 
 - The full loop runs unattended: cheap intake → smart plan → heterogeneous
