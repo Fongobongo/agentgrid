@@ -81,7 +81,7 @@ pub(super) fn resume(tg: &Telegram, ctl: &ControlPlane) {
         tracing::info!("Resuming Telegram notification for {run}");
         tokio::spawn(async move {
             let progress = (Arc::clone(&ctl.client), tg.url("sendMessage"), p.chat);
-            let Ok(summary) = ctl.await_run_answer(&p.run, Some(&progress)).await else {
+            let Ok(summary) = ctl.await_run_answer(&p.run, Some(&progress), false).await else {
                 return;
             };
             if tg.state.config().enabled && allowed(p.chat, &tg.state) {

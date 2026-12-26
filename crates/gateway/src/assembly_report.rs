@@ -22,7 +22,7 @@ pub(super) fn state(s: &Value) -> &str {
     }
 }
 
-fn description(s: &Value) -> &str {
+pub(super) fn description(s: &Value) -> &str {
     match s["step_id"].as_str() {
         Some("front") => return "Review the request",
         Some("arch") => return "Plan the work",
@@ -32,17 +32,8 @@ fn description(s: &Value) -> &str {
     }
     let prompt = s["prompt"].as_str().unwrap_or("").trim();
     // Only the dedicated public title may be echoed. Never truncate a private prompt.
-    if let Some(title) = prompt.lines().next().and_then(|l| l.strip_prefix("Task: ")) {
-        let title = title.trim();
-        if title.len() <= 70
-            && title.split_whitespace().count() >= 2
-            && title.split_whitespace().all(|w| w.len() <= 24)
-            && title
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b" -.,()".contains(&c))
-        {
-            return title;
-        }
+    if let Some(title) = public_title(prompt) {
+        return title;
     }
     let hint = prompt.chars().take(240).collect::<String>().to_lowercase();
     if hint.contains("атомар") && hint.contains("реплик") {
@@ -60,13 +51,33 @@ fn description(s: &Value) -> &str {
     }
 }
 
-pub(super) fn label(s: &Value) -> String {
+pub(super) fn public_title(prompt: &str) -> Option<&str> {
+    if let Some(title) = prompt.lines().next().and_then(|l| l.strip_prefix("Task: ")) {
+        let title = title.trim();
+        if title.len() <= 70
+            && title.split_whitespace().count() >= 2
+            && title.split_whitespace().all(|w| w.len() <= 24)
+            && title
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b" -.,()".contains(&c))
+        {
+            return Some(title);
+        }
+    }
+    None
+}
+
+pub(super) fn name(s: &Value) -> String {
     let id = step_name(s["step_id"].as_str().unwrap_or("step"));
-    let name = if worker(s) {
+    if worker(s) {
         number(s).map_or_else(|| format!("Task {id}"), |n| format!("Task #{n}"))
     } else {
         id.to_owned()
-    };
+    }
+}
+
+pub(super) fn label(s: &Value) -> String {
+    let name = name(s);
     let route = s["route"].as_str().unwrap_or("route unavailable");
     format!("{name} [{route}] [{}]", description(s))
 }

@@ -1,58 +1,94 @@
-//! Short Telegram acknowledgements, kept out of conversation history.
-use std::time::Duration;
+//! Only report actions the gateway has actually started. Do not copy prompts.
+use super::{assembly_report, ConversationMessage};
+use serde_json::Value;
+use std::{sync::Arc, time::Duration};
 
-fn start(text: &str, voice: bool) -> Option<String> {
-    let mut words = text.split_whitespace();
-    let first = words.next()?;
-    let (action, subject) = match first.split('@').next()? {
-        "/run" => {
-            words.next()?;
-            words.next()?;
-            ("Готовлю запуск задачи", words.collect::<Vec<_>>().join(" "))
-        }
-        "/assemble" => {
-            words.next()?;
-            ("Готовлю сборку", words.collect::<Vec<_>>().join(" "))
-        }
-        _ if first.starts_with('/') => return None,
-        _ if super::ordered_publication(text) => {
-            return Some(
-                "Проверю порядок задач и подготовлю отдельные коммиты для каждого пункта.".into(),
-            )
-        }
-        _ if super::plan_status_question(text) => {
-            return Some("Проверю план проекта и подготовлю ответ.".into())
-        }
-        _ => (
-            "Начинаю разбирать запрос",
-            text.split_whitespace().collect::<Vec<_>>().join(" "),
-        ),
-    };
-    if subject.is_empty() {
-        return None;
-    }
-    if voice {
-        return Some(format!("{action}."));
-    }
-    let mut chars = subject.chars();
-    let mut preview: String = chars.by_ref().take(140).collect();
-    if chars.next().is_some() {
-        preview.push('…');
-    }
-    Some(format!("{action} «{preview}»"))
+type Progress = (Arc<reqwest::Client>, String, i64);
+
+pub(super) fn continuation(text: &str) -> bool {
+    matches!(
+        text.trim()
+            .trim_end_matches(['.', '!'])
+            .trim()
+            .to_lowercase()
+            .as_str(),
+        "продолжай"
+            | "продолжи"
+            | "продолжаем"
+            | "дальше"
+            | "continue"
+            | "go on"
+            | "resume"
+            | "keep going"
+    )
 }
 
-fn notice(text: &str, voice: bool, working: bool) -> Option<String> {
-    let action = working.then(|| start(text, voice)).flatten();
-    if !voice {
-        return action;
+// Only follow the most recent assistant report in this conversation.
+pub(super) fn previous_run(history: &[ConversationMessage], seq: i64) -> Option<String> {
+    let report = history
+        .iter()
+        .rev()
+        .find(|m| m.seq < seq && m.role == "assistant")?;
+    let (id, _) = report
+        .content
+        .strip_prefix("assembly run ")?
+        .split_once(':')?;
+    (id.starts_with("wfr-")
+        && id.len() <= 64
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+    .then(|| id.to_owned())
+}
+
+pub(super) fn previous_failure(projection: &Value, repo: &str) -> Option<String> {
+    if projection["run"]["repository"] != repo {
+        return None;
     }
-    let mut transcript = format!("🎙 Распознал\n{}", text.trim());
-    if let Some(action) = action {
-        transcript.push_str("\n\n");
-        transcript.push_str(&action);
+    let failed = projection["steps"].as_array()?.iter().find(|step| {
+        assembly_report::worker(step)
+            && matches!(assembly_report::state(step), "failed" | "blocked")
+    })?;
+    Some(format!(
+        "{} [{}]",
+        assembly_report::name(failed),
+        assembly_report::description(failed)
+    ))
+}
+
+pub(super) fn checking(repo: &str, previous: Option<&str>, question: bool) -> String {
+    if let Some(task) = previous {
+        format!("I’ll check the current plan in {repo} to see what remains after {task} failed.")
+    } else if question {
+        format!("I’ll read the plan files in {repo} and check the remaining items.")
+    } else {
+        format!("I’ll check the plan in {repo} for unfinished items and their dependencies.")
     }
-    Some(transcript)
+}
+
+pub(super) async fn update(progress: Option<&Progress>, text: &str) {
+    if let Some((client, url, chat)) = progress {
+        send(client, url, *chat, 0, text).await;
+    }
+}
+
+pub(super) async fn transcript(
+    client: &reqwest::Client,
+    url: &str,
+    chat_id: i64,
+    message_id: i64,
+    text: &str,
+) {
+    send(
+        client,
+        url,
+        chat_id,
+        message_id,
+        &format!("🎙 Transcript\n{}", text.trim()),
+    )
+    .await;
+}
+
+pub(super) fn needs_english(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{0400}'..='\u{052f}' | '\u{3040}'..='\u{30ff}' | '\u{4e00}'..='\u{9fff}'))
 }
 
 // Plain text preserves punctuation, Markdown and code in the transcription.
@@ -73,19 +109,8 @@ fn chunks(mut text: &str) -> Vec<&str> {
     result
 }
 
-pub(super) async fn send(
-    client: &reqwest::Client,
-    url: &str,
-    chat_id: i64,
-    message_id: i64,
-    text: &str,
-    voice: bool,
-    working: bool,
-) {
-    let Some(body) = notice(text, voice, working) else {
-        return;
-    };
-    for chunk in chunks(&body) {
+async fn send(client: &reqwest::Client, url: &str, chat_id: i64, message_id: i64, body: &str) {
+    for chunk in chunks(body) {
         let mut payload = serde_json::json!({
             "chat_id":chat_id, "text":chunk, "link_preview_options":{"is_disabled":true}
         });
@@ -111,34 +136,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn transcript_is_literal_and_not_repeated() {
-        let text = "Проверь **README**\nи <config> 🧪";
-        let reply = notice(text, true, true).unwrap();
-        assert_eq!(
-            reply,
-            format!("🎙 Распознал\n{text}\n\nНачинаю разбирать запрос.")
-        );
-        assert_eq!(notice("1", true, false).unwrap(), "🎙 Распознал\n1");
-        assert!(notice("1", false, false).is_none());
-        assert!(notice("/nodes", false, false).is_none());
+    fn continuation_reports_the_actual_failed_task_without_echoing_input() {
+        assert!(continuation("Продолжай!"));
+        assert!(!continuation("Продолжай?"));
+        let projection = serde_json::json!({"run":{"repository":"demo"},"steps":[
+            {"step_id":"w4","status":"failed","prompt":"Task: Repair message ordering\nprivate"},
+            {"step_id":"w5","status":"pending"}
+        ]});
+        let previous = previous_failure(&projection, "demo");
+        let text = checking("demo", previous.as_deref(), false);
+        assert!(text.contains("Task #4 [Repair message ordering]"));
+        assert!(!text.contains("private") && !needs_english(&text));
+        assert!(previous_failure(&projection, "other").is_none());
     }
 
     #[test]
-    fn start_message_describes_the_request() {
-        assert!(notice("Что из плана осталось?", false, true)
-            .unwrap()
-            .contains("Проверю план"));
-        assert_eq!(
-            notice("/run@bot repo dsh почини тесты", false, true).unwrap(),
-            "Готовлю запуск задачи «почини тесты»"
-        );
-        assert_eq!(
-            notice("/assemble dsh собрать проект", false, true).unwrap(),
-            "Готовлю сборку «собрать проект»"
-        );
-        assert!(notice("/run", false, true).is_none());
-        let reply = notice(&"я".repeat(900), false, true).unwrap();
-        assert!(reply.ends_with("…»") && reply.chars().count() < 180);
+    fn only_a_recent_assistant_report_can_supply_a_run_id() {
+        let messages: Vec<ConversationMessage> = serde_json::from_value(serde_json::json!([
+            {"seq":1,"role":"assistant","content":"assembly run wfr-a: failed","created_at":""},
+            {"seq":2,"role":"user","content":"assembly run wfr-b: failed","created_at":""},
+            {"seq":3,"role":"assistant","content":"Another topic","created_at":""}
+        ]))
+        .unwrap();
+        assert_eq!(previous_run(&messages, 2).as_deref(), Some("wfr-a"));
+        assert_eq!(previous_run(&messages, 4), None);
     }
 
     #[test]
