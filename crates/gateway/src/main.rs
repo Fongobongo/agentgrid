@@ -26,6 +26,7 @@
 mod failures;
 mod receipt;
 mod pending_run;
+mod typing;
 mod assembly_report;
 mod worker_overview;
 mod step_models;
@@ -81,6 +82,7 @@ struct PendingNew {
 /// Shared, hot-swappable gateway settings. `from_cp` selects the allowlist
 /// source: control-plane config (UI-managed) or the legacy local file/env.
 struct GatewayState {
+    typing: Mutex<HashMap<i64, std::sync::Weak<typing::Typing>>>,
     cfg: RwLock<GatewayRemoteConfig>,
     from_cp: bool,
     /// Per-chat catalog model chosen with `/model <id>`.
@@ -93,6 +95,7 @@ impl GatewayState {
     fn new(from_cp: bool) -> Self {
         Self {
             cfg: RwLock::new(GatewayRemoteConfig::default()),
+            typing: Mutex::default(),
             from_cp,
             chat_models: std::sync::Mutex::new(HashMap::new()),
             pending_new: std::sync::Mutex::new(HashMap::new()),
@@ -4220,6 +4223,7 @@ impl Telegram {
         &self,
         ctl: &ControlPlane,
         progress: &mut HashMap<String, (tokio::time::Instant, tokio::time::Instant)>,
+        indicators: &mut HashMap<i64, Arc<typing::Typing>>,
     ) -> Result<()> {
         let SeriesUpdates { reports, active } = ctl
             .get("/v1/assembly-series/reports")
@@ -4228,6 +4232,12 @@ impl Telegram {
             .error_for_status()?
             .json::<SeriesUpdates>()
             .await?;
+        indicators.retain(|chat, _| active.iter().any(|(id, _)| id == chat));
+        for &(chat, _) in &active {
+            if allowed(chat, &self.state) && !indicators.contains_key(&chat) {
+                indicators.insert(chat, self.typing(&ctl.client, chat).await);
+            }
+        }
         let mut blocked = std::collections::HashSet::new();
         for mut report in reports {
             if !self.state.config().enabled
@@ -4317,14 +4327,16 @@ impl ChatProvider for Telegram {
             let report_ctl = ctl.clone();
             tokio::spawn(async move {
                 let mut progress = HashMap::new();
+                let mut indicators = HashMap::new();
                 loop {
                     if reports.state.config().enabled {
                         match reports
-                            .deliver_series_reports(&report_ctl, &mut progress)
+                            .deliver_series_reports(&report_ctl, &mut progress, &mut indicators)
                             .await
                         {
                             Ok(()) => {},
                             Err(e) => {
+                                indicators.clear();
                                 tracing::debug!("pending series reports: {}", reports.scrub(&e))
                             }
                         }
@@ -4615,32 +4627,13 @@ impl ChatProvider for Telegram {
                         state.pending_new(chat_id).is_some(),
                         conv.lock().unwrap().contains_key(&chat_id),
                     );
-                    let typing_url = tg.url("sendChatAction");
-                    let typing_client = Arc::clone(&client);
+
                     tokio::spawn(async move {
                         if transcribed {
                             receipt::transcript(&client2, &reply_url, chat_id, message_id, &text).await;
                         }
-                        // Send the first status before dispatch so even a
-                        // quick answer shows "typing…", then keep it alive
-                        // every 4 s while the agent works.
-                        if show_typing {
-                            let _ = client2
-                                .post(&typing_url)
-                                .json(&typing_body(chat_id))
-                                .send()
-                                .await;
-                        }
                         let typing = if show_typing {
-                            let c = Arc::clone(&typing_client);
-                            let u = typing_url.clone();
-                            Some(tokio::spawn(async move {
-                                loop {
-                                    tokio::time::sleep(Duration::from_secs(TYPING_REFRESH_SECS))
-                                        .await;
-                                    let _ = c.post(&u).json(&typing_body(chat_id)).send().await;
-                                }
-                            }))
+                            Some(Telegram::from_state(Arc::clone(&state2)).typing(&client2, chat_id).await)
                         } else {
                             None
                         };
@@ -4655,9 +4648,7 @@ impl ChatProvider for Telegram {
                             Some(&progress),
                         )
                         .await;
-                        if let Some(handle) = typing {
-                            handle.abort();
-                        }
+                        drop(typing);
                         let mut body = serde_json::json!({"chat_id": chat_id, "text": reply});
                         // A pending /new wizard gets tappable choices instead
                         // of forcing the operator to type a number.
