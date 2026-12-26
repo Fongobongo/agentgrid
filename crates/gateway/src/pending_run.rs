@@ -122,3 +122,10 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 }
+
+pub(super) fn belongs_to(ctl: &ControlPlane, run: &str, chat: i64) -> bool {
+    path(ctl, run)
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok())
+        .is_some_and(|p| p.run == run && p.chat == chat)
+}

@@ -89,7 +89,7 @@ pub(super) fn latest_completed(steps: &[Value]) -> Option<&Value> {
         .max_by_key(|s| (s["finished_at"].as_str(), number(s)))
 }
 
-fn capacity() -> usize {
+pub(super) fn capacity() -> usize {
     let reserve = usize::from(std::env::var("AGENTGRID_RESERVE_FRONT_SLOT").as_deref() == Ok("1"));
     std::env::var("AGENTGRID_MAX_CONCURRENCY")
         .ok()
@@ -129,11 +129,8 @@ pub(super) fn placement_reason(data: &Value) -> &'static str {
     }
 }
 
-fn idle_reasons(steps: &[Value], status: &str, slots: usize) -> Vec<String> {
-    if !matches!(status, "running" | "pending") {
-        return vec![format!("assembly {status}"); slots];
-    }
-    let mut reasons = Vec::new();
+fn queue_reasons(steps: &[Value]) -> String {
+    let mut reasons = std::collections::BTreeSet::new();
     let mut blockers = std::collections::BTreeSet::new();
     let by_id: std::collections::HashMap<_, _> = steps
         .iter()
@@ -151,8 +148,8 @@ fn idle_reasons(steps: &[Value], status: &str, slots: usize) -> Vec<String> {
                 }
             }
         }
-        if !blocked && reasons.len() < slots {
-            reasons.push(
+        if !blocked {
+            reasons.insert(
                 task["wait_reason"]
                     .as_str()
                     .unwrap_or("awaiting assignment")
@@ -160,49 +157,38 @@ fn idle_reasons(steps: &[Value], status: &str, slots: usize) -> Vec<String> {
             );
         }
     }
-    let rest = if !blockers.is_empty() {
-        format!(
+    if !blockers.is_empty() {
+        reasons.insert(format!(
             "waiting for {}",
             blockers.into_iter().take(3).collect::<Vec<_>>().join(", ")
-        )
-    } else if steps.iter().any(|s| worker(s) && state(s) == "pending") {
-        "no other ready tasks".to_owned()
-    } else if steps.iter().any(|s| worker(s) && state(s) == "running") {
-        "no additional tasks".to_owned()
-    } else {
-        "worker phase complete".to_owned()
-    };
-    reasons.resize(slots, rest);
-    reasons
+        ));
+    } else if reasons.is_empty() {
+        reasons.insert("waiting for dependencies".to_owned());
+    }
+    reasons.into_iter().take(4).collect::<Vec<_>>().join(", ")
 }
 
-pub(super) fn workers(steps: &[Value], status: &str) -> String {
+pub(super) fn workers(steps: &[Value], status: &str, overview: Option<&str>) -> String {
     let tasks: Vec<_> = steps.iter().filter(|s| worker(s)).collect();
     if tasks.is_empty() {
-        return String::new();
+        return overview.unwrap_or_default().to_owned();
     }
     let count = |st: &str| tasks.iter().filter(|s| state(s) == st).count();
-    let mut active: Vec<_> = tasks.iter().filter(|s| state(s) == "running").collect();
-    active.sort_by_key(|s| (s["started_at"].as_str(), number(s)));
-    let slots = capacity().max(active.len());
     let mut out = format!(
-        "Tasks: {} of {} completed\nWorkers: {} of {slots} busy\n",
+        "Tasks: {} of {} completed\n",
         count("succeeded"),
-        tasks.len(),
-        active.len()
+        tasks.len()
     );
-    let idle = idle_reasons(steps, status, slots.min(8).saturating_sub(active.len()));
-    for i in 0..slots.min(8) {
-        if let Some(s) = active.get(i) {
-            let _ = writeln!(out, "• Worker {} — {} · running", i + 1, label(s));
-        } else {
-            let _ = writeln!(
-                out,
-                "• Worker {} — idle ({})",
-                i + 1,
-                idle[i - active.len()]
-            );
+    if let Some(summary) = overview {
+        out.push_str(summary);
+    } else if matches!(status, "running" | "pending") {
+        out.push_str("Global worker status unavailable. This assembly only:\n");
+        for s in tasks.iter().filter(|s| state(s) == "running").take(8) {
+            let _ = writeln!(out, "• {} · running", label(s));
         }
+    }
+    if count("pending") > 0 && matches!(status, "running" | "pending") {
+        let _ = writeln!(out, "Queue here: {}", queue_reasons(steps));
     }
     if status == "succeeded" {
         if let Some(last) = latest_completed(steps) {
@@ -236,10 +222,10 @@ mod tests {
             json!({"step_id":"w1","status":"running","verdict":"running","prompt":"Task: [secret]"}),
             json!({"step_id":"verify","role":"verifier","status":"pending"}),
         ];
-        let report = workers(&steps, "running");
+        let report = workers(&steps, "running", None);
         assert!(report.contains("Tasks: 0 of 3 completed"));
-        assert!(report.contains("Workers: 2 of 4 busy"));
-        assert!(report.contains("Worker 2 — Task #2 [vendor · model] [Add regression tests]"));
+        assert_eq!(report.matches("· running").count(), 2);
+        assert!(report.contains("Task #2 [vendor · model] [Add regression tests]"));
         assert!(report.contains("Queued: 1"));
         assert!(!report.contains("private") && !report.contains("secret"));
     }
@@ -251,8 +237,8 @@ mod tests {
             json!({"step_id":"w8","depends_on":["w7"],"status":"pending"}),
             json!({"step_id":"w9","depends_on":["w8"],"status":"pending"}),
         ];
-        let report = workers(&steps, "running");
-        assert_eq!(report.matches("idle (waiting for Task #7)").count(), 3);
+        let report = workers(&steps, "running", None);
+        assert!(report.contains("waiting for Task #7"));
         assert!(!report.contains("waiting for Task #8"));
         let reason = placement_reason(
             &json!({"no_eligible_nodes":["node x is degraded","low host memory (private)"]}),
@@ -260,10 +246,10 @@ mod tests {
         steps.push(
             json!({"step_id":"w10","status":"running","verdict":"pending","wait_reason":reason}),
         );
-        let report = workers(&steps, "running");
-        assert_eq!(report.matches("idle (low memory)").count(), 1);
-        assert_eq!(report.matches("idle (waiting for Task #7)").count(), 2);
+        let report = workers(&steps, "running", None);
+        assert!(report.contains("low memory"));
+        assert!(report.contains("waiting for Task #7"));
         assert!(!report.contains("private"));
-        assert!(!workers(&steps, "failed").contains("waiting for"));
+        assert!(!workers(&steps, "failed", None).contains("waiting for"));
     }
 }

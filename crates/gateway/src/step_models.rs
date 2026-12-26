@@ -158,7 +158,7 @@ mod tests {
                 "AGENTGRID_DSH_MODEL":model, "API_KEY":"private"}});
             steps.push(json!({"step_id":id,"route":route(&task),"verdict":"running"}));
         }
-        let text = crate::fmt_run_summary("wfr-test", "succeeded", &json!({"steps":steps}), "");
+        let text = crate::fmt_run_summary("wfr-test", "running", &json!({"steps":steps}), "", None);
         assert!(text.contains("reception [agentrouter · deepseek-v4.1-flash]"));
         assert!(text.contains("arch [tokenharbor-front · deepseek-v4.1-flash:free]"));
         assert!(text.contains("Task #1 [nvidia · nemotron]"));

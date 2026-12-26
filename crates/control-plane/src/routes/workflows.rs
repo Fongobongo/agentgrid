@@ -260,6 +260,42 @@ pub async fn start_series(
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+/// One snapshot for all assembly notifications, including ordinary runs outside
+/// ordered series. Keep runs without workers visible during planning and merge.
+pub async fn assembly_workers(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    type WorkerRow = (String, Option<i64>, Option<String>, Option<String>, Option<String>);
+    let rows: Vec<WorkerRow> = sqlx::query_as(
+        "WITH busy AS (
+            SELECT s.run_id, s.step_id, t.id AS task_id, a.started_at,
+                   CASE WHEN s.prompt GLOB 'Task: *' THEN substr(s.prompt,1,80) END AS title
+            FROM tasks t
+            JOIN attempts a ON a.id=t.assigned_attempt_id AND a.status IN ('assigned','running','validating')
+            JOIN role_runs r ON r.task_id=t.id
+            JOIN workflow_steps s ON s.id=r.step_run_id
+            WHERE t.status IN ('assigned','running','validating') AND s.role='worker' AND s.status='running'
+        )
+        SELECT w.id, series.chat_id, b.task_id, b.step_id, b.title
+        FROM workflow_runs w
+        LEFT JOIN busy b ON b.run_id=w.id
+        LEFT JOIN assembly_series series ON series.run_id=w.id AND series.status='running'
+        WHERE w.assembly=1 AND w.status IN ('running','pending')
+        ORDER BY b.started_at, w.id, b.task_id",
+    )
+    .fetch_all(state.store.pool())
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    Ok(Json(serde_json::Value::Array(
+        rows.into_iter()
+            .map(|(run, chat, task, step, title)| {
+                let title = title.as_deref().and_then(|s| s.lines().next());
+                serde_json::json!({"run":run,"chat":chat,"task":task,"step":step,"title":title})
+            })
+            .collect(),
+    )))
+}
+
 pub async fn series_reports(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {

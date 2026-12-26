@@ -27,6 +27,7 @@ mod failures;
 mod receipt;
 mod pending_run;
 mod assembly_report;
+mod worker_overview;
 mod step_models;
 
 use std::sync::{Arc, Mutex, RwLock};
@@ -421,6 +422,7 @@ type ConvState = Arc<Mutex<HashMap<i64, String>>>;
 /// on its 300 s answer wait.
 #[derive(Clone)]
 struct ControlPlane {
+    slots: Arc<Mutex<worker_overview::Slots>>,
     client: Arc<reqwest::Client>,
     base: String,
     token: Arc<RwLock<String>>,
@@ -860,6 +862,7 @@ impl ControlPlane {
             base: base.into(),
             token: Arc::new(RwLock::new(token.into())),
             token_file,
+            slots: Default::default(),
         }
     }
     fn current_token(&self) -> String {
@@ -920,11 +923,16 @@ impl ControlPlane {
         let v: serde_json::Value = self.get("/v1/tasks").send().await?.json().await?;
         Ok(fmt_tasks(&v))
     }
-    async fn show(&self, id: &str) -> Result<String> {
+    async fn show(&self, id: &str, chat: i64) -> Result<String> {
         if id.starts_with("wfr-") {
             let (status, mut projection) = self.run_snapshot(id).await?;
             self.add_step_routes(&mut projection).await;
-            return Ok(fmt_run_summary(id, &status, &projection, &self.base));
+            let overview = if matches!(status.as_str(), "running" | "pending") {
+                self.overview(id, chat, &projection).await
+            } else {
+                None
+            };
+            return Ok(fmt_run_summary(id, &status, &projection, &self.base, overview.as_deref()));
         }
         let r = self.get(&format!("/v1/tasks/{}", enc(id))).send().await?;
         if !r.status().is_success() {
@@ -1058,7 +1066,7 @@ impl ControlPlane {
                 "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready"
             ) {
                 self.add_step_routes(&mut proj).await;
-                return Ok(fmt_run_summary(run_id, st, &proj, &self.base));
+                return Ok(fmt_run_summary(run_id, st, &proj, &self.base, None));
             }
             if let Some((client, url, chat_id)) = progress {
                 if announce_worker {
@@ -1073,7 +1081,8 @@ impl ControlPlane {
                 }
                 if last_update.elapsed() >= ASSEMBLY_PROGRESS_AFTER {
                     self.add_step_routes(&mut proj).await;
-                    let text = assembly_progress(run_id, &proj, started.elapsed());
+                    let overview = self.overview(run_id, *chat_id, &proj).await;
+                    let text = assembly_progress(run_id, &proj, started.elapsed(), overview.as_deref());
                     send_telegram_text(client, url, *chat_id, &text, None).await;
                     last_update = tokio::time::Instant::now();
                 }
@@ -3499,7 +3508,7 @@ async fn dispatch(
             _ => "Provide a run ID — /why wfr-…".into(),
         },
         "show" => match parts.next() {
-            Some(id) => ctl.show(id).await.unwrap_or_else(|e| e.to_string()),
+            Some(id) => ctl.show(id, chat_id).await.unwrap_or_else(|e| e.to_string()),
             None => "usage: /show <task-id|wfr-id>".into(),
         },
         "cancel" => match parts.next() {
@@ -3682,7 +3691,7 @@ fn fmt_approvals(v: &serde_json::Value) -> String {
 }
 
 /// Compact assembly report shared by /show and terminal notifications.
-fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &str) -> String {
+fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &str, overview: Option<&str>) -> String {
     let mut out = format!("assembly run {run_id}: {status}\n");
     if matches!(status, "failed" | "blocked") {
         out.push_str(&failures::explain(run_id, proj, false));
@@ -3696,11 +3705,11 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
         .cloned()
         .unwrap_or_default();
     if steps.is_empty() {
-        out.push_str("(no steps yet)");
+        out.push_str(overview.unwrap_or("(no steps yet)"));
         return out;
     }
     let mut steps = steps;
-    out.push_str(&assembly_report::workers(&steps, status));
+    out.push_str(&assembly_report::workers(&steps, status, overview));
     steps.retain(|s| !assembly_report::worker(s) && !step_models::pending(s));
     step_models::prioritize(&mut steps);
     if let Some(final_step) = steps.iter().find(|s| {
@@ -4159,10 +4168,15 @@ impl Telegram {
 }
 
 // Keep model prompts, plans and intermediate results in the control plane.
-fn assembly_progress(run_id: &str, projection: &serde_json::Value, elapsed: Duration) -> String {
+fn assembly_progress(run_id: &str, projection: &serde_json::Value, elapsed: Duration, overview: Option<&str>) -> String {
     let steps = projection["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
+    // A resumed notification loop can be much younger than the assembly.
+    let elapsed = projection["run"]["created_at"].as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(|start| (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).to_std().ok())
+        .unwrap_or(elapsed);
     let mut text = format!("Assembly in progress · {} min\n", elapsed.as_secs() / 60);
-    text.push_str(&assembly_report::workers(steps, "running"));
+    text.push_str(&assembly_report::workers(steps, "running", overview));
     for s in steps.iter().filter(|s| !assembly_report::worker(s) && assembly_report::state(s) == "running").take(4) {
         text.push_str(&format!("• {} running\n", assembly_report::label(s)));
     }
@@ -4228,7 +4242,7 @@ impl Telegram {
                 ctl.add_step_routes(&mut projection).await;
                 if let Some(steps) = projection["steps"].as_array() {
                     report.text.push('\n');
-                    report.text.push_str(&assembly_report::workers(steps, &status));
+                    report.text.push_str(&assembly_report::workers(steps, &status, None));
                 }
                 if matches!(status.as_str(), "failed" | "blocked") {
                     report.text.push('\n');
@@ -4278,7 +4292,8 @@ impl Telegram {
             let (status, mut projection) = ctl.run_snapshot(&run).await?;
             if matches!(status.as_str(), "running" | "pending") {
                 ctl.add_step_routes(&mut projection).await;
-                let text = assembly_progress(&run, &projection, started.elapsed());
+                let overview = ctl.overview(&run, chat, &projection).await;
+                let text = assembly_progress(&run, &projection, started.elapsed(), overview.as_deref());
                 send_telegram_text(&ctl.client, &self.url("sendMessage"), chat, &text, None).await;
             }
             *last = now;
@@ -5248,13 +5263,20 @@ mod tests {
             {"step_id":"verify","role":"verifier","task_id":"t1","has_patch":true,
              "commit_sha":"abc","publication":{"sha":"abc","repository":"a/b","branch":"trunk","status":"failed"}}
         ]});
-        let failed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag");
+        let failed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag", None);
         assert!(failed.contains("merged three plans"));
         assert!(failed.contains("Push to trunk failed"));
         assert!(failed.contains("https://ag/v1/tasks/t1/artifacts/changes.patch"));
         proj["steps"][1]["publication"]["status"] = "pushed".into();
-        let pushed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag");
+        let pushed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag", None);
         assert!(pushed.contains("https://github.com/a/b/commit/abc"));
+    }
+
+    #[test]
+    fn resumed_progress_uses_assembly_age() {
+        let created = chrono::Utc::now() - chrono::Duration::minutes(240);
+        let proj = serde_json::json!({"run":{"created_at":created.to_rfc3339()}});
+        assert!(assembly_progress("wfr-test", &proj, Duration::ZERO, None).contains("240 min"));
     }
 
     #[test]
@@ -5265,21 +5287,21 @@ mod tests {
             {"step_id":"w1","role":"worker","status":"running","prompt":"private prompt"},
             {"step_id":"verify","role":"verifier","status":"pending"}
         ]});
-        let text = assembly_progress("wfr-test", &proj, Duration::from_secs(1800));
+        let text = assembly_progress("wfr-test", &proj, Duration::from_secs(1800), None);
         assert!(text.contains("30 min"));
         assert!(text.contains("Tasks: 0 of 1 completed"));
         assert!(text.contains("Queued: 0"));
-        assert!(text.contains("Worker 1 — Task #1"));
+        assert!(text.contains("Task #1") && text.contains("Global worker status unavailable"));
         assert!(text.contains("/show wfr-test"));
         assert!(!text.contains("private"));
-        assert!(!fmt_run_summary("wfr-test", "succeeded", &proj, "").contains("private"));
+        assert!(!fmt_run_summary("wfr-test", "succeeded", &proj, "", None).contains("private"));
     }
 
     #[test]
     fn long_assembly_keeps_polling_after_the_first_progress_notice() {
         let elapsed = Duration::from_secs(25 * 3600);
         assert!(elapsed >= ASSEMBLY_PROGRESS_AFTER);
-        assert!(assembly_progress("wfr-long", &serde_json::json!({}), elapsed).contains("1500 min"));
+        assert!(assembly_progress("wfr-long", &serde_json::json!({}), elapsed, None).contains("1500 min"));
     }
 
     #[test]
@@ -5295,7 +5317,7 @@ mod tests {
         }
         steps.push(serde_json::json!({"step_id":"w4","status":"failed","verdict":"failed",
             "route":"nvidia · nemotron","diagnostic":{"reason":"omp_output_limit"}}));
-        let out = fmt_run_summary("wfr-test", "failed", &serde_json::json!({"steps":steps}), "");
+        let out = fmt_run_summary("wfr-test", "failed", &serde_json::json!({"steps":steps}), "", None);
         assert!(out.contains("Task #4 [nvidia · nemotron] ["));
         assert!(out.contains("output limit") && out.contains("Not run: 40"));
         assert!(out.contains("Tasks: 3 of 44 completed") && !out.contains("pending") && !out.contains("more)"));
@@ -5307,17 +5329,17 @@ mod tests {
             {"step_id":"w1","role":"worker","verdict":"succeeded"},
             {"step_id":"c","role":"collector","verdict":"running"},
         ]});
-        let s = fmt_run_summary("wfr-1", "running", &proj, "http://localhost");
+        let s = fmt_run_summary("wfr-1", "running", &proj, "http://localhost", None);
         assert!(s.contains("wfr-1"));
         assert!(s.contains("Tasks: 1 of 1 completed"));
         assert!(s.contains("c [route unavailable] [Merge changes] running"));
         let stalled = serde_json::json!({"steps": [
             {"step_id":"w2","role":"worker","status":"blocked","verdict":"pending"}
         ]});
-        let blocked = fmt_run_summary("wfr-1", "blocked", &stalled, "");
+        let blocked = fmt_run_summary("wfr-1", "blocked", &stalled, "", None);
         assert!(blocked.contains("Assembly paused"));
         assert!(blocked.contains("Task #2 [route unavailable]"));
-        let empty = fmt_run_summary("wfr-2", "pending", &serde_json::json!({}), "");
+        let empty = fmt_run_summary("wfr-2", "pending", &serde_json::json!({}), "", None);
         assert!(empty.contains("(no steps yet)"));
     }
 

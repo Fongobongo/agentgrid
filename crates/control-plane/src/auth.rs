@@ -216,6 +216,7 @@ const OPERATOR_READ_DENIED: &[&str] = &[
     "/v1/projects/{repository}/plans",
     "/v1/assembly-series",
     "/v1/assembly-series/reports",
+    "/v1/assembly-series/workers",
     // Catalog entries carry provider credentials (write-only) and endpoints.
     "/v1/model-catalog",
     "/v1/model-catalog/check/status",
