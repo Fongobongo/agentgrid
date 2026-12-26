@@ -19,6 +19,18 @@ use sqlx::Row;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+// Use the task retry path so each attempt keeps the role, model, node
+// and timeout. Explicit step policies retain their own workflow budget.
+fn worker_retries(run: &WorkflowRun, step: &WorkflowStepRun) -> u32 {
+    if run.assembly && step.role == WorkflowRole::Worker
+        && step.retryable.is_none() && step.max_attempts.is_none()
+    {
+        run.watchdog_after
+    } else {
+        0
+    }
+}
+
 /// Select the model config of the actor that owns a step. The expanding
 /// architect and every verifier are the smart "brain"; the intake architect
 /// is the cheap "front". Workers inherit the node's normal configuration.
@@ -1450,7 +1462,7 @@ impl Store {
                                         // step stays `Running` pending the retry
                                     } else if step.role == WorkflowRole::Worker
                                         && run.watchdog_after > 0
-                                        && attempts >= run.watchdog_after
+                                        && (worker_retries(&run, step) > 0 || attempts >= run.watchdog_after)
                                         && step.triage_task_id.is_none()
                                     {
                                         // Deterministic budget spent: hand the
@@ -1810,6 +1822,7 @@ impl Store {
                             requested_node_id,
                             parent_acp_session_id,
                             role_id,
+                            max_attempts: 1 + worker_retries(&run, step),
                             timeout_secs: if run.assembly && step.role == WorkflowRole::Worker {
                                 self.limits.assembly_worker_timeout_secs
                             } else {

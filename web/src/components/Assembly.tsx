@@ -74,7 +74,7 @@ export default function Assembly({
   const [frontModel, setFrontModel] = useState("");
   const [brainAdapter, setBrainAdapter] = useState("");
   const [brainModel, setBrainModel] = useState("");
-  const [watchdogAfter, setWatchdogAfter] = useState(2);
+  const [watchdogAfter, setWatchdogAfter] = useState(100);
   const [postMergeReview, setPostMergeReview] = useState(false);
   const [monitorInterval, setMonitorInterval] = useState(90);
   const [error, setError] = useState<Error | null>(null);
@@ -249,7 +249,7 @@ export default function Assembly({
             />
           </label>
           <label>
-            Deterministic retries before front-model decision
+            Worker retries before reception review (0–100)
             <input
               type="number"
               min={0}

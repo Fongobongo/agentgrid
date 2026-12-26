@@ -137,36 +137,31 @@ impl Store {
              ORDER BY s.repair_round DESC LIMIT 1")
             .bind(run).bind(&branch).fetch_optional(&mut *tx).await?;
         let next = pos as usize + 1;
-        let goal = goals[pos as usize]
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let title: String = goal.chars().take(180).collect();
-        let mut report = format!("Пункт {next}/{} · {run}\n{title}\n", goals.len());
+        let mut report = format!("Series item {next}/{} · {run}\n", goals.len());
         let mut status = "stopped";
         let mut successor = None;
         if outcome != "succeeded" {
-            report.push_str(&format!("Серия остановлена. Статус сборки — {outcome}."));
+            report.push_str(&format!("Series stopped. Assembly status — {outcome}."));
         } else if let Some(commit) = sha.as_deref() {
-            report.push_str(&format!("Отправлено в {branch} · {commit}"));
+            report.push_str(&format!("Pushed to {branch} · {commit}"));
             if next == goals.len() {
                 status = "succeeded";
-                report.push_str("\nСерия завершена.");
+                report.push_str("\nSeries complete.");
             } else if !policy_matches {
                 report.push_str(
-                    "\nСерия остановлена. Проект, ветка или режим публикации изменились.",
+                    "\nSeries stopped. Project, branch or publishing mode changed.",
                 );
             } else {
                 req.goal = goals[next].clone();
                 req.base_commit = Some(commit.to_owned());
                 // Every goal was validated against the server limit at registration.
                 let new = self.insert_assembly(&mut tx, &req, req.goal.len()).await?;
-                report.push_str(&format!("\nСледующий пункт · {}", new.id));
+                report.push_str(&format!("\nNext item · {}", new.id));
                 successor = Some(new.id);
                 status = "running";
             }
         } else {
-            report.push_str("Серия остановлена. Нет подтверждения push проверенного коммита.");
+            report.push_str("Series stopped. Push of the verified commit was not confirmed.");
         }
         let seq = Self::insert_chat_turn(&mut tx, &cid, "assistant", &report, None).await?;
         sqlx::query("INSERT INTO assembly_series_reports(run_id,series_id,position,message_seq) VALUES(?,?,?,?)")

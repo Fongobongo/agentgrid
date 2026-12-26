@@ -26,6 +26,7 @@
 mod failures;
 mod receipt;
 mod pending_run;
+mod assembly_report;
 mod step_models;
 
 use std::sync::{Arc, Mutex, RwLock};
@@ -979,7 +980,7 @@ impl ControlPlane {
                 "auto_push": !repo.is_empty() && !without_push(goal),
                 "adapter": adapter,
                 "auto_approve_plan": true,
-                "watchdog_after": 2,
+                "watchdog_after": agentgrid_common::default_watchdog_after(),
                 "post_merge_review": true,
                 "monitor_interval_secs": 90,
             }))
@@ -1043,7 +1044,7 @@ impl ControlPlane {
                     failures += 1;
                     tracing::warn!(%run_id, %err, "assembly status unavailable");
                     if failures >= 6 {
-                        return Ok(format!("Не удалось получить состояние сборки. Проверьте /show {run_id}"));
+                        return Ok(format!("Assembly status unavailable. Check /show {run_id}"));
                     }
                     tokio::time::sleep(Duration::from_secs(5)).await;
                     continue;
@@ -1060,6 +1061,7 @@ impl ControlPlane {
             }
             if let Some((client, url, chat_id)) = progress {
                 if last_update.elapsed() >= ASSEMBLY_PROGRESS_AFTER {
+                    self.add_step_routes(&mut proj).await;
                     let text = assembly_progress(run_id, &proj, started.elapsed());
                     send_telegram_text(client, url, *chat_id, &text, None).await;
                     last_update = tokio::time::Instant::now();
@@ -1734,7 +1736,7 @@ impl ControlPlane {
             "brain_model": brain_model,
             "worker_model": worker,
             "auto_approve_plan": true,
-            "watchdog_after": 2,
+            "watchdog_after": agentgrid_common::default_watchdog_after(),
             "post_merge_review": true,
             "monitor_interval_secs": 90,
         });
@@ -3431,14 +3433,14 @@ async fn dispatch(
                 Ok((status, proj)) => {
                     let text = failures::explain(id, &proj, true);
                     if text.is_empty() {
-                        format!("Состояние сборки — {status}. Нет сведений о сбое отдельного шага.")
+                        format!("Assembly status — {status}. No step failure details available.")
                     } else {
                         text
                     }
                 }
-                Err(_) => "Не удалось получить сборку. Проверьте её идентификатор.".into(),
+                Err(_) => "Could not load assembly. Check the run ID.".into(),
             },
-            _ => "Укажите идентификатор сборки — /why wfr-…".into(),
+            _ => "Provide a run ID — /why wfr-…".into(),
         },
         "show" => match parts.next() {
             Some(id) => ctl.show(id).await.unwrap_or_else(|e| e.to_string()),
@@ -3622,15 +3624,14 @@ fn fmt_approvals(v: &serde_json::Value) -> String {
     out
 }
 
-/// Human text for an assembly run report: terminal status plus one line per
-/// step (`step_id role verdict`). Pure — unit-tested without a server.
+/// Compact assembly report shared by /show and terminal notifications.
 fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &str) -> String {
     let mut out = format!("assembly run {run_id}: {status}\n");
     if matches!(status, "failed" | "blocked") {
         out.push_str(&failures::explain(run_id, proj, false));
     }
     if status == "blocked" {
-        out.push_str("Сборка приостановлена. Требуется решение по заблокированному шагу.\n");
+        out.push_str("Assembly paused. Review the blocked step.\n");
     }
     let steps = proj
         .get("steps")
@@ -3642,9 +3643,8 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
         return out;
     }
     let mut steps = steps;
-    let total = steps.len();
-    steps.retain(|s| !step_models::pending(s));
-    let pending = total - steps.len();
+    out.push_str(&assembly_report::workers(&steps, status));
+    steps.retain(|s| !assembly_report::worker(s) && !step_models::pending(s));
     step_models::prioritize(&mut steps);
     if let Some(final_step) = steps.iter().find(|s| {
         s["publication"].is_object()
@@ -3658,46 +3658,41 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
             Some("pushed") if publication["sha"] == sha => {
                 let repo = publication["repository"].as_str().unwrap_or("?");
                 out.push_str(&format!(
-                    "Отправлено в {branch} · https://github.com/{repo}/commit/{sha}\n"
+                    "Pushed to {branch} · https://github.com/{repo}/commit/{sha}\n"
                 ));
             }
             Some("failed") => out.push_str(&format!(
-                "⚠ Push в {branch} не удался. Проверьте права и актуальность ветки.\n"
+                "⚠ Push to {branch} failed. Check permissions and branch state.\n"
             )),
             Some("unsupported") => {
-                out.push_str("Для проекта не настроен поддерживаемый адрес GitHub.\n")
+                out.push_str("No supported GitHub URL configured.\n")
             }
-            _ => out.push_str("Публикация не подтверждена.\n"),
+            _ => out.push_str("Publication unconfirmed.\n"),
         }
         if let Some(task) = final_step["task_id"]
             .as_str()
             .filter(|_| final_step["has_patch"] == true)
         {
             out.push_str(&format!(
-                "Патч (требуется доступ к AgentGrid): {base}/v1/tasks/{}/artifacts/changes.patch\n",
+                "Patch (AgentGrid access required): {base}/v1/tasks/{}/artifacts/changes.patch\n",
                 enc(task)
             ));
         }
     }
     for s in steps.iter().take(20) {
-        let sid = s.get("step_id").and_then(|v| v.as_str()).unwrap_or("-");
-        let role = s.get("role").and_then(|v| v.as_str()).unwrap_or("-");
-        // The projection's verdict can still be pending for a blocked step.
-        let verdict = if s["status"] == "blocked" {
-            "blocked"
-        } else {
-            s["verdict"].as_str().unwrap_or("-")
-        };
-        let sid = step_models::step_name(sid);
-        let route = s["route"].as_str().unwrap_or(role);
-        out.push_str(&format!("- {sid} [{route}] {verdict}\n"));
+        let role = s["role"].as_str().unwrap_or("");
+        let verdict = assembly_report::state(s);
+        if matches!(status, "failed" | "blocked") && matches!(verdict, "failed" | "blocked") {
+            continue;
+        }
+        out.push_str(&format!("• {} {verdict}\n", assembly_report::label(s)));
         if role != "collector" || verdict == "failed" || s["status"] == "failed" {
             continue;
         }
         if let Some(result) = s
             .get("result")
             .and_then(|v| v.as_str())
-            .filter(|v| !v.trim().is_empty())
+            .filter(|v| v.is_ascii() && !v.trim().is_empty())
         {
             let limit = 320;
             let mut short: String = result.chars().take(limit).collect();
@@ -3708,10 +3703,7 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
         }
     }
     if steps.len() > 20 {
-        out.push_str(&format!("Ещё шагов — {}.\n", steps.len() - 20));
-    }
-    if pending > 0 {
-        out.push_str(&format!("Шагов без запуска — {pending}.\n"));
+        out.push_str(&format!("Additional steps — {}.\n", steps.len() - 20));
     }
     out
 }
@@ -4112,43 +4104,12 @@ impl Telegram {
 // Keep model prompts, plans and intermediate results in the control plane.
 fn assembly_progress(run_id: &str, projection: &serde_json::Value, elapsed: Duration) -> String {
     let steps = projection["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut done = 0;
-    let mut active = Vec::new();
-    let mut waiting = 0;
-    let mut stopped = 0;
-    for step in steps {
-        match step["status"].as_str().or_else(|| step["verdict"].as_str()) {
-            Some("succeeded" | "skipped") => done += 1,
-            Some("running") => {
-                let id = step["step_id"].as_str().unwrap_or("?");
-                let label = match id {
-                    "front" => "уточнение задачи",
-                    "arch" => "составление плана",
-                    "collect" => "объединение изменений",
-                    _ if step["role"] == "verifier" => "проверка изменений",
-                    _ => "выполнение задачи",
-                };
-                active.push(format!("{label} ({})", step_models::step_name(id).chars().take(32).collect::<String>()));
-            }
-            Some("blocked" | "failed" | "cancelled") => stopped += 1,
-            _ => waiting += 1,
-        }
+    let mut text = format!("Assembly in progress · {} min\n", elapsed.as_secs() / 60);
+    text.push_str(&assembly_report::workers(steps, "running"));
+    for s in steps.iter().filter(|s| !assembly_report::worker(s) && assembly_report::state(s) == "running").take(4) {
+        text.push_str(&format!("• {} running\n", assembly_report::label(s)));
     }
-    let mut text = format!(
-        "Сборка продолжается · {} мин\nЗавершено {done} из {} шагов · в очереди {waiting}",
-        elapsed.as_secs() / 60, steps.len()
-    );
-    if !active.is_empty() {
-        let count = active.len().min(3);
-        text.push_str(&format!("\nСейчас — {}", active[..count].join(", ")));
-        if count < active.len() {
-            text.push_str(&format!(" и ещё {}", active.len() - count));
-        }
-    }
-    if stopped > 0 {
-        text.push_str(&format!("\nОстановлено шагов — {stopped}"));
-    }
-    text.push_str(&format!("\n/show {run_id}"));
+    text.push_str(&format!("/show {run_id}"));
     text
 }
 
@@ -4204,9 +4165,14 @@ impl Telegram {
             {
                 continue;
             }
-            if let Ok(Ok((status, projection))) = tokio::time::timeout(
+            if let Ok(Ok((status, mut projection))) = tokio::time::timeout(
                 Duration::from_secs(6), ctl.run_snapshot(&report.run_id),
             ).await {
+                ctl.add_step_routes(&mut projection).await;
+                if let Some(steps) = projection["steps"].as_array() {
+                    report.text.push('\n');
+                    report.text.push_str(&assembly_report::workers(steps, &status));
+                }
                 if matches!(status.as_str(), "failed" | "blocked") {
                     report.text.push('\n');
                     report.text.push_str(&failures::explain(&report.run_id, &projection, false));
@@ -4252,8 +4218,9 @@ impl Telegram {
             if last.elapsed() < ASSEMBLY_PROGRESS_AFTER {
                 continue;
             }
-            let (status, projection) = ctl.run_snapshot(&run).await?;
+            let (status, mut projection) = ctl.run_snapshot(&run).await?;
             if matches!(status.as_str(), "running" | "pending") {
+                ctl.add_step_routes(&mut projection).await;
                 let text = assembly_progress(&run, &projection, started.elapsed());
                 send_telegram_text(&ctl.client, &self.url("sendMessage"), chat, &text, None).await;
             }
@@ -5224,7 +5191,7 @@ mod tests {
         ]});
         let failed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag");
         assert!(failed.contains("merged three plans"));
-        assert!(failed.contains("Push в trunk не удался"));
+        assert!(failed.contains("Push to trunk failed"));
         assert!(failed.contains("https://ag/v1/tasks/t1/artifacts/changes.patch"));
         proj["steps"][1]["publication"]["status"] = "pushed".into();
         let pushed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag");
@@ -5240,10 +5207,10 @@ mod tests {
             {"step_id":"verify","role":"verifier","status":"pending"}
         ]});
         let text = assembly_progress("wfr-test", &proj, Duration::from_secs(1800));
-        assert!(text.contains("30 мин"));
-        assert!(text.contains("Завершено 2 из 4"));
-        assert!(text.contains("в очереди 1"));
-        assert!(text.contains("выполнение задачи (w1)"));
+        assert!(text.contains("30 min"));
+        assert!(text.contains("Tasks: 0 of 1 completed"));
+        assert!(text.contains("Queued: 0"));
+        assert!(text.contains("Worker 1 — Task #1"));
         assert!(text.contains("/show wfr-test"));
         assert!(!text.contains("private"));
         assert!(!fmt_run_summary("wfr-test", "succeeded", &proj, "").contains("private"));
@@ -5253,7 +5220,7 @@ mod tests {
     fn long_assembly_keeps_polling_after_the_first_progress_notice() {
         let elapsed = Duration::from_secs(25 * 3600);
         assert!(elapsed >= ASSEMBLY_PROGRESS_AFTER);
-        assert!(assembly_progress("wfr-long", &serde_json::json!({}), elapsed).contains("1500 мин"));
+        assert!(assembly_progress("wfr-long", &serde_json::json!({}), elapsed).contains("1500 min"));
     }
 
     #[test]
@@ -5270,9 +5237,9 @@ mod tests {
         steps.push(serde_json::json!({"step_id":"w4","status":"failed","verdict":"failed",
             "route":"nvidia · nemotron","diagnostic":{"reason":"omp_output_limit"}}));
         let out = fmt_run_summary("wfr-test", "failed", &serde_json::json!({"steps":steps}), "");
-        assert!(out.contains("w4 [nvidia · nemotron] failed"));
-        assert!(out.contains("лимит длины") && out.contains("Шагов без запуска — 42"));
-        assert!(out.contains("w3") && !out.contains("pending") && !out.contains("more)"));
+        assert!(out.contains("Task #4 [nvidia · nemotron] ["));
+        assert!(out.contains("output limit") && out.contains("Not run: 40"));
+        assert!(out.contains("Tasks: 3 of 44 completed") && !out.contains("pending") && !out.contains("more)"));
     }
 
     #[test]
@@ -5283,14 +5250,14 @@ mod tests {
         ]});
         let s = fmt_run_summary("wfr-1", "running", &proj, "http://localhost");
         assert!(s.contains("wfr-1"));
-        assert!(s.contains("w1 [worker] succeeded"));
-        assert!(s.contains("c [collector] running"));
+        assert!(s.contains("Tasks: 1 of 1 completed"));
+        assert!(s.contains("c [route unavailable] [Merge changes] running"));
         let stalled = serde_json::json!({"steps": [
             {"step_id":"w2","role":"worker","status":"blocked","verdict":"pending"}
         ]});
         let blocked = fmt_run_summary("wfr-1", "blocked", &stalled, "");
-        assert!(blocked.contains("Сборка приостановлена"));
-        assert!(blocked.contains("w2 [worker] blocked"));
+        assert!(blocked.contains("Assembly paused"));
+        assert!(blocked.contains("Task #2 [route unavailable]"));
         let empty = fmt_run_summary("wfr-2", "pending", &serde_json::json!({}), "");
         assert!(empty.contains("(no steps yet)"));
     }

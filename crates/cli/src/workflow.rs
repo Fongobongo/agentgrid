@@ -169,7 +169,7 @@ pub(crate) struct AssembleArgs {
     #[arg(long = "brain-model")]
     brain_model: Option<String>,
     /// Deterministic retries before the front model decides (0 = off).
-    #[arg(long = "watchdog-after", default_value_t = 2)]
+    #[arg(long = "watchdog-after", default_value_t = agentgrid_common::default_watchdog_after())]
     watchdog_after: u32,
     /// Add a smart post-merge verifier with a repair loop.
     #[arg(long = "post-merge-review")]

@@ -20,9 +20,11 @@ post-merge check was not guaranteed to be the same actor that made the plan.
    options. opencode uses the existing per-task `opencode_override`; every
    other adapter gets a per-task env override (`*_MODEL`, `*_BASE_URL`).
    Credential keys are rejected (ADR 0029), and the node repeats the guard.
-3. **Hybrid watchdog.** `watchdog_after` (default 2) keeps the existing
-   deterministic `max_attempts` retry for the first N failures. Once the
-   budget is spent, a cheap front-model task gets the error and the original
+3. **Hybrid watchdog.** `watchdog_after` defaults to 100 for new assemblies.
+   Workers without an explicit step retry policy get one initial attempt and
+   up to that many automatic retries on the same task. Zero disables this
+   retry budget and escalation. Role fallback chains and explicit step
+   policies retain their own budgets. After exhaustion, reception gets the error and the original
    prompt and must answer `RETRY: <corrected prompt>` or `ABORT: <reason>`.
    Unparseable answers block the run — never an implicit retry.
 4. **Verifier is the brain.** With `post_merge_review`, the run appends a

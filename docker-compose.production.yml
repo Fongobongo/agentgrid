@@ -34,6 +34,8 @@ services:
       AGENTGRID_PANEL_URL: "${AG_PANEL_URL:-}"
       AGENTGRID_SERVER: http://127.0.0.1:${AG_PORT:-7800}
       AGENTGRID_GATEWAY_TOKEN_FILE: /bridge/gateway.token
+      AGENTGRID_MAX_CONCURRENCY: ${AGENTGRID_MAX_CONCURRENCY:-2}
+      AGENTGRID_RESERVE_FRONT_SLOT: ${AGENTGRID_RESERVE_FRONT_SLOT:-0}
     volumes:
       - ${AG_STATE:?set AG_STATE}/bridge:/bridge
     healthcheck:

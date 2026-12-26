@@ -1119,9 +1119,9 @@ steps:
     }
 
     #[test]
-    fn assembly_request_watchdog_default_is_two() {
+    fn assembly_request_watchdog_default_is_one_hundred() {
         let req: AssemblyRequest = serde_json::from_str(r#"{"goal":"x"}"#).unwrap();
-        assert_eq!(req.watchdog_after, 2);
+        assert_eq!(req.watchdog_after, 100);
         assert!(!req.post_merge_review);
     }
 
@@ -1407,7 +1407,7 @@ pub struct AssemblyRequest {
 /// Default number of deterministic retries before the front model is asked
 /// to decide. Set explicitly by the caller; 0 disables escalation.
 pub fn default_watchdog_after() -> u32 {
-    2
+    100
 }
 
 /// Conservative default budget stamped onto auto-approved assembly runs that
@@ -1440,7 +1440,7 @@ pub fn assembly_architect_prompt(goal: &str, adapter: &str) -> String {
          a `yaml` fence or add text outside the block.\n\
          Plan format (YAML array, one item per step):\n\
          - id: unique step id ([a-z0-9-] characters, e.g. w1)\n\
-         - prompt: self-contained task for one worker (files to write, acceptance)\n\
+         - prompt: use a YAML literal block (|). Start with Task: followed by a short public English action title (max 70 ASCII characters, no secrets, URLs or brackets). On subsequent lines give the self-contained instructions, files to write and acceptance criteria.\n\
          - depends_on: [ids that must succeed first] (may be [])\n\
          - role: worker (default) or verifier for a checking step\n\
          - adapter: omit to use \"{adapter}\"\n\

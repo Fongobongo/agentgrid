@@ -1603,6 +1603,7 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
             .create_assembly_run(
                 &agentgrid_common::AssemblyRequest {
                     goal: "update docs".into(),
+                    watchdog_after: if timed { 0 } else { agentgrid_common::default_watchdog_after() },
                     monitor_interval_secs: if monitored { 90 } else { 0 },
                     repository: Some("demo".into()),
                     auto_push: true,
@@ -1630,6 +1631,25 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
                 .await
                 .unwrap()
                 .unwrap_or_else(|| panic!("missing {step} in {mode}"));
+            let task = store.show_task(&a.task_id).await.unwrap().unwrap();
+            let retries = step == "worker" && !timed;
+            assert_eq!(task.max_attempts, if retries { 101 } else { 1 });
+            let a = if retries {
+                store.ack_attempt(&a.attempt_id).await.unwrap();
+                store.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
+                    exit_code: 1, error_code: Some("agent_failed".into()),
+                    commit_sha: None, resolved_base_sha: None, remote_head_at_start: None,
+                    remote_head_at_finish: None, acp_session_id: None, provenance: None,
+                    plan: None, pending_artifacts: vec![], validation_rounds: 0,
+                }).await.unwrap();
+                store.tick_workflow_run(&run.id).await.unwrap();
+                let retry = store.try_assign("n1").await.unwrap().unwrap();
+                assert_eq!(retry.task_id, a.task_id);
+                assert_ne!(retry.attempt_id, a.attempt_id);
+                retry
+            } else {
+                a
+            };
             let replay = store
                 .unacked_assignments("n1")
                 .await

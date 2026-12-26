@@ -14,45 +14,41 @@ fn brief(s: &Value) -> String {
     let diagnostic = &s["diagnostic"];
     // A hard deadline takes precedence over incidental HTTP errors in tool logs.
     if matches!(code, "timeout" | "agent_timeout") {
-        let mut reason = "Истекло время выполнения задачи.".to_owned();
+        let mut reason = "Task timed out.".to_owned();
         if let Some(secs) = diagnostic["seconds"].as_u64() {
-            reason.push_str(&format!(
-                " Шаг выполнялся {} мин {} с.",
-                secs / 60,
-                secs % 60
-            ));
+            reason.push_str(&format!(" Elapsed: {} min {} s.", secs / 60, secs % 60));
         }
         if s["has_patch"] == true {
-            reason.push_str(" Сохранён незавершённый патч.");
+            reason.push_str(" Partial patch saved.");
         }
         return reason;
     }
     if diagnostic["reason"] == "omp_output_limit" {
-        return "Модель несколько раз исчерпала лимит длины ответа без текста или вызова инструмента.".into();
+        return "The model repeatedly hit the output limit without producing text or calling a tool.".into();
     }
     let reason = match diagnostic["http"].as_u64() {
-        Some(401) => "Провайдер отклонил авторизацию (HTTP 401).",
-        Some(403) => "Провайдер запретил доступ (HTTP 403).",
-        Some(429) => "Превышен лимит запросов модели (HTTP 429).",
-        Some(n @ 400..=599) => return format!("Провайдер вернул HTTP {n}."),
+        Some(401) => "Provider authentication failed (HTTP 401).",
+        Some(403) => "Provider denied access (HTTP 403).",
+        Some(429) => "Model rate limit reached (HTTP 429).",
+        Some(n @ 400..=599) => return format!("Provider returned HTTP {n}."),
         _ => match diagnostic["reason"].as_str() {
-            Some("max-tokens") => "Модель исчерпала лимит токенов ответа.",
-            Some("blocked") => "DSH заблокировал выполнение.",
-            Some("interrupted" | "aborted") => "Выполнение DSH прервано.",
+            Some("max-tokens") => "The model hit its output token limit.",
+            Some("blocked") => "DSH blocked execution.",
+            Some("interrupted" | "aborted") => "DSH execution was interrupted.",
             _ => match code {
-                "validation_failed" => "Проверка изменений завершилась ошибкой.",
-                "validation_timeout" => "Истекло время проверки изменений.",
-                "infrastructure_failed" => "Ошибка подготовки или выполнения задачи на узле.",
-                "cancelled" => "Выполнение отменено.",
-                "spool_full" => "На узле заполнена очередь событий.",
-                _ if s["step_id"] == "arch" => "Архитектор не завершил подготовку плана.",
-                _ if s["status"] == "blocked" => "Шаг заблокирован.",
-                _ => "Агент не завершил задачу.",
+                "validation_failed" => "Validation failed.",
+                "validation_timeout" => "Validation timed out.",
+                "infrastructure_failed" => "Node setup or execution failed.",
+                "cancelled" => "Task cancelled.",
+                "spool_full" => "Node event queue is full.",
+                _ if s["step_id"] == "arch" => "The architect did not finish the plan.",
+                _ if s["status"] == "blocked" => "Step blocked.",
+                _ => "The agent did not finish the task.",
             },
         },
     };
     match diagnostic["exit"].as_i64().filter(|n| *n != 0) {
-        Some(exit) => format!("{reason} Код выхода {exit}."),
+        Some(exit) => format!("{reason} Exit code {exit}."),
         None => reason.to_owned(),
     }
 }
@@ -205,40 +201,36 @@ pub(super) fn explain(id: &str, projection: &Value, details: bool) -> String {
         .filter(|s| failed(s))
         .take(if details { 3 } else { 1 })
     {
-        let sid = label(&step["step_id"]).unwrap_or("шаг");
-        let sid = super::step_models::step_name(sid);
+        let sid = super::assembly_report::label(step);
         let _ = writeln!(out, "⚠ {sid} — {}", brief(step));
         if !details {
             break;
         }
         let d = &step["diagnostic"];
-        if let Some(route) = step["route"].as_str() {
-            let _ = writeln!(out, "[{route}]");
-        }
         if let Some(adapter) = label(&d["adapter"]) {
             let _ = write!(out, "{adapter}");
             if let Some(secs) = d["seconds"].as_i64() {
-                let _ = write!(out, " · {} мин {} с", secs / 60, secs % 60);
+                let _ = write!(out, " · {} min {} s", secs / 60, secs % 60);
             }
             if let (Some(n), Some(max)) = (d["number"].as_u64(), d["max"].as_u64()) {
-                let _ = write!(out, " · попытка {n} из {max}");
+                let _ = write!(out, " · attempt {n} of {max}");
             }
             out.push('\n');
         }
         if let Some(tool) = label(&d["tool"]) {
-            let _ = writeln!(out, "Последний инструмент — {tool}");
+            let _ = writeln!(out, "Last tool — {tool}");
         }
         if let Some(code) = label(&step["error_code"]) {
-            let _ = writeln!(out, "Ошибка — {code}");
+            let _ = writeln!(out, "Error — {code}");
         }
         if let Some(code) = label(&d["provider_code"]) {
-            let _ = writeln!(out, "Ответ провайдера — {code}");
+            let _ = writeln!(out, "Provider response — {code}");
         }
         if let Some(task) = label(&step["task_id"]) {
-            let _ = writeln!(out, "Задача {task}");
+            let _ = writeln!(out, "Task ID {task}");
         }
         if let Some(attempt) = label(&d["attempt"]) {
-            let _ = writeln!(out, "Запуск {attempt}");
+            let _ = writeln!(out, "Attempt ID {attempt}");
         }
     }
     if !details && !out.is_empty() {
@@ -265,9 +257,9 @@ mod tests {
         let projection = json!({"steps":[{"status":"failed","error_code":"agent_failed",
             "step_id":"arch","task_id":"task","diagnostic":extract(&events,&attempt,&task)}]});
         let short = explain("wfr-test", &projection, false);
-        assert!(short.contains("Код выхода 1") && short.contains("/why wfr-test"));
+        assert!(short.contains("Exit code 1") && short.contains("/why wfr-test"));
         let details = explain("wfr-test", &projection, true);
-        assert!(details.contains("5 мин 48 с") && details.contains("попытка 1 из 1"));
+        assert!(details.contains("5 min 48 s") && details.contains("attempt 1 of 1"));
         assert!(details.contains("read"));
         assert!(!details.contains("private") && !details.contains("HTTP"));
     }
@@ -291,9 +283,9 @@ mod tests {
         let s = json!({"error_code":"timeout", "has_patch":true,
             "diagnostic":{"seconds":3605,"exit":-1,"http":429}});
         let text = brief(&s);
-        assert!(text.contains("60 мин 5 с") && text.contains("патч"));
+        assert!(text.contains("60 min 5 s") && text.contains("patch"));
         assert!(!text.contains("429") && !text.contains("-1"));
-        assert!(!brief(&json!({"error_code":"timeout"})).contains("патч"));
+        assert!(!brief(&json!({"error_code":"timeout"})).contains("patch"));
     }
 
     #[test]
@@ -305,6 +297,6 @@ mod tests {
             extract(&events, &json!({"id":"a"}), &Value::Null)});
         assert!(brief(&s).contains("429"));
         assert!(!brief(&s).contains("private"));
-        assert!(brief(&json!({"error_code":"validation_timeout"})).contains("проверки"));
+        assert!(brief(&json!({"error_code":"validation_timeout"})).contains("Validation"));
     }
 }

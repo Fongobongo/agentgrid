@@ -1,4 +1,7 @@
-use super::{enc, ControlPlane};
+use super::{
+    assembly_report::{state, worker},
+    enc, ControlPlane,
+};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -39,8 +42,7 @@ pub(super) fn route(task: &Value) -> Option<String> {
 }
 
 pub(super) fn pending(step: &Value) -> bool {
-    step["status"].as_str().or_else(|| step["verdict"].as_str()) == Some("pending")
-        && step["verdict"] != "failed"
+    state(step) == "pending"
 }
 
 // Fetch routes for the same rows the chat will display. Missing start
@@ -71,9 +73,21 @@ impl ControlPlane {
             return;
         };
         prioritize(steps);
+        let last = super::assembly_report::latest_completed(steps)
+            .and_then(|s| s["step_id"].as_str())
+            .map(str::to_owned);
         // Bound extra lookups to visible rows, outside the regular polling loop.
         let _ = tokio::time::timeout(Duration::from_secs(4), async {
-            for step in steps.iter_mut().take(20) {
+            for step in steps
+                .iter_mut()
+                .filter(|s| {
+                    !pending(s)
+                        && (!worker(s)
+                            || state(s) != "succeeded"
+                            || s["step_id"].as_str() == last.as_deref())
+                })
+                .take(20)
+            {
                 if step["route"].is_string() {
                     continue;
                 }
@@ -115,12 +129,12 @@ mod tests {
         ] {
             let task = json!({"adapter":"dsh","adapter_env_overrides":{
                 "AGENTGRID_DSH_MODEL":model, "API_KEY":"private"}});
-            steps.push(json!({"step_id":id,"route":route(&task),"verdict":"succeeded"}));
+            steps.push(json!({"step_id":id,"route":route(&task),"verdict":"running"}));
         }
         let text = crate::fmt_run_summary("wfr-test", "succeeded", &json!({"steps":steps}), "");
         assert!(text.contains("reception [agentrouter · deepseek-v4.1-flash]"));
         assert!(text.contains("arch [tokenharbor-front · deepseek-v4.1-flash:free]"));
-        assert!(text.contains("w1 [nvidia · nemotron]"));
+        assert!(text.contains("Task #1 [nvidia · nemotron]"));
         assert!(!text.contains("private"));
     }
 }
