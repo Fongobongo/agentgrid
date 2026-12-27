@@ -6,5 +6,5 @@ set -a
 set +a
 test -s "$AGENTGRID_DATA_DIR/credential.json" || test -n "${AGENTGRID_ENROLL_TOKEN:-}"
 test -S /var/run/docker.sock
-printf "%s" "$AG_COMPOSE_PROJECT" >/tmp/compose-project
+/usr/local/bin/opencode --configure
 exec agentgrid-node-daemon

@@ -1,8 +1,85 @@
-#!/bin/sh
-# The node proxy clears its environment. Find the sidecar by Compose labels.
-set -eu
-project="$(cat /tmp/compose-project)"
-test -n "$project"
-id="$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter "label=com.docker.compose.service=opencode")"
-test -n "$id"
-exec docker exec -i --workdir "$PWD" "$id" opencode "$@"
+#!/usr/bin/python3 -I
+"""Run the OpenCode bridge in a short-lived client with no node credentials."""
+import base64
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+CLI = "/opt/opencode"
+UNAVAILABLE = 78
+
+
+def host_server(path):
+    service = json.loads(path.read_text())
+    url = service["url"]
+    password = service["password"]
+    if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]{1,5}/?", url) or not password:
+        raise ValueError("Invalid local service")
+    # Require the authenticated OpenCode endpoint before handing over stdin.
+    auth = base64.b64encode(("opencode:" + password).encode()).decode()
+    conn = http.client.HTTPConnection(url.split("//")[1].rstrip("/"), timeout=2)
+    try:
+        conn.request("GET", "/api/info", headers={"Authorization": "Basic " + auth})
+        response = conn.getresponse()
+        if response.status != 200 or json.loads(response.read(65536))["pid"] != service["pid"]:
+            raise ValueError("OpenCode service mismatch")
+    finally:
+        conn.close()
+    return url, password
+
+
+def client(args):
+    try:
+        url, password = host_server(Path("/run/service.json"))
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        return UNAVAILABLE
+    os.environ["OPENCODE_SERVER_PASSWORD"] = password
+    # Reserve 78 and 125 for failures before the CLI starts.
+    return int(subprocess.call([CLI, "--server", url, *args]) != 0)
+
+
+def launch(args, config):
+    cwd = str(Path.cwd())
+    if Path(cwd).parent != Path(config["state"]) / "tmp":
+        raise ValueError("Expected an isolated OpenCode request directory")
+    common = [
+        "docker", "run", "--pull=never", "--rm", "--init", "-i", "--log-driver=none",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges",
+        "--user", f"{os.getuid()}:{os.getgid()}", "--workdir", cwd,
+        "--mount", f"type=bind,src={cwd},dst={cwd}",
+    ]
+    image = config["project"] + "-node"
+    # Docker can consume stdin even when the preflight fails.
+    prompt = sys.stdin.buffer.read()
+    if config["service"]:
+        result = subprocess.run([
+            *common, "--network=host", "--mount",
+            f"type=bind,src={config['service']},dst=/run/service.json,readonly",
+            "--entrypoint", "/usr/local/bin/opencode", image, "--host-client", *args,
+        ], input=prompt)
+        # Docker returns 125 for a missing bind source. Never replay a model error.
+        if result.returncode not in (125, UNAVAILABLE):
+            return result.returncode
+    return subprocess.run([
+        *common, "--network=bridge", "--dns", config["dns"], "--mount",
+        f"type=bind,src={config['state']}/opencode,dst=/home/agentgrid",
+        "--entrypoint", CLI, image, "--standalone", *args,
+    ], input=prompt).returncode
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--configure"]:
+        # The proxy clears its environment before exec.
+        Path("/tmp/opencode-config").write_text(json.dumps(dict(
+            project=os.environ["AG_COMPOSE_PROJECT"], state=os.environ["AG_STATE"],
+            service=os.environ.get("AG_OPENCODE_HOST_SERVICE", ""),
+            dns=os.environ.get("AG_DNS", "1.1.1.1"),
+        )))
+    elif sys.argv[1:2] == ["--host-client"]:
+        sys.exit(client(sys.argv[2:]))
+    else:
+        sys.exit(launch(sys.argv[1:], json.loads(Path("/tmp/opencode-config").read_text())))

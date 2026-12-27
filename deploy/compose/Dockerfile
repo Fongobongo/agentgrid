@@ -29,13 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 USER agentgrid
 COPY bin/agentgrid-node-daemon bin/adapter-* bin/docker opencode /usr/local/bin/
+COPY bin/opencode /opt/opencode
 COPY node-entrypoint /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/node-entrypoint"]
-
-FROM base AS opencode
-COPY bin/opencode /usr/local/bin/
-WORKDIR /home/agentgrid
-ENTRYPOINT ["opencode", "serve", "--service"]
 
 FROM base AS cloudflared
 COPY bin/cloudflared /usr/local/bin/

@@ -246,10 +246,19 @@ in any order, so the gateway bridge reconnects and the node retries CP access.
   on demand. Keep their runtime image available on the host. The node's
   workspace, repository mirrors and temporary socket directory must have the
   same absolute paths on the host and in the node container.
-- The OpenCode server uses a dedicated home on a bridge network with no
-  published ports. The node's local proxy launches the CLI via Docker exec
-  in this service and shares temporary request directories. Existing interactive
-  OpenCode sessions on the host remain independent.
+- The node runs an ephemeral OpenCode client for each proxy request. Set
+  `AG_OPENCODE_HOST_SERVICE=/home/user/.local/state/opencode/service.json`
+  in `compose.env` to reuse a trusted local OpenCode v2 server owned by
+  `AG_UID`. The client mounts only its request directory and the read-only
+  service file, authenticates on loopback and checks the server PID.
+  Archived requests then use the host's provider accounts, quotas and history.
+  AgentGrid never starts or stops the host server.
+- With this setting unset or the host service unavailable, the CLI runs
+  with `--standalone` on a bridge network using `AG_STATE/opencode`.
+  Both modes remove the client container after the request. Model errors
+  are returned directly. On upgrade, stop the old OpenCode service after
+  active requests finish and disable its restart policy. Rebuild the node
+  before deploying the new wrapper.
 - The optional `tunnel` profile publishes CP using a Cloudflare Quick Tunnel.
   Enabling it makes the login page reachable from the internet. Use it only
   with an already configured, authenticated instance. The address can change

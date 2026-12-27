@@ -198,7 +198,7 @@ def start(dc, root, base):
     up = ("up", "-d", "--no-build", "--wait", "--wait-timeout", "150")
     node = root / "node1/node.env"
     if not (root / "node1/credential.json").exists():
-        dc(*up, "control-plane", "opencode")
+        dc(*up, "control-plane")
         user = dict(username="admin", password=(root / "compose/admin-password").read_text().strip())
         with sqlite3.connect(root / "compose/cp/control-plane.db") as db:
             existing = db.execute("select count(*) from users").fetchone()[0]
