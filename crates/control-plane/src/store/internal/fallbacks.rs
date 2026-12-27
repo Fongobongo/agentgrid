@@ -72,6 +72,9 @@ impl Store {
     }
 
     pub async fn role_fallbacks(&self, role: &str) -> Result<Vec<i64>> {
+        // Share the model chain without giving merge tasks intake scheduling
+        // priority or turning the integrator into a text-only assignment.
+        let role = if role == "merge-front" { "front" } else { role };
         let row = sqlx::query("SELECT model_ids_json FROM role_model_fallbacks WHERE role = ?")
             .bind(role.trim().to_lowercase())
             .fetch_optional(&self.pool)

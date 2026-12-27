@@ -447,6 +447,9 @@ pub async fn tick_workflow_run(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<WorkflowRunWithSteps>, StatusCode> {
+    if state.store.resume_merge_conflict(&id).await.is_err() {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     if state.store.tick_workflow_run(&id).await.is_err() {
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }

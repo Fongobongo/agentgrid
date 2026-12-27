@@ -393,7 +393,8 @@ impl Store {
         // Assembly intake and planning must never inherit the worker's
         // provider, even when their own primary selection is missing.
         let entry = match req.fallback_role.as_deref() {
-            Some(role @ ("front" | "brain")) => {
+            Some(role @ ("front" | "brain" | "merge-front")) => {
+                let role = if role == "merge-front" { "front" } else { role };
                 let selection = self.model_catalog_selection().await?;
                 let primary = selection.get(role).or(selection.front_id);
                 if let Some(id) = primary {

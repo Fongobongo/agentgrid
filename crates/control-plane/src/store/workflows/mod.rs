@@ -70,6 +70,7 @@ mod messages;
 mod misc;
 mod query;
 mod assembly_plan;
+mod conflict_recovery;
 mod runs;
 mod schedules;
 mod series;

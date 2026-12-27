@@ -621,6 +621,11 @@ impl Store {
             let Some(dep_step_run) = dep_step_run else {
                 continue;
             };
+            // A merge review is an ordering gate only. Consume the integrator's
+            // exact commit, never a second checkout produced by the reviewer.
+            if dep_step_run.starts_with("wfv-") {
+                continue;
+            }
             // task bound to that step run.
             let dep_task: Option<String> =
                 sqlx::query_scalar("SELECT task_id FROM role_runs WHERE step_run_id = ? LIMIT 1")

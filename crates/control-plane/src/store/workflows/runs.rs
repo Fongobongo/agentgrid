@@ -3,6 +3,7 @@
 //! Workflow schedules, runs, step projections, and the background ticker
 //! (Stage 6 / 8 / 14). Extracted from `store.rs`.
 
+use super::conflict_recovery::recovery;
 use super::{
     from_snake, iso_to_unix, now_iso, page_limit, parse_autonomy_level, role_str_status,
     schedule_from_row, unix_to_iso, workflow_budget_from_col, KEYSET_ORDER, KEYSET_PREDICATE,
@@ -118,7 +119,7 @@ fn role_model(
 }
 
 impl Store {
-    async fn task_result_text(&self, task_id: &str) -> Result<Option<String>> {
+    pub(super) async fn task_result_text(&self, task_id: &str) -> Result<Option<String>> {
         match self.latest_attempt_id(task_id).await? {
             Some(attempt) => events::latest_result_text(&self.pool, &attempt).await,
             None => Ok(None),
@@ -1325,6 +1326,13 @@ impl Store {
                     }
                     if let Some(task_id) = task_link {
                         if let Some(ts) = self.get_task_status(&task_id).await? {
+                            if recovery(step) && (ts == TaskStatus::Failed
+                                || (ts == TaskStatus::Succeeded && step.role == WorkflowRole::Integrator
+                                    && self.attempt_commit_for_task(&task_id).await?.is_none()))
+                            {
+                                self.escalate_merge(step, &task_id).await?;
+                                return Ok(created);
+                            }
                             match ts {
                                 TaskStatus::Succeeded => {
                                     if run.assembly && run.auto_approve_plan
@@ -1492,6 +1500,9 @@ impl Store {
                                     }
                                 }
                                 TaskStatus::Failed => {
+                                    if run.assembly && self.begin_merge(&run, step, &steps, &task_id).await? {
+                                        return Ok(created);
+                                    }
                                     // Stage 8 lost-step recovery: a side-effectful
                                     // step must not be auto-retried unless it opted in.
                                     // `node_lost` is treated the same as any other
@@ -1843,8 +1854,17 @@ impl Store {
                         if run.assembly && step.role == WorkflowRole::Verifier {
                             prompt.push_str("\n\nFinal verdict required. Only if every required check passed, reply exactly APPROVE. Otherwise report REJECT with the blocking evidence or return the requested fenced repair plan. Never approve incomplete checks.");
                         }
-                        let (opencode_override, adapter_env_overrides) =
-                            role_model(&run, step.role, step.expandable);
+                        // Use the architect's model on escalation without granting
+                        // the planning role write access or reusing its session.
+                        let merge_brain = recovery(step)
+                            && (step.role == WorkflowRole::Verifier || step.attempts > 0);
+                        let (opencode_override, adapter_env_overrides) = if merge_brain {
+                            role_model(&run, WorkflowRole::Architect, Some(true))
+                        } else if recovery(step) {
+                            role_model(&run, WorkflowRole::Worker, None)
+                        } else {
+                            role_model(&run, step.role, step.expandable)
+                        };
                         // Stage 20: map the workflow role onto a specialized
                         // node agent. A plan that emits a Worker step and a
                         // Verifier step therefore runs a programmer and a
@@ -1899,14 +1919,30 @@ impl Store {
                         }
                         // The verifier is the same brain actor that planned the
                         // work: same node, same ACP session, same model config.
-                        let requested_node_id = if step.role == WorkflowRole::Verifier {
+                        if recovery(step) {
+                            role_id = None;
+                            if merge_brain {
+                                let inherited = run.brain_model.as_deref().is_none_or(str::is_empty);
+                                let adapter = if inherited { &run.front_adapter } else { &run.brain_adapter };
+                                if let Some(adapter) = adapter { step_adapter = adapter.clone(); }
+                                step_fallback_role = Some(if (inherited || (run.brain_adapter == run.front_adapter
+                                    && run.brain_model == run.front_model)) && self.role_fallbacks("brain").await?.is_empty() {
+                                    "merge-front".into()
+                                } else {
+                                    "brain".into()
+                                });
+                            } else {
+                                step_fallback_role = Some("worker".into());
+                            }
+                        }
+                        let requested_node_id = if step.role == WorkflowRole::Verifier && !recovery(step) {
                             run.brain_node_id
                                 .clone()
                                 .or_else(|| step.requested_node_id.clone())
                         } else {
                             step.requested_node_id.clone()
                         };
-                        let parent_acp_session_id = if step.role == WorkflowRole::Verifier {
+                        let parent_acp_session_id = if step.role == WorkflowRole::Verifier && !recovery(step) {
                             run.brain_acp_session_id.clone()
                         } else {
                             None
@@ -1979,10 +2015,12 @@ impl Store {
                             let res = sqlx::query(
                                 "UPDATE workflow_steps SET status = 'running', \
                              started_at = COALESCE(started_at, ?) \
-                             WHERE id = ? AND status = 'pending'",
+                             WHERE id = ? AND status = 'pending' AND attempts = ? AND json(depends_on) = json(?)",
                             )
                             .bind(now_iso())
                             .bind(&step.id)
+                            .bind(step.attempts as i64)
+                            .bind(serde_json::to_string(&step.depends_on)?)
                             .execute(&mut *tx)
                             .await?;
                             tx.commit().await?;

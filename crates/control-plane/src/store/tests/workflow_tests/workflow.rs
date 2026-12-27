@@ -2152,3 +2152,170 @@ async fn merge_conflict_blocks_once_and_survives_projection_without_events() {
     assert_eq!(projection.steps[0].error_code.as_deref(), Some(code));
     assert!(store.try_assign("n1").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn conflict_recovery_reviews_before_resuming_and_escalates_once() {
+    for mode in ["approve", "reject", "exhaust", "parked"] {
+        let s = temp_store().await;
+        let tpl = s
+            .create_workflow_template(
+                "conflict",
+                &[
+                    step("w1", &[], WorkflowRole::Worker),
+                    step("w2", &[], WorkflowRole::Worker),
+                    step("w5", &["w1", "w2"], WorkflowRole::Worker),
+                    step("collect", &["w1", "w2", "w5"], WorkflowRole::Collector),
+                ],
+                &None,
+            )
+            .await
+            .unwrap();
+        let run = s
+            .create_workflow_run(&tpl.id, None, None, None)
+            .await
+            .unwrap();
+        let front = super::super::fallback_tests::catalog(&s, "planner").await;
+        let worker = super::super::fallback_tests::catalog(&s, "builder").await;
+        s.set_model_catalog_selection(&crate::store::model_catalog::CatalogSelection {
+            front_id: Some(front),
+            brain_id: None,
+            worker_id: Some(worker),
+        }).await.unwrap();
+        sqlx::query("UPDATE workflow_runs SET assembly=?,adapter='mock',front_adapter='mock',brain_adapter='mock' WHERE id=?")
+            .bind(mode != "parked").bind(&run.id).execute(&s.pool).await.unwrap();
+        s.register_or_touch_node(&agentgrid_common::PollRequest {
+            node_id: "n".into(),
+            name: "n".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 4,
+            protocol_version: None,
+        })
+        .await
+        .unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        for c in ["a", "b"] {
+            let a = s.try_assign("n").await.unwrap().unwrap();
+            s.ack_attempt(&a.attempt_id).await.unwrap();
+            s.complete_attempt(
+                &a.attempt_id,
+                &CompleteAttemptRequest {
+                    commit_sha: Some(c.repeat(40)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let a = s.try_assign("n").await.unwrap().unwrap();
+        let original = a.upstream_commits.clone();
+        assert_eq!(original.len(), 2);
+        let failure = CompleteAttemptRequest {
+            exit_code: 1,
+            error_code: Some("merge_conflict:c6c00525:tests.rs".into()),
+            ..Default::default()
+        };
+        s.complete_attempt(&a.attempt_id, &failure).await.unwrap();
+        let (a, b) = tokio::join!(s.tick_workflow_run(&run.id), s.tick_workflow_run(&run.id));
+        a.unwrap();
+        b.unwrap();
+        if mode == "parked" {
+            sqlx::query("UPDATE workflow_runs SET assembly=1 WHERE id=?")
+                .bind(&run.id)
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            s.resume_merge_conflict(&run.id).await.unwrap();
+        }
+        assert_eq!(s.get_workflow_run_steps(&run.id).await.unwrap().len(), 6);
+        for round in 0..2 {
+            s.tick_workflow_run(&run.id).await.unwrap();
+            let m = s.try_assign("n").await.unwrap().unwrap();
+            assert_eq!(m.workflow_role.as_deref(), Some("integrator"));
+            assert!(!m.read_only && !m.github_push && m.publication.is_none());
+            assert_eq!(m.upstream_commits, original);
+            assert_eq!(m.adapter_env_overrides["MODEL"], if round == 0 { "builder" } else { "planner" });
+            assert!(m.prompt.contains("tests.rs") && m.prompt.contains("do w1"));
+            if round == 1 {
+                assert!(m.prompt.contains("Architect escalation"));
+                if mode == "reject" {
+                    assert!(m.prompt.contains("lost assertions"));
+                }
+            }
+            assert!(s.try_assign("n").await.unwrap().is_none());
+            s.ack_attempt(&m.attempt_id).await.unwrap();
+            if mode == "exhaust" {
+                s.complete_attempt(&m.attempt_id, &failure).await.unwrap();
+                s.tick_workflow_run(&run.id).await.unwrap();
+                continue;
+            }
+            let sha = if round == 0 { "c" } else { "d" }.repeat(40);
+            s.complete_attempt(
+                &m.attempt_id,
+                &CompleteAttemptRequest {
+                    commit_sha: Some(sha.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            s.tick_workflow_run(&run.id).await.unwrap();
+            let v = s.try_assign("n").await.unwrap().unwrap();
+            assert!(v.read_only && v.publication.is_none());
+            assert_eq!(v.upstream_commits, [sha.clone()]);
+            assert_eq!(v.adapter_env_overrides["MODEL"], "planner");
+            s.ack_attempt(&v.attempt_id).await.unwrap();
+            let reject = mode == "reject" && round == 0;
+            let reply = if reject {
+                "REJECT: lost assertions"
+            } else {
+                "APPROVE"
+            };
+            s.ingest_events(
+                &v.attempt_id,
+                &IngestEventsRequest {
+                    events: vec![IncomingEvent {
+                        sequence: 1,
+                        r#type: agentgrid_common::EventType::Result,
+                        payload: serde_json::json!({"text":reply}),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+            s.complete_attempt(&v.attempt_id, &CompleteAttemptRequest::default())
+                .await
+                .unwrap();
+            s.tick_workflow_run(&run.id).await.unwrap();
+            if reject {
+                continue;
+            }
+            let w = s.try_assign("n").await.unwrap().unwrap();
+            assert!(w.prompt.contains("do w5"));
+            assert_eq!(w.upstream_commits, [sha.clone()]);
+            s.ack_attempt(&w.attempt_id).await.unwrap();
+            s.complete_attempt(
+                &w.attempt_id,
+                &CompleteAttemptRequest {
+                    commit_sha: Some("e".repeat(40)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            s.tick_workflow_run(&run.id).await.unwrap();
+            let collector = s.try_assign("n").await.unwrap().unwrap();
+            assert_eq!(collector.upstream_commits, [sha, "e".repeat(40)]);
+            break;
+        }
+        if mode == "exhaust" {
+            s.resume_merge_conflict(&run.id).await.unwrap();
+            assert_eq!(
+                s.get_workflow_run(&run.id).await.unwrap().unwrap().status,
+                WorkflowRunStatus::Blocked
+            );
+            assert!(s.try_assign("n").await.unwrap().is_none());
+        }
+    }
+}
