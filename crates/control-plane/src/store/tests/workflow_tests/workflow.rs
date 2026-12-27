@@ -2319,3 +2319,134 @@ async fn conflict_recovery_reviews_before_resuming_and_escalates_once() {
         }
     }
 }
+
+#[tokio::test]
+async fn operator_recovery_is_fenced_and_never_waives_a_rejection() {
+    for mode in ["resume", "reject", "switch", "cancel"] {
+        let s = temp_store().await;
+        let role = if mode == "reject" {
+            WorkflowRole::Verifier
+        } else {
+            WorkflowRole::Worker
+        };
+        let tpl = s
+            .create_workflow_template(
+                "recovery",
+                &[
+                    step("check", &[], role),
+                    step("later", &["check"], WorkflowRole::Worker),
+                ],
+                &None,
+            )
+            .await
+            .unwrap();
+        let run = s
+            .create_workflow_run(&tpl.id, None, None, None)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='mock' WHERE id=?")
+            .bind(&run.id)
+            .execute(&s.pool)
+            .await
+            .unwrap();
+        s.register_or_touch_node(&agentgrid_common::PollRequest {
+            node_id: "node".into(),
+            name: "node".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 4,
+            protocol_version: None,
+        })
+        .await
+        .unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let a = s.try_assign("node").await.unwrap().unwrap();
+        s.ack_attempt(&a.attempt_id).await.unwrap();
+        if mode == "reject" {
+            s.ingest_events(
+                &a.attempt_id,
+                &IngestEventsRequest {
+                    events: vec![IncomingEvent {
+                        sequence: 1,
+                        r#type: agentgrid_common::EventType::Result,
+                        payload: serde_json::json!({"text":"REJECT: lost assertions"}),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        }
+        s.complete_attempt(
+            &a.attempt_id,
+            &CompleteAttemptRequest {
+                exit_code: if mode == "reject" { 0 } else { 1 },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        if mode == "switch" {
+            assert!(s
+                .operator_recovery(&run.id, &a.task_id, "switch", "", 45)
+                .await
+                .is_err());
+            let alt = super::super::fallback_tests::catalog(&s, "backup").await;
+            sqlx::query("UPDATE tasks SET fallback_role='worker' WHERE id=?")
+                .bind(&a.task_id)
+                .execute(&s.pool)
+                .await
+                .unwrap();
+            s.set_role_fallbacks("worker", &[alt]).await.unwrap();
+        }
+        let info = s
+            .operator_recovery(&run.id, &a.task_id, "options", "", 45)
+            .await
+            .unwrap();
+        assert_eq!(info["eligible"], true);
+        assert!(s
+            .operator_recovery(&run.id, "stale", "resume", "", 45)
+            .await
+            .is_err());
+        let action = if mode == "reject" { "resume" } else { mode };
+        let note = if mode == "switch" { "test/backup" } else { "retain tests" };
+        let (one, two) = tokio::join!(
+            s.operator_recovery(&run.id, &a.task_id, action, note, 45),
+            s.operator_recovery(&run.id, &a.task_id, action, note, 45)
+        );
+        assert_ne!(one.is_ok(), two.is_ok(), "{one:?} {two:?}");
+        s.tick_workflow_run(&run.id).await.unwrap();
+        if mode == "cancel" {
+            assert_eq!(
+                s.get_workflow_run(&run.id).await.unwrap().unwrap().status,
+                WorkflowRunStatus::Cancelled
+            );
+            continue;
+        }
+        let next = s.try_assign("node").await.unwrap().unwrap();
+        assert_ne!(a.task_id, next.task_id);
+        if mode!="switch" {assert!(next.prompt.contains("retain tests"));}
+        assert!(s.try_assign("node").await.unwrap().is_none());
+        if mode == "switch" {
+            assert_eq!(next.adapter_env_overrides["MODEL"], "backup");
+        }
+        if mode == "reject" {
+            assert_eq!(next.workflow_role.as_deref(), Some("integrator"));
+            assert!(next.prompt.contains("lost assertions") && !next.github_push);
+            s.ack_attempt(&next.attempt_id).await.unwrap();
+            s.complete_attempt(
+                &next.attempt_id,
+                &CompleteAttemptRequest {
+                    commit_sha: Some("d".repeat(40)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            s.tick_workflow_run(&run.id).await.unwrap();
+            let review = s.try_assign("node").await.unwrap().unwrap();
+            assert!(review.read_only);
+            assert_eq!(review.upstream_commits, ["d".repeat(40)]);
+        }
+    }
+}

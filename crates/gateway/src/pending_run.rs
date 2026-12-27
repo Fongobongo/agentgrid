@@ -87,12 +87,16 @@ pub(super) fn resume(tg: &Telegram, ctl: &ControlPlane) {
             };
             drop(typing);
             if tg.state.config().enabled && allowed(p.chat, &tg.state) {
-                let Ok(answer) = ctl.project_reply(&p.conversation, summary).await else {
-                    return;
+                let answer = if p.conversation.is_empty() {
+                    summary
+                } else {
+                    let Ok(answer) = ctl.project_reply(&p.conversation, summary).await else { return };
+                    answer
                 };
                 send_telegram_text(&ctl.client, &tg.url("sendMessage"), p.chat, &answer, None)
                     .await;
                 let _ = std::fs::remove_file(file.path());
+                ctl.offer_summary(p.chat, &answer, &tg.url("sendMessage")).await;
             }
         });
     }
@@ -130,4 +134,9 @@ pub(super) fn belongs_to(ctl: &ControlPlane, run: &str, chat: i64) -> bool {
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Pending>(&bytes).ok())
         .is_some_and(|p| p.run == run && p.chat == chat)
+}
+
+pub(super) fn conversation(ctl: &ControlPlane, run: &str, chat: i64) -> Option<String> {
+    let p: Pending = serde_json::from_slice(&std::fs::read(path(ctl, run)?).ok()?).ok()?;
+    (p.run == run && p.chat == chat).then_some(p.conversation)
 }

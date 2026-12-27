@@ -728,6 +728,10 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::get(workflows::workflow_run_projection),
         )
         .route(
+            "/v1/workflow-runs/{id}/recovery",
+            axum::routing::post(workflows::recover_assembly),
+        )
+        .route(
             "/v1/workflow-runs/{id}/tick",
             axum::routing::post(workflows::tick_workflow_run),
         )

@@ -71,6 +71,7 @@ mod misc;
 mod query;
 mod assembly_plan;
 mod conflict_recovery;
+mod operator_recovery;
 mod runs;
 mod schedules;
 mod series;

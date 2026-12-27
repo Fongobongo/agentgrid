@@ -81,6 +81,7 @@ CARGO_TARGET_DIR="$(dirname "$BIN_DIR")" bash "$ROOT/tests/e2e/run-telegram-gate
 python3 "$ROOT/tests/e2e/telegram_ordered_plan.py" "$BIN_DIR/agentgrid-gateway"
 python3 "$ROOT/tests/e2e/telegram_workers.py" "$BIN_DIR/agentgrid-gateway"
 python3 "$ROOT/tests/e2e/telegram_typing.py" "$BIN_DIR/agentgrid-gateway"
+python3 "$ROOT/tests/e2e/telegram_recovery.py" "$BIN_DIR/agentgrid-gateway"
 python3 "$ROOT/tests/e2e/telegram_panel.py" "$BIN_DIR/agentgrid-gateway"
 echo "== node: GigaAM installs torch =="
 run test --locked -p agentgrid-node-daemon gigaam_runtime

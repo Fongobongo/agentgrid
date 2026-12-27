@@ -523,3 +523,30 @@ pub async fn cancel_workflow_run_handler(
         }
     }
 }
+
+#[derive(serde::Deserialize)]
+pub struct RecoveryRequest {
+    task: String,
+    action: String,
+    chat: i64,
+    #[serde(default)]
+    guidance: String,
+}
+
+pub async fn recover_assembly(
+    State(state): State<Arc<AppState>>,
+    Extension(user): Extension<AuthedUser>,
+    Path(id): Path<String>,
+    Json(req): Json<RecoveryRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if user.role != "admin" {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let result = state.store.operator_recovery(&id, &req.task, &req.action, &req.guidance, req.chat)
+        .await.map_err(|_| StatusCode::CONFLICT)?;
+    if !matches!(req.action.as_str(), "lookup" | "options") {
+        let _ = state.store.audit("user", Some(&user.username), "workflow.recovery", Some(&id), Some(&format!("{} {}", req.action, req.task))).await;
+        state.assignment_notify.notify_waiters();
+    }
+    Ok(Json(result))
+}

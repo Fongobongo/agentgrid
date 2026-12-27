@@ -1598,6 +1598,34 @@ paths:
         schema: { type: string }
     get:
       summary: Fetch the run projection (roles/nodes/verdicts)
+  /v1/workflow-runs/{id}/recovery:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      summary: Inspect or recover a stopped assembly step (admin)
+      description: |
+        The task must still be linked to a failed or blocked step. Use lookup
+        to confirm a historical Telegram report and options to inspect eligibility.
+        For switch, guidance must match the provider/model returned by options.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [task, action, chat]
+              properties:
+                task: { type: string }
+                action: { type: string, enum: [lookup, options, resume, switch, cancel] }
+                chat: { type: integer, format: int64 }
+                guidance: { type: string, maxLength: 3500 }
+      responses:
+        '200': { description: Current recovery options or decision result }
+        '403': { description: Administrator access required }
+        '409': { description: Unavailable action or stale task link }
   /v1/workflow-runs/{id}/tick:
     parameters:
       - name: id

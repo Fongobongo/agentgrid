@@ -93,6 +93,29 @@ step, adapter, duration, attempt count, last tool and error codes when available
 The gateway reads stored events without restarting the assembly. Older DSH
 attempts can lack a provider status.
 
+### Recovering a stopped assembly in Telegram
+
+After a step exhausts automatic recovery, the bot offers actions for the failed
+task in its original chat. A read-only diagnosis can recommend an action. If
+that request fails, the gateway uses the recorded error category. The control
+plane checks the linked task again when you act. A second tap cannot restart
+a replacement task. Use `/why wfr-…` to reopen the menu in the same chat.
+
+* **Apply recommended fix** requests a focused correction. A rejected review
+  must pass again before dependent work or publication can proceed.
+* **Replan affected work** requests a revised plan for the failed step only.
+  **Retry affected step** keeps the original prerequisites.
+* **Try another model** requires an available, probe-verified fallback.
+  Check the displayed provider and model for possible charges.
+* **Provide instructions** opens a reply prompt. You can also reply directly
+  to the menu with text or voice. Avoid sending credentials.
+* **Show details** and **Keep paused** leave the run unchanged.
+  **Cancel assembly** requires a second confirmation.
+
+Resuming an ordered series retains its current item. The next item still
+requires a verified push receipt. Runs with a recorded push, legacy direct
+publication or incompatible series policy require manual review.
+
 When the planning architect uses the same adapter and model as `front`,
 it inherits the `front` fallback chain unless a separate `brain` chain is
 configured. A dedicated planning model or adapter keeps its own retry policy.

@@ -9,7 +9,7 @@ fn failed(s: &Value) -> bool {
     matches!(s["status"].as_str(), Some("failed" | "blocked")) || s["verdict"] == "failed"
 }
 
-fn brief(s: &Value) -> String {
+pub(super) fn brief(s: &Value) -> String {
     let code = s["error_code"].as_str().unwrap_or("");
     let diagnostic = &s["diagnostic"];
     // Workspace preparation may fail before the first event is recorded.

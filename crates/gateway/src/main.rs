@@ -24,6 +24,7 @@
 //!           /projects /project [new <name>|<name>] /whoami
 
 mod failures;
+mod recovery;
 mod receipt;
 mod pending_run;
 mod typing;
@@ -425,6 +426,7 @@ type ConvState = Arc<Mutex<HashMap<i64, String>>>;
 /// on its 300 s answer wait.
 #[derive(Clone)]
 struct ControlPlane {
+    recoveries: Arc<Mutex<HashMap<String, recovery::Ticket>>>,
     slots: Arc<Mutex<worker_overview::Slots>>,
     client: Arc<reqwest::Client>,
     base: String,
@@ -866,6 +868,7 @@ impl ControlPlane {
             token: Arc::new(RwLock::new(token.into())),
             token_file,
             slots: Default::default(),
+            recoveries: Default::default(),
         }
     }
     fn current_token(&self) -> String {
@@ -1069,6 +1072,12 @@ impl ControlPlane {
                 "succeeded" | "failed" | "cancelled" | "blocked" | "plan_ready"
             ) {
                 self.add_step_routes(&mut proj).await;
+                if matches!(st, "failed" | "blocked") {
+                    if let Some((_, _, chat)) = progress {
+                        let cid = pending_run::conversation(self, run_id, *chat).unwrap_or_default();
+                        self.remember_failure(*chat, run_id, &proj, &cid);
+                    }
+                }
                 return Ok(fmt_run_summary(run_id, st, &proj, &self.base, None));
             }
             if let Some((client, url, chat_id)) = progress {
@@ -1353,8 +1362,21 @@ impl ControlPlane {
         model: Option<&str>,
         repo: &str,
     ) -> Result<TaskAnswer> {
+        let id = self.start_gate(prompt, adapter, model, repo, None).await?;
+        self.await_task_answer(&id).await
+    }
+
+    async fn start_gate(
+        &self,
+        prompt: &str,
+        adapter: &str,
+        model: Option<&str>,
+        repo: &str,
+        timeout_secs: Option<u64>,
+    ) -> Result<String> {
         let mut req =
             CreateTaskRequest::new(prompt.to_string(), repo.to_string(), adapter.to_string());
+        req.timeout_secs = timeout_secs;
         req.fallback_role = Some("front".into());
         if let Some(model) = model {
             if adapter.starts_with("opencode") {
@@ -1375,8 +1397,9 @@ impl ControlPlane {
             anyhow::bail!("gate task failed ({status}): {body}");
         }
         let v: serde_json::Value = r.json().await.unwrap_or_default();
-        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("?");
-        self.await_task_answer(id).await
+        let id = v.get("id").and_then(|x| x.as_str())
+            .ok_or_else(||anyhow::anyhow!("missing read-only task ID"))?;
+        Ok(id.to_owned())
     }
 
     // Refresh from the actual checkout before answering or starting ordered work.
@@ -4246,6 +4269,7 @@ impl Telegram {
             {
                 continue;
             }
+            let mut offer_recovery = false;
             if let Ok(Ok((status, mut projection))) = tokio::time::timeout(
                 Duration::from_secs(6), ctl.run_snapshot(&report.run_id),
             ).await {
@@ -4257,6 +4281,8 @@ impl Telegram {
                 if matches!(status.as_str(), "failed" | "blocked") {
                     report.text.push('\n');
                     report.text.push_str(&failures::explain(&report.run_id, &projection, false));
+                    ctl.remember_failure(report.chat_id, &report.run_id, &projection, "");
+                    offer_recovery = true;
                 }
             }
             // One short message per committed checkpoint. A supervisor
@@ -4285,6 +4311,13 @@ impl Telegram {
             .send()
             .await?
             .error_for_status()?;
+            if offer_recovery {
+                let ctl = ctl.clone();
+                let url = self.url("sendMessage");
+                tokio::spawn(async move {
+                    ctl.offer(report.chat_id, &report.run_id, &url, true).await;
+                });
+            }
         }
         progress.retain(|run, _| active.iter().any(|(_, id)| id == run));
         for (chat, run) in active {
@@ -4402,6 +4435,19 @@ impl ChatProvider for Telegram {
                             .to_string();
                         if !allowed(from_chat, &state) {
                             tracing::info!("ignoring callback from {from_chat} (not in allowlist)");
+                            continue;
+                        }
+                        if data.starts_with("fix:") {
+                            let bot = Telegram::from_state(state.clone());
+                            let ctl = ctl.clone();
+                            tokio::spawn(async move {
+                                let _ = ctl.client.post(bot.url("answerCallbackQuery"))
+                                    .json(&serde_json::json!({"callback_query_id":cb_id})).send().await;
+                                if bot.recovery(&ctl, from_chat, &data, None).await.is_err() {
+                                    send_telegram_text(&ctl.client, &bot.url("sendMessage"), from_chat,
+                                        "This action is unavailable or has already been handled. Check /why with the run ID.", None).await;
+                                }
+                            });
                             continue;
                         }
                         if data.starts_with("nw:") {
@@ -4587,6 +4633,23 @@ impl ChatProvider for Telegram {
                         tracing::info!("ignoring chat {chat_id} (not in allowlist)");
                         continue;
                     }
+                    if let Some(id) = recovery::reply_ticket(msg).filter(|_| !text.starts_with('/')) {
+                        if u.get("edited_message").is_some() { continue; }
+                        let bot = Telegram::from_state(state.clone());
+                        let ctl = ctl.clone();
+                        let data = format!("fix:input:{id}");
+                        tokio::spawn(async move {
+                            let url = bot.url("sendMessage");
+                            if transcribed {
+                                receipt::transcript(&ctl.client,&url,chat_id,message_id,&text).await;
+                            }
+                            if bot.recovery(&ctl, chat_id, &data, Some(&text)).await.is_err() {
+                                send_telegram_text(&ctl.client,&url,chat_id,
+                                    "Could not apply instructions. Check the current step and use up to 3100 characters.",None).await;
+                            }
+                        });
+                        continue;
+                    }
                     // A gateway restart loses the in-memory session map;
                     // recover the durable per-chat binding from the CP.
                     if !text.trim_start().starts_with('/')
@@ -4678,6 +4741,11 @@ impl ChatProvider for Telegram {
                         let reply_markup = body.get("reply_markup").cloned();
                         send_telegram_text(&client2, &reply_url, chat_id, reply_text, reply_markup)
                             .await;
+                        if let Some(id) = text.strip_prefix("/why ").map(str::trim).filter(|id| id.starts_with("wfr-")) {
+                            ctl2.offer(chat_id, id, &reply_url, false).await;
+                        } else {
+                            ctl2.offer_summary(chat_id, reply_text, &reply_url).await;
+                        }
                     });
                 }
             }
