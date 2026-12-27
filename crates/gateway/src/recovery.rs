@@ -79,6 +79,9 @@ const CORRECTIONS: &[(&str, &str)] = &[
 ];
 
 fn advice(s: &Value) -> (&'static str, &'static str) {
+    if s["diagnostic"]["reason"] == "invalid_model_route" {
+        return ("retry", "Check the model and fallback settings in Control Plane, then retry this step. No checks ran.");
+    }
     match s["diagnostic"]["http"].as_u64() {
         Some(401|403)=>return ("switch","Check the provider credential in Control Plane before retrying, or use a verified alternative. Never send keys in chat."),
         Some(429)=>return ("switch","Wait for the provider limit to reset or select a healthy fallback."),
@@ -239,7 +242,9 @@ impl ControlPlane {
         let (default, mut tip) = advice(s);
         let mut rec = default;
         let mut source = "Suggested";
-        if diagnose && opts["eligible"] == true && default != "pause" {
+        if diagnose && opts["eligible"] == true && default != "pause"
+            && s["diagnostic"]["reason"] != "invalid_model_route"
+        {
             if let Ok(a) = self.consult(&p, s, false).await {
                 let recommendation = match a.as_str() {
                     kind if CORRECTIONS.iter().any(|(key,_)|*key==kind) => CORRECTIONS.iter()

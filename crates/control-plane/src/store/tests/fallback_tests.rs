@@ -293,6 +293,11 @@ async fn planning_never_borrows_the_worker_model() {
     check("brain", None).await;
     s.set_role_fallbacks("front", &[front]).await.unwrap();
     check("front", Some("test/front")).await;
+    check("verify-front", Some("test/front")).await;
+    let mut verifier = CreateTaskRequest::new("verify", "demo", "dsh");
+    verifier.fallback_role = Some("verify-front".into());
+    let verifier = s.create_task(&verifier).await.unwrap();
+    assert_eq!(verifier.max_attempts, 2);
     selection.front_id = Some(front);
     s.set_model_catalog_selection(&selection).await.unwrap();
     check("brain", Some("test/front")).await;

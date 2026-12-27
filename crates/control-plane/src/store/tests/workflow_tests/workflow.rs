@@ -2450,3 +2450,31 @@ async fn operator_recovery_is_fenced_and_never_waives_a_rejection() {
         }
     }
 }
+
+#[tokio::test]
+async fn assembly_verifier_gets_a_qualified_route_and_its_own_scheduling_lane() {
+    for dedicated in [false, true] {
+        let s = temp_store().await;
+        let front = super::super::fallback_tests::catalog(&s, "flash:free").await;
+        let other = super::super::fallback_tests::catalog(&s, "backup").await;
+        s.set_role_fallbacks("front", &[front, other]).await.unwrap();
+        if dedicated {
+            s.set_role_fallbacks("brain", &[other]).await.unwrap();
+        }
+        let tpl = s.create_workflow_template(
+            "review", &[step("w6", &[], WorkflowRole::Verifier)], &None,
+        ).await.unwrap();
+        let run = s.create_workflow_run(&tpl.id, None, Some("demo"), None).await.unwrap();
+        sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='omp',front_adapter='dsh',brain_adapter='dsh' WHERE id=?")
+            .bind(&run.id).execute(&s.pool).await.unwrap();
+        let created = s.tick_workflow_run(&run.id).await.unwrap();
+        let task = s.show_task(&created[0]).await.unwrap().unwrap();
+        assert_eq!(task.adapter, "dsh");
+        assert_eq!(task.adapter_env_overrides["AGENTGRID_DSH_MODEL"],
+            if dedicated { "test/backup" } else { "test/flash:free" });
+        assert_eq!(task.max_attempts, if dedicated { 2 } else { 3 });
+        let lane: String = sqlx::query_scalar("SELECT fallback_role FROM tasks WHERE id=?")
+            .bind(&created[0]).fetch_one(&s.pool).await.unwrap();
+        assert_eq!(lane, if dedicated { "brain" } else { "verify-front" });
+    }
+}

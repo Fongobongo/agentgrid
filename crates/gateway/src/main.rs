@@ -3736,6 +3736,7 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
     }
     let mut steps = steps;
     out.push_str(&assembly_report::workers(&steps, status, overview));
+    let awaiting_collection = steps.iter().any(|s| s["role"] == "collector" && s["status"] == "pending");
     steps.retain(|s| !assembly_report::worker(s) && !step_models::pending(s));
     step_models::prioritize(&mut steps);
     if let Some(final_step) = steps.iter().find(|s| {
@@ -3759,16 +3760,22 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
             Some("unsupported") => {
                 out.push_str("No supported GitHub URL configured.\n")
             }
+            None if awaiting_collection => out.push_str("Partial patch saved. Collection has not started.\n"),
             _ => out.push_str("Publication unconfirmed.\n"),
         }
         if let Some(task) = final_step["task_id"]
             .as_str()
             .filter(|_| final_step["has_patch"] == true)
         {
-            out.push_str(&format!(
-                "Patch (AgentGrid access required): {base}/v1/tasks/{}/artifacts/changes.patch\n",
-                enc(task)
-            ));
+            let path = format!("/v1/tasks/{}/artifacts/changes.patch", enc(task));
+            let local = reqwest::Url::parse(base).ok().is_some_and(|url| {
+                matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "0.0.0.0"))
+            });
+            if local {
+                out.push_str(&format!("Patch • open /panel and use this path with AgentGrid access\n{path}\n"));
+            } else {
+                out.push_str(&format!("Patch (AgentGrid access required): {base}{path}\n"));
+            }
         }
     }
     for s in steps.iter().take(20) {
@@ -5329,6 +5336,17 @@ mod tests {
         proj["steps"][1]["publication"]["status"] = "pushed".into();
         let pushed = fmt_run_summary("wfr-test", "succeeded", &proj, "https://ag", None);
         assert!(pushed.contains("https://github.com/a/b/commit/abc"));
+    }
+
+    #[test]
+    fn intermediate_verifier_patch_is_not_a_publication_receipt() {
+        let proj = serde_json::json!({"steps":[
+            {"step_id":"collect","role":"collector","status":"pending"},
+            {"step_id":"w6","role":"verifier","task_id":"t1","has_patch":true,"status":"failed"}
+        ]});
+        let msg = fmt_run_summary("wfr-test", "failed", &proj, "http://127.0.0.1:7800", None);
+        assert!(msg.contains("Partial patch") && msg.contains("/panel"));
+        assert!(!msg.contains("127.0.0.1") && !msg.contains("Publication unconfirmed"));
     }
 
     #[test]

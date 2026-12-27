@@ -1858,7 +1858,15 @@ impl Store {
                         // the planning role write access or reusing its session.
                         let merge_brain = recovery(step)
                             && (step.role == WorkflowRole::Verifier || step.attempts > 0);
-                        let (opencode_override, adapter_env_overrides) = if merge_brain {
+                        // A verifier shares the planning model, but still needs a
+                        // workspace and must not occupy the intake scheduling lane.
+                        let shared_verifier = run.assembly && !recovery(step)
+                            && step.role == WorkflowRole::Verifier
+                            && (run.brain_model.as_deref().is_none_or(str::is_empty)
+                                || (run.brain_model == run.front_model && run.brain_adapter == run.front_adapter))
+                            && self.role_fallbacks("brain").await?.is_empty()
+                            && self.model_catalog_selection().await?.brain_id.is_none();
+                        let (opencode_override, adapter_env_overrides) = if merge_brain || shared_verifier {
                             role_model(&run, WorkflowRole::Architect, Some(true))
                         } else if recovery(step) {
                             role_model(&run, WorkflowRole::Worker, None)
@@ -1907,6 +1915,7 @@ impl Store {
                                     run.brain_adapter.as_deref()
                                 }
                                 WorkflowRole::Architect => run.front_adapter.as_deref(),
+                                WorkflowRole::Verifier if shared_verifier => run.front_adapter.as_deref().or(run.brain_adapter.as_deref()),
                                 WorkflowRole::Verifier => run.brain_adapter.as_deref(),
                                 WorkflowRole::Worker | WorkflowRole::Collector => {
                                     run.adapter.as_deref()
@@ -1967,7 +1976,9 @@ impl Store {
                                 None
                             },
                             fallback_role: step_fallback_role.or_else(|| {
-                                if shared_arch || (run.assembly
+                                if shared_verifier {
+                                    Some("verify-front".into())
+                                } else if shared_arch || (run.assembly
                                     && step.step_id == "front"
                                     && step.role == WorkflowRole::Architect)
                                 {

@@ -62,6 +62,7 @@ pub(super) fn brief(s: &Value) -> String {
         Some(429) => "Model rate limit reached (HTTP 429).",
         Some(n @ 400..=599) => return format!("Provider returned HTTP {n}."),
         _ => match diagnostic["reason"].as_str() {
+            Some("invalid_model_route") => "DSH could not start. Expected a provider/model route.",
             Some("max-tokens") => "The model hit its output token limit.",
             Some("blocked") => "DSH blocked execution.",
             Some("interrupted" | "aborted") => "DSH execution was interrupted.",
@@ -136,6 +137,14 @@ fn extract(events: &[Value], attempt: &Value, task: &Value) -> Value {
             Some("tool") if result["tool"].is_null() => {
                 if let Some(name) = label(&payload["name"]) {
                     result["tool"] = name.into();
+                }
+            }
+            Some("error") if task["adapter"] == "dsh"
+                && payload["text"].as_str().is_some_and(|t| t.starts_with("invalid model route ")) =>
+            {
+                result["reason"] = "invalid_model_route".into();
+                if result["route"].is_null() {
+                    result["route"] = "invalid DSH route".into();
                 }
             }
             Some("error") if payload["kind"] == "dsh_turn_end" => {
@@ -273,6 +282,15 @@ pub(super) fn explain(id: &str, projection: &Value, details: bool) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn invalid_dsh_route_reports_configuration_failure_without_raw_values() {
+        let events = [json!({"attempt_id":"a","type":"error","payload":{"text":"invalid model route secret"}})];
+        let d = extract(&events, &json!({"id":"a","exit_code":1}), &json!({"adapter":"dsh"}));
+        assert_eq!(d["route"], "invalid DSH route");
+        assert!(!d.to_string().contains("secret"));
+        assert!(brief(&json!({"diagnostic":d})).contains("provider/model"));
+    }
 
     #[test]
     fn pre_agent_conflict_is_explained_without_events() {
