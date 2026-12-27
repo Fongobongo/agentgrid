@@ -1073,7 +1073,11 @@ impl ControlPlane {
             ) {
                 self.add_step_routes(&mut proj).await;
                 if matches!(st, "failed" | "blocked") {
-                    if let Some((_, _, chat)) = progress {
+                    if let Some((_, url, chat)) = progress {
+                        if self.recover_automatically(*chat, run_id, &proj, url, false).await {
+                            last_update = tokio::time::Instant::now();
+                            continue;
+                        }
                         let cid = pending_run::conversation(self, run_id, *chat).unwrap_or_default();
                         self.remember_failure(*chat, run_id, &proj, &cid);
                     }
@@ -4276,7 +4280,7 @@ impl Telegram {
             {
                 continue;
             }
-            let mut offer_recovery = false;
+            let mut recovery_projection = None;
             if let Ok(Ok((status, mut projection))) = tokio::time::timeout(
                 Duration::from_secs(6), ctl.run_snapshot(&report.run_id),
             ).await {
@@ -4289,7 +4293,7 @@ impl Telegram {
                     report.text.push('\n');
                     report.text.push_str(&failures::explain(&report.run_id, &projection, false));
                     ctl.remember_failure(report.chat_id, &report.run_id, &projection, "");
-                    offer_recovery = true;
+                    recovery_projection = Some(projection);
                 }
             }
             // One short message per committed checkpoint. A supervisor
@@ -4318,11 +4322,13 @@ impl Telegram {
             .send()
             .await?
             .error_for_status()?;
-            if offer_recovery {
+            if let Some(projection) = recovery_projection {
                 let ctl = ctl.clone();
                 let url = self.url("sendMessage");
                 tokio::spawn(async move {
-                    ctl.offer(report.chat_id, &report.run_id, &url, true).await;
+                    if !ctl.recover_automatically(report.chat_id, &report.run_id, &projection, &url, true).await {
+                        ctl.offer(report.chat_id, &report.run_id, &url).await;
+                    }
                 });
             }
         }
@@ -4749,7 +4755,7 @@ impl ChatProvider for Telegram {
                         send_telegram_text(&client2, &reply_url, chat_id, reply_text, reply_markup)
                             .await;
                         if let Some(id) = text.strip_prefix("/why ").map(str::trim).filter(|id| id.starts_with("wfr-")) {
-                            ctl2.offer(chat_id, id, &reply_url, false).await;
+                            ctl2.offer(chat_id, id, &reply_url).await;
                         } else {
                             ctl2.offer_summary(chat_id, reply_text, &reply_url).await;
                         }

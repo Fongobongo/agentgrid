@@ -95,11 +95,24 @@ attempts can lack a provider status.
 
 ### Recovering a stopped assembly in Telegram
 
-After a step exhausts automatic recovery, the bot offers actions for the failed
-task in its original chat. A read-only diagnosis can recommend an action. If
-that request fails, the gateway uses the recorded error category. The control
-plane checks the linked task again when you act. A second tap cannot restart
-a replacement task. Use `/why wfr-…` to reopen the menu in the same chat.
+For a Telegram assembly or an ordered series, the gateway checks the failed
+step against the control plane's recovery policy. The architect can request
+a retry, a targeted correction or a switch to a verified free fallback.
+Recognized transport and configuration errors use the recorded diagnosis.
+Ordinary task retries still follow the project's configured model chain,
+including any paid models already in that chain.
+
+The control plane records each automatic action in the audit log in the
+same transaction as the restart. Each strategy can run once per step,
+even after a gateway restart. The run keeps its prerequisites and original
+checks. A rejected review requires a correction and a new read-only verdict.
+The bot sends a progress notice when it resumes work.
+
+The gateway asks for a decision when safe actions are exhausted, the cause
+is unclear or the operation requires operator attention, including credential
+failures and uncertain publication. Use `/why wfr-…` in the original chat
+to reopen the menu. Viewing details never restarts work. Actions are tied
+to the failed task so an old button cannot restart its replacement.
 
 * **Apply recommended fix** requests a focused correction. A rejected review
   must pass again before dependent work or publication can proceed.

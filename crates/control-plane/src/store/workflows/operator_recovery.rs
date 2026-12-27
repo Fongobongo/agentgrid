@@ -13,6 +13,13 @@ impl Store {
         guidance: &str,
         chat: i64,
     ) -> Result<Value> {
+        let automatic = action.strip_prefix("auto-");
+        let action = match automatic {
+            Some("retry" | "fix") => "resume",
+            Some("switch") => "switch",
+            Some(_) => anyhow::bail!("unknown automatic recovery"),
+            None => action,
+        };
         ensure!(
             matches!(
                 action,
@@ -25,7 +32,7 @@ impl Store {
             "invalid instructions"
         );
         let mut tx = self.write_txn().await?;
-        let row=sqlx::query("SELECT s.id,s.role,s.step_id,s.depends_on,s.base_commit,s.requested_node_id,
+        let row=sqlx::query("SELECT s.id,s.role,s.step_id,s.depends_on,s.base_commit,s.requested_node_id,s.retryable,
               t.status AS task_status,t.error_code,t.adapter,t.fallback_role,t.github_push,t.github_create,
               w.adapter AS worker,w.github_push AS legacy,w.finished_at,w.status AS run_status
             FROM workflow_runs w JOIN workflow_steps s ON s.run_id=w.id
@@ -101,11 +108,54 @@ impl Store {
             } else {
                 None
             };
+        // The architect can select a bounded action, never authorize a push,
+        // rewrite instructions or override an operator's stop. Recheck under
+        // the same write lock that invalidates the previous task link.
+        let mut allowed = Vec::new();
+        if eligible && (automatic.is_some() || action == "options")
+            && row.try_get::<String, _>("task_status")? == "failed"
+            // The generated final review forbids a blind retry. A rejection
+            // instead inserts a correction followed by a fresh read-only review.
+            && (row.try_get::<Option<bool>, _>("retryable")? != Some(false)
+                || (rejected && row.try_get::<String, _>("step_id")? == "verify"))
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM attempts a JOIN task_events e ON e.attempt_id=a.id
+                 WHERE a.task_id=? AND e.type='status' AND json_extract(e.payload,'$.kind')='assembly_publish')"
+            ).bind(task).fetch_one(&mut *tx).await?
+        {
+            match code.split(':').next().unwrap_or("") {
+                "verification_rejected" if rejected => allowed.push("fix"),
+                "verification_missing" => allowed.push("retry"),
+                "validation_failed" | "validation_timeout" => allowed.push("fix"),
+                "merge_conflict" if !id.starts_with("wfm-") && !id.starts_with("wfv-") => allowed.push("fix"),
+                "agent_failed" | "agent_timeout" | "timeout" => {
+                    allowed.push("retry");
+                    if matches!(role.as_str(), "worker" | "integrator") {
+                        allowed.push("fix");
+                    }
+                    if next.as_ref().is_some_and(|e| e.tier == "free") {
+                        allowed.push("switch");
+                    }
+                }
+                _ => {}
+            }
+            // One application of each distinct strategy per stable workflow
+            // step, even across replaced tasks, duplicate callbacks and restarts.
+            let used: Vec<String> = sqlx::query_scalar(
+                "SELECT actor_id FROM audit_events WHERE action='workflow.auto_recovery' AND subject=?"
+            ).bind(&id).fetch_all(&mut *tx).await?;
+            allowed.retain(|a| !used.iter().any(|u| u == *a));
+        }
         if action == "options" {
             return Ok(
-                json!({"eligible":eligible,"series":ordered,"repair":rejected,
+                json!({"eligible":eligible,"series":ordered,"repair":rejected, "automatic":allowed,
                 "alternative":next.map(|e|format!("{}/{}",e.provider,e.model))}),
             );
+        }
+        if let Some(strategy) = automatic {
+            ensure!(allowed.contains(&strategy), "unsafe or exhausted recovery");
+            self.audit_tx(&mut tx, "architect", Some(strategy), "workflow.auto_recovery",
+                Some(&id), Some(&format!("{run} {task}"))).await?;
         }
         if action == "switch" {
             let alternative = next.ok_or_else(|| anyhow::anyhow!("no alternative"))?;
@@ -157,10 +207,16 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        let guidance = if action == "switch" {
-            ""
-        } else {
-            guidance.trim()
+        let guidance = match automatic {
+            Some("fix") if code.starts_with("merge_conflict:") =>
+                "Reconcile both sides against their common base. Preserve independent edits and verify the merge.",
+            Some("fix") if guidance == "assertions" =>
+                "Restore all original assertions and check every transition separately. Rerun the original tests.",
+            Some("fix") =>
+                "Reproduce the failure, correct its cause within the original scope and rerun all affected checks without weakening them.",
+            Some(_) => "",
+            None if action == "switch" => "",
+            None => guidance.trim(),
         };
         let mut note = format!("\nRecovery for failed task {task}. Preserve all requirements and checks. Do not publish manually.\n{guidance}");
         if rejected {

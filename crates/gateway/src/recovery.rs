@@ -102,6 +102,128 @@ fn advice(s: &Value) -> (&'static str, &'static str) {
     }
 }
 
+// Only named actions may cross the automatic recovery boundary. The control
+// plane independently checks each action and records it in the resume transaction.
+fn strategy(s: &Value, options: &Value, recommendation: &str) -> Option<&'static str> {
+    let allowed = options["automatic"].as_array()?;
+    let available = |key: &str| allowed.iter().any(|a| a == key);
+    if options["eligible"] != true
+        || matches!(
+            recommendation,
+            "pause" | "auth" | "publication" | "constraints" | "write"
+        )
+    {
+        return None;
+    }
+    let candidates: &[&str] = match recommendation {
+        "switch" => &["switch"],
+        "retry" => &["retry", "switch", "fix"],
+        "fix" | "assertions" | "conflict" | "validation" | "plan" => &["fix", "retry", "switch"],
+        "" => match s["error_code"].as_str().unwrap_or("").split(':').next()? {
+            "verification_rejected"
+            | "merge_conflict"
+            | "validation_failed"
+            | "validation_timeout" => &["fix"],
+            "verification_missing" => &["retry"],
+            _ => &[],
+        },
+        _ => return None,
+    };
+    candidates.iter().copied().find(|key| available(key))
+}
+
+impl ControlPlane {
+    pub(super) async fn recover_automatically(
+        &self,
+        chat: i64,
+        run: &str,
+        p: &Value,
+        url: &str,
+        series: bool,
+    ) -> bool {
+        if p["run"]["assembly"] != true || !safe_id(run) {
+            return false;
+        }
+        let Some(s) = p["steps"].as_array().and_then(|a| {
+            a.iter()
+                .find(|s| matches!(s["status"].as_str(), Some("blocked" | "failed")))
+        }) else {
+            return false;
+        };
+        let Some(task) = s["task_id"].as_str().filter(|id| safe_id(id)) else {
+            return false;
+        };
+        let t = Ticket {
+            chat,
+            run: run.into(),
+            task: task.into(),
+            conversation: String::new(),
+        };
+        let Ok(opts) = self.decision(&t, "options", "").await else {
+            return false;
+        };
+        if opts["series"] != series
+            || opts["eligible"] != true
+            || !opts["automatic"].as_array().is_some_and(|a| !a.is_empty())
+        {
+            return false;
+        }
+        let recommendation = match s["diagnostic"]["http"].as_u64() {
+            Some(401 | 403) => return false,
+            Some(429) => "switch".to_owned(),
+            Some(500..=599) => "retry".to_owned(),
+            Some(_) => return false,
+            None if s["diagnostic"]["reason"] == "invalid_model_route" => "retry".to_owned(),
+            None if matches!(
+                s["diagnostic"]["reason"].as_str(),
+                Some("blocked" | "interrupted" | "aborted")
+            ) =>
+            {
+                return false
+            }
+            None => self.consult(p, s, false).await.unwrap_or_default(),
+        };
+        let Some(action) = strategy(s, &opts, &recommendation) else {
+            return false;
+        };
+        let (guidance, notice) = match action {
+            "switch" => {
+                let Some(route) = opts["alternative"].as_str() else {
+                    return false;
+                };
+                (
+                    route,
+                    "Switching to a verified free fallback and rerunning the step.",
+                )
+            }
+            "fix" if opts["repair"] == true => (
+                recommendation.as_str(),
+                "Correcting the review findings, then requesting a fresh verdict.",
+            ),
+            "fix" => (
+                recommendation.as_str(),
+                "Correcting the failure and rerunning the original checks.",
+            ),
+            _ => ("", "Retrying the affected step with its original checks."),
+        };
+        let outcome = self.decision(&t, &format!("auto-{action}"), guidance).await;
+        if !matches!(outcome, Ok(ref r) if r["resumed"] == true) {
+            // A second watcher may have won the race, or the response got lost.
+            return self
+                .run_snapshot(run)
+                .await
+                .is_ok_and(|(status, _)| status == "running");
+        }
+        let text = format!(
+            "Automatic recovery · {}\n{}\n{notice}\n/show {run}",
+            assembly_report::label(s),
+            failures::brief(s)
+        );
+        send_telegram_text(&self.client, url, chat, &text, None).await;
+        true
+    }
+}
+
 impl ControlPlane {
     pub(super) fn remember_failure(&self, chat: i64, run: &str, proj: &Value, conversation: &str) {
         if !safe_id(run) || proj["run"]["assembly"] != true {
@@ -202,7 +324,7 @@ impl ControlPlane {
         Ok(answer.text.trim().chars().take(2400).collect())
     }
 
-    pub(super) async fn offer(&self, chat: i64, run: &str, url: &str, diagnose: bool) {
+    pub(super) async fn offer(&self, chat: i64, run: &str, url: &str) {
         let Ok((status, p)) = self.run_snapshot(run).await else {
             return;
         };
@@ -220,7 +342,7 @@ impl ControlPlane {
         };
         let t = match self.ticket(chat, task) {
             Some(t) if t.run == run => t,
-            None if !diagnose && safe_id(run) => {
+            None if safe_id(run) => {
                 let mut t = Ticket {
                     chat,
                     task: task.into(),
@@ -239,35 +361,12 @@ impl ControlPlane {
         let Ok(opts) = self.decision(&t, "options", "").await else {
             return;
         };
-        let (default, mut tip) = advice(s);
-        let mut rec = default;
-        let mut source = "Suggested";
-        if diagnose && opts["eligible"] == true && default != "pause"
-            && s["diagnostic"]["reason"] != "invalid_model_route"
-        {
-            if let Ok(a) = self.consult(&p, s, false).await {
-                let recommendation = match a.as_str() {
-                    kind if CORRECTIONS.iter().any(|(key,_)|*key==kind) => CORRECTIONS.iter()
-                        .find(|(key,_)|*key==kind).map(|(_,text)|("fix",*text)),
-                    "constraints" => Some(("write", "Clarify which requirement takes precedence before resuming the affected step.")),
-                    "auth" => Some(("pause", "Check credentials and provider permissions in Control Plane. Never send keys in chat.")),
-                    "publication" => Some(("pause", "Check the remote branch and publication receipt first to avoid a duplicate push.")),
-                    _ => ["fix","retry","write","switch","pause","plan"].into_iter().find(|v|*v==a).map(|action|(action,tip))
-                };
-                if let Some((action, solution)) = recommendation {
-                    rec = action;
-                    tip = solution;
-                    source = "Architect";
-                }
-            }
-        }
+        let (mut rec, tip) = advice(s);
         if opts["repair"] == true && matches!(rec, "retry" | "switch") {
             rec = "fix";
-            source = "Suggested";
         }
         if rec == "switch" && !opts["alternative"].is_string() {
             rec = "pause";
-            source = "Suggested";
         }
         let mut text = format!(
             "Recovery · {}\n{}\n{}",
@@ -278,7 +377,7 @@ impl ControlPlane {
         if opts["eligible"] == true {
             let recommendation = choice(rec, &t.task);
             text.push_str(&format!(
-                "\n{source} recommendation — {}.",
+                "\nSuggested action — {}.",
                 recommendation["text"].as_str().unwrap_or("Keep paused")
             ));
             if let Some(alt) = opts["alternative"].as_str() {
@@ -323,7 +422,7 @@ impl ControlPlane {
                 .values()
                 .any(|t| t.run == run && t.chat == chat)
             {
-                self.offer(chat, run, url, true).await;
+                self.offer(chat, run, url).await;
             }
         }
     }
@@ -487,6 +586,23 @@ impl Telegram {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_actions_are_constrained_by_policy_and_previous_attempts() {
+        let s = json!({"error_code":"verification_rejected"});
+        let repair = json!({"eligible":true,"automatic":["fix"]});
+        assert_eq!(strategy(&s, &repair, "assertions"), Some("fix"));
+        assert_eq!(strategy(&s, &repair, "retry"), Some("fix"));
+        assert_eq!(strategy(&s, &repair, ""), Some("fix"));
+        for risk in ["auth","constraints","publication","pause","write","execute arbitrary text"] {
+            assert_eq!(strategy(&s, &repair, risk), None);
+        }
+        let exhausted = json!({"eligible":true,"automatic":[]});
+        assert_eq!(strategy(&s, &exhausted, "fix"), None);
+        let free = json!({"eligible":true,"automatic":["switch"]});
+        assert_eq!(strategy(&json!({"error_code":"agent_failed"}), &free, "retry"), Some("switch"));
+        assert_eq!(strategy(&s, &json!({"eligible":false,"automatic":["fix"]}), "fix"), None);
+    }
+
     #[test]
     fn constrained_actions_and_reply_routing() {
         let id = "44000000-1111-2222-3333-444444444444";

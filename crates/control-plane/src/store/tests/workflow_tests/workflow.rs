@@ -2322,9 +2322,9 @@ async fn conflict_recovery_reviews_before_resuming_and_escalates_once() {
 
 #[tokio::test]
 async fn operator_recovery_is_fenced_and_never_waives_a_rejection() {
-    for mode in ["resume", "reject", "switch", "cancel"] {
+    for mode in ["resume", "reject", "switch", "cancel", "auto-fix", "auto-retry", "auto-switch"] {
         let s = temp_store().await;
-        let role = if mode == "reject" {
+        let role = if matches!(mode, "reject" | "auto-fix") {
             WorkflowRole::Verifier
         } else {
             WorkflowRole::Worker
@@ -2362,7 +2362,7 @@ async fn operator_recovery_is_fenced_and_never_waives_a_rejection() {
         s.tick_workflow_run(&run.id).await.unwrap();
         let a = s.try_assign("node").await.unwrap().unwrap();
         s.ack_attempt(&a.attempt_id).await.unwrap();
-        if mode == "reject" {
+        if matches!(mode, "reject" | "auto-fix") {
             s.ingest_events(
                 &a.attempt_id,
                 &IngestEventsRequest {
@@ -2379,14 +2379,15 @@ async fn operator_recovery_is_fenced_and_never_waives_a_rejection() {
         s.complete_attempt(
             &a.attempt_id,
             &CompleteAttemptRequest {
-                exit_code: if mode == "reject" { 0 } else { 1 },
+                exit_code: if matches!(mode, "reject" | "auto-fix") { 0 } else { 1 },
+                error_code: matches!(mode, "auto-retry" | "auto-switch").then(|| "agent_failed".into()),
                 ..Default::default()
             },
         )
         .await
         .unwrap();
         s.tick_workflow_run(&run.id).await.unwrap();
-        if mode == "switch" {
+        if matches!(mode, "switch" | "auto-switch") {
             assert!(s
                 .operator_recovery(&run.id, &a.task_id, "switch", "", 45)
                 .await
@@ -2408,8 +2409,21 @@ async fn operator_recovery_is_fenced_and_never_waives_a_rejection() {
             .operator_recovery(&run.id, "stale", "resume", "", 45)
             .await
             .is_err());
+        if mode == "auto-fix" {
+            assert_eq!(info["automatic"], serde_json::json!(["fix"]));
+            assert!(s.operator_recovery(&run.id, &a.task_id, "auto-retry", "", 45).await.is_err());
+        }
+        if mode == "auto-retry" {
+            for code in ["permission_denied", "budget_exceeded", "push_failed", "approval_timeout", "unknown"] {
+                sqlx::query("UPDATE tasks SET error_code=? WHERE id=?").bind(code).bind(&a.task_id)
+                    .execute(&s.pool).await.unwrap();
+                assert!(s.operator_recovery(&run.id, &a.task_id, "auto-retry", "", 45).await.is_err());
+            }
+            sqlx::query("UPDATE tasks SET error_code='agent_failed' WHERE id=?").bind(&a.task_id)
+                .execute(&s.pool).await.unwrap();
+        }
         let action = if mode == "reject" { "resume" } else { mode };
-        let note = if mode == "switch" { "test/backup" } else { "retain tests" };
+        let note = if matches!(mode, "switch" | "auto-switch") { "test/backup" } else { "retain tests" };
         let (one, two) = tokio::join!(
             s.operator_recovery(&run.id, &a.task_id, action, note, 45),
             s.operator_recovery(&run.id, &a.task_id, action, note, 45)
@@ -2425,12 +2439,26 @@ async fn operator_recovery_is_fenced_and_never_waives_a_rejection() {
         }
         let next = s.try_assign("node").await.unwrap().unwrap();
         assert_ne!(a.task_id, next.task_id);
-        if mode!="switch" {assert!(next.prompt.contains("retain tests"));}
+        if mode.starts_with("auto-") {
+            assert!(!next.prompt.contains("retain tests"));
+        } else if mode != "switch" {
+            assert!(next.prompt.contains("retain tests"));
+        }
         assert!(s.try_assign("node").await.unwrap().is_none());
-        if mode == "switch" {
+        if matches!(mode, "switch" | "auto-switch") {
             assert_eq!(next.adapter_env_overrides["MODEL"], "backup");
         }
-        if mode == "reject" {
+        if mode == "auto-retry" {
+            s.ack_attempt(&next.attempt_id).await.unwrap();
+            s.complete_attempt(&next.attempt_id, &CompleteAttemptRequest {
+                exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
+            }).await.unwrap();
+            s.tick_workflow_run(&run.id).await.unwrap();
+            let remaining = s.operator_recovery(&run.id, &next.task_id, "options", "", 45).await.unwrap();
+            assert_eq!(remaining["automatic"], serde_json::json!(["fix"]));
+            assert!(s.operator_recovery(&run.id, &next.task_id, "auto-retry", "", 45).await.is_err());
+        }
+        if matches!(mode, "reject" | "auto-fix") {
             assert_eq!(next.workflow_role.as_deref(), Some("integrator"));
             assert!(next.prompt.contains("lost assertions") && !next.github_push);
             s.ack_attempt(&next.attempt_id).await.unwrap();
