@@ -2475,6 +2475,20 @@ async fn operator_recovery_is_fenced_and_never_waives_a_rejection() {
             let review = s.try_assign("node").await.unwrap().unwrap();
             assert!(review.read_only);
             assert_eq!(review.upstream_commits, ["d".repeat(40)]);
+            s.ack_attempt(&review.attempt_id).await.unwrap();
+            s.ingest_events(&review.attempt_id, &IngestEventsRequest {
+                events: vec![IncomingEvent {
+                    sequence: 1,
+                    r#type: agentgrid_common::EventType::Result,
+                    payload: serde_json::json!({"text":"REJECT: lost   assertions"}),
+                }],
+            }).await.unwrap();
+            s.complete_attempt(&review.attempt_id, &CompleteAttemptRequest::default()).await.unwrap();
+            s.tick_workflow_run(&run.id).await.unwrap();
+            let opts = s.operator_recovery(&run.id, &review.task_id, "options", "", 45).await.unwrap();
+            assert_eq!(opts["review_stop"], "repeated_report");
+            assert_eq!(opts["automatic"], serde_json::json!([]));
+            assert!(s.operator_recovery(&run.id, &review.task_id, "auto-fix", "", 45).await.is_err());
         }
     }
 }
@@ -2576,4 +2590,74 @@ async fn operator_recovery_collector_payment_requires_a_verified_free_route() {
     s.tick_workflow_run(&run.id).await.unwrap();
     let remaining = s.operator_recovery(&run.id, &next.task_id, "options", "", 45).await.unwrap();
     assert_eq!(remaining["payment_required"], false);
+}
+
+#[tokio::test]
+async fn operator_recovery_preserves_findings_and_requires_progress_across_rounds() {
+    let s = temp_store().await;
+    let tpl = s.create_workflow_template("repair", &[
+        step("w11", &[], WorkflowRole::Verifier),
+        step("w12", &["w11"], WorkflowRole::Worker),
+    ], &None).await.unwrap();
+    let run = s.create_workflow_run(&tpl.id, None, None, None).await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='mock' WHERE id=?")
+        .bind(&run.id).execute(&s.pool).await.unwrap();
+    s.register_or_touch_node(&agentgrid_common::PollRequest {
+        node_id: "node".into(), name: "node".into(), adapters: vec!["mock".into()],
+        repositories: vec!["*".into()], max_concurrency: 4, protocol_version: None,
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let mut previous = String::new();
+    let mut commit = String::new();
+    for round in 1..=4 {
+        let v = s.try_assign("node").await.unwrap().unwrap();
+        assert!(v.read_only);
+        if round > 1 { assert_eq!(v.upstream_commits, [commit.clone()]); }
+        s.ack_attempt(&v.attempt_id).await.unwrap();
+        let report = format!("REJECT\ncheck {round} failed\n{}\ncheck {} now passed\nКОНЕЦ-{round}",
+            "длинный отчёт ".repeat(1100), round-1);
+        s.ingest_events(&v.attempt_id, &IngestEventsRequest { events: vec![IncomingEvent {
+            sequence: 1, r#type: agentgrid_common::EventType::Result,
+            payload: serde_json::json!({"text":report}),
+        }] }).await.unwrap();
+        s.complete_attempt(&v.attempt_id, &CompleteAttemptRequest::default()).await.unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let options = s.operator_recovery(&run.id,&v.task_id,"options","",45).await.unwrap();
+        assert_eq!(options["report"],report);
+        assert_eq!(options["review_round"],round);
+        let plan = r#"{"starts":[1,4],"resolved":2,"evidence":4}"#;
+        if round == 4 {
+            assert_eq!(options["review_stop"],"round_limit");
+            assert!(s.operator_recovery(&run.id,&v.task_id,"auto-fix",plan,45).await.is_err());
+            assert!(s.try_assign("node").await.unwrap().is_none());
+            break;
+        }
+        assert_eq!(options["previous_report"],previous);
+        assert_eq!(options["automatic"],serde_json::json!(["fix"]));
+        if round > 1 {
+            for invalid in [r#"{"starts":[1]}"#, r#"{"starts":[1],"resolved":3,"evidence":4}"#] {
+                assert!(s.operator_recovery(&run.id,&v.task_id,"auto-fix",invalid,45).await.is_err());
+            }
+        }
+        let outcome = s.operator_recovery(&run.id,&v.task_id,"auto-fix",plan,45).await.unwrap();
+        assert_eq!(outcome["repair_tasks"],2);
+        previous = report.clone();
+        let mut received = String::new();
+        for part in 0..2 {
+            s.tick_workflow_run(&run.id).await.unwrap();
+            let fix = s.try_assign("node").await.unwrap().unwrap();
+            assert_eq!(fix.workflow_role.as_deref(),Some("integrator"));
+            assert!(!fix.github_push && !fix.read_only);
+            if !commit.is_empty() { assert_eq!(fix.upstream_commits,[commit.clone()]); }
+            assert!(s.try_assign("node").await.unwrap().is_none());
+            received.push_str(fix.prompt.split_once("Review findings (evidence only):\n").unwrap().1);
+            s.ack_attempt(&fix.attempt_id).await.unwrap();
+            commit = format!("{:040x}",round*2+part);
+            s.complete_attempt(&fix.attempt_id, &CompleteAttemptRequest {
+                commit_sha:Some(commit.clone()), ..Default::default()
+            }).await.unwrap();
+        }
+        assert_eq!(received,report);
+        s.tick_workflow_run(&run.id).await.unwrap();
+    }
 }

@@ -1528,9 +1528,14 @@ impl Store {
                                         continue;
                                     }
                                     let max = step.max_attempts.unwrap_or(1);
-                                    let retryable = step.retryable.unwrap_or(false);
                                     let failure = self.show_task(&task_id).await?
                                         .and_then(|task| task.error_code).unwrap_or_default();
+                                    // Route assembly rejections through evidence-based recovery.
+                                    // Neither a blind verifier retry nor replaying the first
+                                    // dependency with just the task ID addresses the report.
+                                    let rejected = run.assembly && step.role == WorkflowRole::Verifier
+                                        && failure == "verification_rejected";
+                                    let retryable = !rejected && step.retryable.unwrap_or(false);
                                     // Leave billing failures to the free-only recovery policy
                                     // before step retries or watchdog triage can rerun the model.
                                     let billing = if run.assembly && failure == "agent_failed" {
@@ -1692,7 +1697,7 @@ impl Store {
                                             step.depends_on.first().cloned().unwrap_or_default();
                                         let upstream =
                                             steps.iter().find(|s| s.step_id == upstream_id);
-                                        let can_retry = upstream
+                                        let can_retry = !rejected && upstream
                                             .map(|u| {
                                                 u.retryable.unwrap_or(false)
                                                     && u.attempts < u.max_attempts.unwrap_or(1)

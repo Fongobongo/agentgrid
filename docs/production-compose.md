@@ -110,10 +110,24 @@ Other task retries still follow the project's configured model chain,
 including any paid models already in that chain.
 
 The control plane records each automatic action in the audit log in the
-same transaction as the restart. Each strategy can run once per step,
-even after a gateway restart. The run keeps its prerequisites and original
-checks. A rejected review requires a correction and a new read-only verdict.
+same transaction as the restart. Ordinary recovery strategies can run once
+per step, even after a gateway restart. A rejected review allows up to three
+correction rounds on the same step, including earlier recorded corrections.
 The bot sends a progress notice when it resumes work.
+
+For a rejected review the architect sees the complete latest report and,
+when available, the previous report. It selects up to eight consecutive
+groups by line number. The control plane takes the text directly from the
+stored report. Each correction starts from the preceding commit. A conflict
+review keeps its original merge task. The original read-only review must
+pass before dependent work or publication can proceed.
+
+After the first round the architect must identify a resolved finding and
+cite confirmation in the new report. The control plane checks the line
+references and rejects repeated evidence. If reports repeat, evidence is
+missing, requirements conflict, the architect cannot return a valid plan,
+or the budget is exhausted, automatic correction stops. Reports that exceed
+the configured planning request size are never silently shortened.
 
 The gateway asks for a decision when safe actions are exhausted, the cause
 is unclear or the operation requires operator attention, including credential
@@ -266,6 +280,19 @@ in any order, so the gateway bridge reconnects and the node retries CP access.
   on demand. Keep their runtime image available on the host. The node's
   workspace, repository mirrors and temporary socket directory must have the
   same absolute paths on the host and in the node container.
+- AgentGrid reuses project containers by slot and sandbox settings. Read-only
+  checks and writable tasks use separate containers. With the default numeric
+  user, each attempt mounts a fresh disk-backed `/tmp`. Cargo package archives
+  and npm content caches survive across slots of the same project and policy.
+  Build trees and temporary source copies are discarded when the attempt ends.
+  A read-only root keeps its existing tmpfs. Custom sandbox users with a
+  different UID keep the container's own temporary directory.
+- Every 30 seconds the node checks for disk pressure. Below 2 GiB above the
+  configured disk floor (7 GiB free by default), it removes stopped project
+  containers on that node, skipping leased slots. If space is still low, it
+  can discard package caches when no project leases are active. The 5 GiB
+  default scheduling floor is unchanged. Telegram shows queued verification
+  steps and reports available disk space for a degraded node.
 - The node runs an ephemeral OpenCode client for each proxy request. Set
   `AG_OPENCODE_HOST_SERVICE=/home/user/.local/state/opencode/service.json`
   in `compose.env` to reuse a trusted local OpenCode v2 server owned by

@@ -129,6 +129,10 @@ pub(super) fn placement_reason(data: &Value) -> &'static str {
     }
 }
 
+fn queued_non_worker(s: &Value) -> bool {
+    !worker(s) && s["status"] == "running" && state(s) == "pending" && s["task_id"].is_string()
+}
+
 fn queue_reasons(steps: &[Value]) -> String {
     let mut reasons = std::collections::BTreeSet::new();
     let mut blockers = std::collections::BTreeSet::new();
@@ -136,6 +140,12 @@ fn queue_reasons(steps: &[Value]) -> String {
         .iter()
         .filter_map(|s| Some((s["step_id"].as_str()?, s)))
         .collect();
+    for step in steps.iter().filter(|s| queued_non_worker(s)) {
+        let reason = step["wait_reason"]
+            .as_str()
+            .unwrap_or("awaiting assignment");
+        reasons.insert(format!("{} — {reason}", name(step)));
+    }
     for task in steps.iter().filter(|s| worker(s) && state(s) == "pending") {
         let mut blocked = false;
         for dep in task["depends_on"].as_array().into_iter().flatten() {
@@ -170,7 +180,8 @@ fn queue_reasons(steps: &[Value]) -> String {
 
 pub(super) fn workers(steps: &[Value], status: &str, overview: Option<&str>) -> String {
     let tasks: Vec<_> = steps.iter().filter(|s| worker(s)).collect();
-    if tasks.is_empty() {
+    let queued_checks = steps.iter().filter(|s| queued_non_worker(s)).count();
+    if tasks.is_empty() && queued_checks == 0 {
         return overview.unwrap_or_default().to_owned();
     }
     let count = |st: &str| tasks.iter().filter(|s| state(s) == st).count();
@@ -187,7 +198,7 @@ pub(super) fn workers(steps: &[Value], status: &str, overview: Option<&str>) -> 
             let _ = writeln!(out, "• {} · running", label(s));
         }
     }
-    if count("pending") > 0 && matches!(status, "running" | "pending") {
+    if count("pending") + queued_checks > 0 && matches!(status, "running" | "pending") {
         let _ = writeln!(out, "Queue here: {}", queue_reasons(steps));
     }
     if status == "succeeded" {
@@ -200,7 +211,7 @@ pub(super) fn workers(steps: &[Value], status: &str, overview: Option<&str>) -> 
     } else {
         "Queued"
     };
-    let _ = writeln!(out, "{waiting}: {}", count("pending"));
+    let _ = writeln!(out, "{waiting}: {}", count("pending") + queued_checks);
     for st in ["failed", "blocked", "skipped", "cancelled"] {
         let n = count(st);
         if n > 0 {
@@ -228,6 +239,20 @@ mod tests {
         assert!(report.contains("Task #2 [vendor · model] [Add regression tests]"));
         assert!(report.contains("Queued: 1"));
         assert!(!report.contains("private") && !report.contains("secret"));
+    }
+
+    #[test]
+    fn queued_verifier_explains_the_blocked_worker() {
+        let steps = vec![
+            json!({"step_id":"w11","role":"verifier","status":"running","verdict":"pending",
+                "task_id":"t","wait_reason":"node degraded (3465 MiB disk free)"}),
+            json!({"step_id":"w12","role":"worker","status":"pending","depends_on":["w11"]}),
+        ];
+        let report = workers(&steps, "running", None);
+        assert!(report.contains("w11 — node degraded (3465 MiB disk free)"));
+        assert!(!report.contains("waiting for dependencies"));
+        assert!(report.contains("Tasks: 0 of 1 completed"));
+        assert!(workers(&steps[..1], "running", None).contains("w11 — node degraded"));
     }
 
     #[test]

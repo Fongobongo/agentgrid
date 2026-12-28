@@ -68,6 +68,41 @@ pub(super) fn prioritize(steps: &mut [Value]) {
 }
 
 impl ControlPlane {
+    async fn wait_reason(&self, data: &Value) -> String {
+        let reason = super::assembly_report::placement_reason(data);
+        if reason == "node degraded" {
+            if let Some(mb) = self.degraded_free_disk(data).await {
+                return format!("{reason} ({mb} MiB disk free)");
+            }
+        }
+        reason.into()
+    }
+
+    // The node may degrade before reaching the scheduler's hard disk floor.
+    // Report the observed space without attributing other failures to disk.
+    async fn degraded_free_disk(&self, data: &Value) -> Option<u64> {
+        let node = data["nodes"]
+            .as_array()?
+            .iter()
+            .find(|n| n["status"] == "degraded")?["node_id"]
+            .as_str()?;
+        let info: Value = self
+            .get(&format!("/v1/nodes/{}", enc(node)))
+            .timeout(Duration::from_millis(350))
+            .send()
+            .await
+            .ok()?
+            .error_for_status()
+            .ok()?
+            .json()
+            .await
+            .ok()?;
+        if info["id"] != node {
+            return None;
+        }
+        info["free_disk_mb"].as_u64().filter(|n| *n > 0)
+    }
+
     pub(super) async fn add_step_routes(&self, projection: &mut Value) {
         let Some(steps) = projection["steps"].as_array_mut() else {
             return;
@@ -82,9 +117,7 @@ impl ControlPlane {
             // dependencies are explained locally from the workflow graph.
             for step in steps
                 .iter_mut()
-                .filter(|s| {
-                    worker(s) && pending(s) && s["status"] == "running" && s["task_id"].is_string()
-                })
+                .filter(|s| pending(s) && s["status"] == "running" && s["task_id"].is_string())
                 .take(4)
             {
                 let id = step["task_id"].as_str().unwrap();
@@ -100,8 +133,7 @@ impl ControlPlane {
                 .await
                 {
                     if data["task_id"] == id {
-                        step["wait_reason"] =
-                            super::assembly_report::placement_reason(&data).into();
+                        step["wait_reason"] = self.wait_reason(&data).await.into();
                     }
                 }
             }
