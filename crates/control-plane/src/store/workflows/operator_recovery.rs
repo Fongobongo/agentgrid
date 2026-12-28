@@ -100,10 +100,22 @@ impl Store {
             .try_get::<Option<String>, _>("fallback_role")?
             .unwrap_or_default();
         let adapter: String = row.try_get("adapter")?;
+        let payment_required = eligible && code == "agent_failed"
+            && Self::assembly_payment_required(task, &mut tx).await?;
+        // An explicitly empty collector chain also opts out of inheritance.
+        let chain = if payment_required && role == "collector" && chain == "collector"
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM role_model_fallbacks WHERE role='collector')"
+            ).fetch_one(&mut *tx).await?
+        {
+            "front"
+        } else {
+            chain.as_str()
+        };
         let next =
             if eligible && !rejected && !chain.is_empty() && matches!(action, "options" | "switch")
             {
-                self.next_fallback(&chain, current.as_deref(), &adapter)
+                self.next_eligible_fallback(chain, current.as_deref(), &adapter, payment_required)
                     .await?
             } else {
                 None
@@ -139,6 +151,9 @@ impl Store {
                 }
                 _ => {}
             }
+            if payment_required {
+                allowed.retain(|a| *a == "switch");
+            }
             // One application of each distinct strategy per stable workflow
             // step, even across replaced tasks, duplicate callbacks and restarts.
             let used: Vec<String> = sqlx::query_scalar(
@@ -148,7 +163,7 @@ impl Store {
         }
         if action == "options" {
             return Ok(
-                json!({"eligible":eligible,"series":ordered,"repair":rejected, "automatic":allowed,
+                json!({"eligible":eligible,"series":ordered,"repair":rejected, "automatic":allowed,"payment_required":payment_required,
                 "alternative":next.map(|e|format!("{}/{}",e.provider,e.model))}),
             );
         }
@@ -158,7 +173,7 @@ impl Store {
                 Some(&id), Some(&format!("{run} {task}"))).await?;
         }
         if action == "switch" {
-            let alternative = next.ok_or_else(|| anyhow::anyhow!("no alternative"))?;
+            let alternative = next.as_ref().ok_or_else(|| anyhow::anyhow!("no alternative"))?;
             ensure!(
                 guidance == format!("{}/{}", alternative.provider, alternative.model),
                 "alternative changed"
@@ -266,10 +281,11 @@ impl Store {
             sqlx::query("INSERT INTO tasks(id,repository,prompt,adapter,role_id,fallback_role,requested_node_id,base_commit,network_mode,status,created_at,
               timeout_secs,validation_command,security_profile,opencode_override,adapter_env_overrides,max_attempts,max_tokens,max_cost_cents,retry_on_node_loss)
               SELECT ?,repository,prompt||?,adapter,role_id,fallback_role,requested_node_id,base_commit,network_mode,'queued',?,
-              timeout_secs,validation_command,security_profile,opencode_override,adapter_env_overrides,max_attempts,max_tokens,max_cost_cents,retry_on_node_loss
-              FROM tasks WHERE id=?").bind(&new).bind(&note).bind(now_iso()).bind(task).execute(&mut *tx).await?;
+              timeout_secs,validation_command,security_profile,opencode_override,adapter_env_overrides,
+              CASE WHEN ? THEN 1 ELSE max_attempts END,max_tokens,max_cost_cents,retry_on_node_loss
+              FROM tasks WHERE id=?").bind(&new).bind(&note).bind(now_iso()).bind(payment_required).bind(task).execute(&mut *tx).await?;
             ensure!(
-                self.rotate_task_model(&new, &mut tx).await?.is_some(),
+                self.rotate_to_model(&new, &mut tx, next).await?.is_some(),
                 "no healthy alternative"
             );
             replacement = Some(new);

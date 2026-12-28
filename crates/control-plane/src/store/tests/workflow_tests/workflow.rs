@@ -2506,3 +2506,74 @@ async fn assembly_verifier_gets_a_qualified_route_and_its_own_scheduling_lane() 
         assert_eq!(lane, if dedicated { "brain" } else { "verify-front" });
     }
 }
+
+#[tokio::test]
+async fn operator_recovery_collector_payment_requires_a_verified_free_route() {
+    use super::super::fallback_tests::catalog;
+    let s = temp_store().await;
+    let mut collect = step("collect", &[], WorkflowRole::Collector);
+    collect.retryable = Some(true);
+    collect.max_attempts = Some(2);
+    let tpl = s.create_workflow_template("billing", &[collect], &None).await.unwrap();
+    let run = s.create_workflow_run(&tpl.id, None, Some("demo"), None).await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='omp' WHERE id=?")
+        .bind(&run.id).execute(&s.pool).await.unwrap();
+    s.register_or_touch_node(&agentgrid_common::PollRequest {
+        node_id: "node".into(), name: "node".into(),
+        adapters: vec!["omp".into(), "mock".into()], repositories: vec!["*".into()],
+        max_concurrency: 1, protocol_version: None,
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let a = s.try_assign("node").await.unwrap().unwrap();
+    sqlx::query("UPDATE tasks SET max_attempts=3 WHERE id=?")
+        .bind(&a.task_id).execute(&s.pool).await.unwrap();
+    s.ack_attempt(&a.attempt_id).await.unwrap();
+    s.ingest_events(&a.attempt_id, &IngestEventsRequest {
+        events: vec![IncomingEvent {
+            sequence: 1,
+            r#type: agentgrid_common::EventType::Error,
+            payload: serde_json::json!({"text":r#"402 {"error":{"message":"No active plan"}}"#}),
+        }],
+    }).await.unwrap();
+    s.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
+        exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+
+    let paid = catalog(&s, "paid").await;
+    let unhealthy = catalog(&s, "unhealthy").await;
+    let free = catalog(&s, "free").await;
+    s.set_role_fallbacks("front", &[paid, unhealthy, free]).await.unwrap();
+    sqlx::query("UPDATE model_catalog SET tier='paid' WHERE id=?")
+        .bind(paid).execute(&s.pool).await.unwrap();
+    sqlx::query("UPDATE model_catalog SET probe_status='error' WHERE id=?")
+        .bind(unhealthy).execute(&s.pool).await.unwrap();
+    let options = || s.operator_recovery(&run.id, &a.task_id, "options", "", 45);
+    for ids in [vec![paid], vec![]] {
+        s.set_role_fallbacks("collector", &ids).await.unwrap();
+        let info = options().await.unwrap();
+        assert_eq!(info["payment_required"], true);
+        assert!(info["alternative"].is_null());
+        assert_eq!(info["automatic"], serde_json::json!([]));
+    }
+    s.clear_role_fallbacks("collector").await.unwrap();
+    let info = options().await.unwrap();
+    assert_eq!(info["automatic"], serde_json::json!(["switch"]));
+    assert_eq!(info["alternative"], "test/free");
+    for (action, target) in [("auto-retry", ""), ("auto-switch", "test/paid")] {
+        assert!(s.operator_recovery(&run.id, &a.task_id, action, target, 45).await.is_err());
+    }
+    s.operator_recovery(&run.id, &a.task_id, "auto-switch", "test/free", 45).await.unwrap();
+    let next = s.try_assign("node").await.unwrap().unwrap();
+    assert_eq!(next.workflow_role.as_deref(), Some("collector"));
+    assert_eq!(next.adapter_env_overrides["MODEL"], "test/free");
+    assert!(!next.github_push);
+    assert_eq!(s.show_task(&next.task_id).await.unwrap().unwrap().max_attempts, 1);
+    s.ack_attempt(&next.attempt_id).await.unwrap();
+    s.complete_attempt(&next.attempt_id, &CompleteAttemptRequest {
+        exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let remaining = s.operator_recovery(&run.id, &next.task_id, "options", "", 45).await.unwrap();
+    assert_eq!(remaining["payment_required"], false);
+}

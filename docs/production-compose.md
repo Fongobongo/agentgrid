@@ -99,7 +99,14 @@ For a Telegram assembly or an ordered series, the gateway checks the failed
 step against the control plane's recovery policy. The architect can request
 a retry, a targeted correction or a switch to a verified free fallback.
 Recognized transport and configuration errors use the recorded diagnosis.
-Ordinary task retries still follow the project's configured model chain,
+An assembly agent failure with HTTP 402 skips ordinary retries. The only
+automatic recovery is one switch to an enabled, probe-verified free model
+on an unblocked route. If no `collector` chain exists, the collector uses
+the `front` chain for this decision only. An explicitly empty collector
+chain disables inheritance. Without a suitable alternative the bot reports
+the billing issue and keeps the assembly paused.
+
+Other task retries still follow the project's configured model chain,
 including any paid models already in that chain.
 
 The control plane records each automatic action in the audit log in the

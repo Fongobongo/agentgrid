@@ -58,6 +58,7 @@ pub(super) fn brief(s: &Value) -> String {
     }
     let reason = match diagnostic["http"].as_u64() {
         Some(401) => "Provider authentication failed (HTTP 401).",
+        Some(402) => "Provider requires payment (HTTP 402). Check the plan or balance.",
         Some(403) => "Provider denied access (HTTP 403).",
         Some(429) => "Model rate limit reached (HTTP 429).",
         Some(n @ 400..=599) => return format!("Provider returned HTTP {n}."),
@@ -146,6 +147,13 @@ fn extract(events: &[Value], attempt: &Value, task: &Value) -> Value {
                 if result["route"].is_null() {
                     result["route"] = "invalid DSH route".into();
                 }
+            }
+            Some("error" | "stderr" | "result")
+                if result["http"].is_null()
+                    && (event["type"] != "result" || payload["is_error"] == true)
+                    && agentgrid_common::workflow::provider_payment_required(payload) =>
+            {
+                result["http"] = 402.into();
             }
             Some("error") if payload["kind"] == "dsh_turn_end" => {
                 result["reason"] = payload["reason"].clone();
@@ -323,6 +331,26 @@ mod tests {
         assert!(details.contains("5 min 48 s") && details.contains("attempt 1 of 1"));
         assert!(details.contains("read"));
         assert!(!details.contains("private") && !details.contains("HTTP"));
+    }
+
+    #[test]
+    fn payment_failure_reports_only_status_and_ignores_ordinary_output() {
+        let attempt = json!({"id":"a","adapter":"omp"});
+        for payload in [
+            json!({"text":r#"402 {"error":{"message":"private account"}}"#}),
+            json!({"http_status":402,"kind":"dsh_turn_end"}),
+            json!({"text":"HTTP 402 Payment Required"}),
+        ] {
+            let event = json!({"attempt_id":"a","type":"error","payload":payload});
+            let data = extract(&[event], &attempt, &Value::Null);
+            assert_eq!(data["http"], 402);
+            assert!(!data.to_string().contains("private"));
+            assert!(brief(&json!({"diagnostic":data})).contains("HTTP 402"));
+        }
+        for kind in ["result", "stdout", "tool"] {
+            let event = json!({"attempt_id":"a","type":kind,"payload":{"text":"HTTP 402"}});
+            assert!(extract(&[event], &attempt, &Value::Null)["http"].is_null());
+        }
     }
 
     #[test]

@@ -19,6 +19,28 @@ pub(super) fn input_failure(code: &str) -> bool {
 }
 
 impl Store {
+    /// Billing failures in assemblies go through the free-only recovery policy.
+    /// Ignore earlier attempts, normal tool output and successful results.
+    pub(super) async fn assembly_payment_required(
+        task: &str,
+        tx: &mut sqlx::SqliteConnection,
+    ) -> Result<bool> {
+        let events = sqlx::query_scalar::<_, String>(
+            "SELECT payload FROM task_events WHERE attempt_id=(
+                SELECT a.id FROM attempts a JOIN role_runs r ON r.task_id=a.task_id
+                JOIN workflow_steps s ON s.id=r.step_run_id JOIN workflow_runs w ON w.id=s.run_id
+                WHERE a.task_id=? AND w.assembly=1 ORDER BY a.number DESC LIMIT 1
+             ) AND (type IN ('error','stderr') OR
+                (type='result' AND json_extract(payload,'$.is_error')=1))
+             ORDER BY sequence DESC LIMIT 32",
+        )
+        .bind(task)
+        .fetch_all(tx)
+        .await?;
+        Ok(events.iter().filter_map(|raw| serde_json::from_str(raw).ok())
+            .any(|payload| agentgrid_common::workflow::provider_payment_required(&payload)))
+    }
+
     pub async fn complete_attempt(
         &self,
         attempt_id: &str,
@@ -406,7 +428,10 @@ impl Store {
                     .bind(&task_id)
                     .fetch_one(&mut *tx)
                     .await?;
-            if max_attempts > 1 && attempt_count < max_attempts {
+            if max_attempts > 1 && attempt_count < max_attempts
+                && !(req.error_code.as_deref().unwrap_or("agent_failed") == "agent_failed"
+                    && Self::assembly_payment_required(&task_id, &mut tx).await?)
+            {
                 auto_retry_prompt = row.try_get("prompt").ok();
             }
         }

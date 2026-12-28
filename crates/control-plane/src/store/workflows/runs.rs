@@ -1531,9 +1531,15 @@ impl Store {
                                     let retryable = step.retryable.unwrap_or(false);
                                     let failure = self.show_task(&task_id).await?
                                         .and_then(|task| task.error_code).unwrap_or_default();
-                                    if crate::store::attempts::input_failure(&failure) {
-                                        // Neither a different model nor a corrected agent prompt
-                                        // can change the Git inputs to workspace preparation.
+                                    // Leave billing failures to the free-only recovery policy
+                                    // before step retries or watchdog triage can rerun the model.
+                                    let billing = if run.assembly && failure == "agent_failed" {
+                                        let mut conn = self.pool.acquire().await?;
+                                        Self::assembly_payment_required(&task_id, &mut conn).await?
+                                    } else {
+                                        false
+                                    };
+                                    if billing || crate::store::attempts::input_failure(&failure) {
                                         self.set_step_status(&step.id, WorkflowStepStatus::Blocked).await?;
                                         self.set_role_run_status_by_step(&step.id, WorkflowStepStatus::Blocked).await?;
                                     } else if retryable && attempts < max {

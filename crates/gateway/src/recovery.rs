@@ -43,7 +43,11 @@ fn switch_action(route: &str) -> String {
 fn menu(id: &str, options: &Value, recommended: &str) -> Value {
     let mut rows = Vec::new();
     if options["eligible"] == true {
-        let mut actions = vec!["fix", "plan", "write"];
+        let mut actions = if options["payment_required"] == true {
+            vec!["write"]
+        } else {
+            vec!["fix", "plan", "write"]
+        };
         if options["alternative"].is_string() {
             actions.push("switch")
         }
@@ -84,6 +88,7 @@ fn advice(s: &Value) -> (&'static str, &'static str) {
     }
     match s["diagnostic"]["http"].as_u64() {
         Some(401|403)=>return ("switch","Check the provider credential in Control Plane before retrying, or use a verified alternative. Never send keys in chat."),
+        Some(402)=>return ("switch","Use a verified free fallback or restore provider access before retrying."),
         Some(429)=>return ("switch","Wait for the provider limit to reset or select a healthy fallback."),
         Some(500..=599)=>return ("retry","Retry the affected step after the provider recovers."),
         _=>{}
@@ -170,9 +175,10 @@ impl ControlPlane {
         }
         let recommendation = match s["diagnostic"]["http"].as_u64() {
             Some(401 | 403) => return false,
-            Some(429) => "switch".to_owned(),
+            Some(402 | 429) => "switch".to_owned(),
             Some(500..=599) => "retry".to_owned(),
             Some(_) => return false,
+            None if opts["payment_required"] == true => "switch".to_owned(),
             None if s["diagnostic"]["reason"] == "invalid_model_route" => "retry".to_owned(),
             None if matches!(
                 s["diagnostic"]["reason"].as_str(),
@@ -360,6 +366,14 @@ impl ControlPlane {
         };
         let Ok(opts) = self.decision(&t, "options", "").await else {
             return;
+        };
+        let mut diagnosed;
+        let s = if opts["payment_required"] == true && s["diagnostic"]["http"].is_null() {
+            diagnosed = s.clone();
+            diagnosed["diagnostic"]["http"] = 402.into();
+            &diagnosed
+        } else {
+            s
         };
         let (mut rec, tip) = advice(s);
         if opts["repair"] == true && matches!(rec, "retry" | "switch") {
@@ -635,6 +649,9 @@ mod tests {
     #[test]
     fn recommendation_by_failure_and_durable_chat_binding() {
         assert_eq!(advice(&json!({"diagnostic":{"http":429}})).0, "switch");
+        assert_eq!(advice(&json!({"diagnostic":{"http":402}})).0, "switch");
+        let billing = menu("task", &json!({"eligible":true,"payment_required":true}), "pause").to_string();
+        assert!(!billing.contains("fix:plan:") && !billing.contains("fix:fix:"));
         assert_eq!(
             advice(&json!({"error_code":"merge_conflict:12345678:file"})).0,
             "fix"

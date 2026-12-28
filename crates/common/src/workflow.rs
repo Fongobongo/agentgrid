@@ -1808,3 +1808,19 @@ pub fn ratify_l4_schedule(template: &WorkflowTemplate, autonomy: &str) -> Result
 fn default_true() -> bool {
     true
 }
+
+/// Recognize provider billing failures without copying account details into reports.
+pub fn provider_payment_required(payload: &serde_json::Value) -> bool {
+    if payload["http_status"] == 402 {
+        return true;
+    }
+    let text = payload["text"].as_str().unwrap_or("").trim_start();
+    text.contains("HTTP 402 Payment Required")
+        || text.starts_with("HTTP 402 ")
+        || text == "HTTP 402"
+        || text.starts_with("402 Payment Required")
+        || text.strip_prefix("402 ").is_some_and(|body| {
+            serde_json::from_str::<serde_json::Value>(body)
+                .is_ok_and(|v| v.get("error").is_some())
+        })
+}

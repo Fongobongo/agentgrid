@@ -106,6 +106,15 @@ impl Store {
         task_id: &str,
         tx: &mut sqlx::SqliteConnection,
     ) -> Result<Option<String>> {
+        self.rotate_to_model(task_id, tx, None).await
+    }
+
+    pub(crate) async fn rotate_to_model(
+        &self,
+        task_id: &str,
+        tx: &mut sqlx::SqliteConnection,
+        selected: Option<CatalogEntry>,
+    ) -> Result<Option<String>> {
         let row = sqlx::query(
             "SELECT fallback_role, adapter, prompt, repository, opencode_override, \
                     adapter_env_overrides FROM tasks WHERE id = ?",
@@ -146,7 +155,11 @@ impl Store {
                     .find(|(k, _)| k.contains("MODEL"))
                     .map(|(_, v)| v.as_str())
             });
-        let Some(entry) = self.next_fallback(&role, current, &adapter).await? else {
+        let entry = match selected {
+            Some(entry) => Some(entry),
+            None => self.next_fallback(&role, current, &adapter).await?,
+        };
+        let Some(entry) = entry else {
             return Ok(None);
         };
         // Clear the failed model so apply_catalog_entry can replace it.
@@ -186,6 +199,16 @@ impl Store {
         current_model: Option<&str>,
         adapter: &str,
     ) -> Result<Option<CatalogEntry>> {
+        self.next_eligible_fallback(role, current_model, adapter, false).await
+    }
+
+    pub(crate) async fn next_eligible_fallback(
+        &self,
+        role: &str,
+        current_model: Option<&str>,
+        adapter: &str,
+        free_only: bool,
+    ) -> Result<Option<CatalogEntry>> {
         let mut first = None;
         let mut passed_current = false;
         for id in self.role_fallbacks(role).await? {
@@ -196,7 +219,8 @@ impl Store {
                 .is_some_and(|model| model_matches_entry(model, &entry));
             if is_current {
                 passed_current = true;
-            } else if entry.enabled
+            } else if (!free_only || entry.tier == "free")
+                && entry.enabled
                 && entry.probe_status == "ok"
                 && !self
                     .route_is_blocked(adapter, &entry.provider, &entry.model, &entry.base_url)
