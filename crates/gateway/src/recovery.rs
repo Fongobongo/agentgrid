@@ -10,10 +10,10 @@ use std::time::Duration;
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Ticket {
-    run: String,
-    task: String,
-    chat: i64,
-    conversation: String,
+    pub(super) run: String,
+    pub(super) task: String,
+    pub(super) chat: i64,
+    pub(super) conversation: String,
 }
 fn safe_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 46 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -674,6 +674,13 @@ impl Telegram {
                         &guidance,
                     )
                     .await?;
+                let path = if outcome["series"] != true {
+                    let path = pending_run::claim(ctl, chat, &t.conversation, &t.run);
+                    if path.is_none() && pending_run::belongs_to(ctl,&t.run,chat) {
+                        return Ok(());
+                    }
+                    path
+                } else { None };
                 let notice = format!(
                     "Resuming {} with the existing checks.\n/show {}",
                     assembly_report::label(s),
@@ -681,10 +688,9 @@ impl Telegram {
                 );
                 send_telegram_text(&ctl.client, &url, chat, &notice, None).await;
                 if outcome["series"] != true {
-                    let path = pending_run::save(ctl, chat, &t.conversation, &t.run);
                     let progress = (ctl.client.clone(), url.clone(), chat);
                     let typing = self.typing(&ctl.client, chat).await;
-                    let answer = ctl.await_run_answer(&t.run, Some(&progress), false).await?;
+                    let answer = ctl.await_run_answer(&t.run, Some(&progress), false, false).await?;
                     drop(typing);
                     if send(&answer) {
                         if !t.conversation.is_empty() {

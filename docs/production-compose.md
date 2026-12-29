@@ -101,7 +101,12 @@ and acceptance checks. The original step retains its downstream dependencies
 and review requirements. Generated edits cannot recursively split themselves.
 A dedicated conflict merge retains its own recovery policy.
 
-During an assembly the gateway sends a short progress report every 30 minutes.
+The gateway checks every 30 seconds for ordinary project assemblies resumed
+via the API. It restores notifications only for an unambiguous recovery ticket
+in an allowed chat. A restored watcher reports the current stage immediately.
+For ordinary assemblies, stage or assignment changes trigger an update at
+most once a minute. Unchanged runs retain the 30-minute progress interval.
+Ordered series keep their own delivery queue.
 Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate
 agent instructions and plans remain available in the control plane.
 For a failed assembly, use `/why wfr-…` with the full run ID to see the failed

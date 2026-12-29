@@ -1012,7 +1012,7 @@ impl ControlPlane {
             .and_then(|x| x.as_str())
             .unwrap_or("?")
             .to_string();
-        self.await_run_answer(&id, progress, true).await
+        self.await_run_answer(&id, progress, true, false).await
     }
     async fn run_snapshot(&self, run_id: &str) -> Result<(String, serde_json::Value)> {
         let path = format!("/v1/workflow-runs/{}", enc(run_id));
@@ -1046,11 +1046,13 @@ impl ControlPlane {
         run_id: &str,
         progress: Option<&(Arc<reqwest::Client>, String, i64)>,
         mut announce_worker: bool,
+        mut restored: bool,
     ) -> Result<String> {
         // Assembly runs outlive single tasks (architect → workers → merge);
         // the dispatch spawn owns this wait, not the bot loop.
         let started = tokio::time::Instant::now();
         let mut last_update = started;
+        let mut last_phase = None;
         let mut failures = 0;
         loop {
             let (status, mut proj) = match self.run_snapshot(run_id).await {
@@ -1095,11 +1097,22 @@ impl ControlPlane {
                         }
                     }
                 }
-                if last_update.elapsed() >= ASSEMBLY_PROGRESS_AFTER {
+                let phase = assembly_phase(&proj);
+                let previous = last_phase.get_or_insert_with(|| phase.clone());
+                if restored || last_update.elapsed() >= ASSEMBLY_PROGRESS_AFTER
+                    || (*previous != phase && last_update.elapsed() >= Duration::from_secs(60))
+                {
                     self.add_step_routes(&mut proj).await;
                     let overview = self.overview(run_id, *chat_id, &proj).await;
                     let text = assembly_progress(run_id, &proj, started.elapsed(), overview.as_deref());
-                    send_telegram_text(client, url, *chat_id, &text, None).await;
+                    if telegram_delivery(client, url, *chat_id, &text, None).await {
+                        tracing::info!("Telegram assembly progress delivered for {run_id}");
+                        *previous = phase;
+                        restored = false;
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(15)).await;
+                        continue;
+                    }
                     last_update = tokio::time::Instant::now();
                 }
             }
@@ -1905,7 +1918,7 @@ impl ControlPlane {
         if let Some(action) = title {
             receipt::update(progress, &format!("Planned work: {action}\n/show {run_id}")).await;
         }
-        let answer = self.await_run_answer(&run_id, progress, title.is_none()).await;
+        let answer = self.await_run_answer(&run_id, progress, title.is_none(), false).await;
         if let Some(path) = checkpoint {
             let _ = std::fs::remove_file(path);
         }
@@ -3821,6 +3834,16 @@ async fn send_telegram_text(
     text: &str,
     reply_markup: Option<serde_json::Value>,
 ) {
+    telegram_delivery(client, url, chat_id, text, reply_markup).await;
+}
+
+async fn telegram_delivery(
+    client: &reqwest::Client,
+    url: &str,
+    chat_id: i64,
+    text: &str,
+    reply_markup: Option<serde_json::Value>,
+) -> bool {
     let html = markdown_to_telegram_html(text);
     for (index, chunk) in telegram_html_chunks(&html).into_iter().enumerate() {
         let mut body = serde_json::json!({
@@ -3840,15 +3863,21 @@ async fn send_telegram_text(
                     chunk = index + 1,
                     "Telegram rejected sendMessage chunk"
                 );
-                return;
+                return false;
             }
             Err(_) => {
                 tracing::warn!(chunk = index + 1, "Telegram sendMessage request failed");
-                return;
+                return false;
             }
-            _ => {}
+            Ok(response) => {
+                if !response.json::<serde_json::Value>().await.is_ok_and(|v| v["ok"] == true) {
+                    tracing::warn!("Telegram did not confirm delivery");
+                    return false;
+                }
+            }
         }
     }
+    true
 }
 
 /// Convert the Markdown forms commonly emitted by agents to Telegram's
@@ -4205,6 +4234,18 @@ impl Telegram {
 }
 
 // Keep model prompts, plans and intermediate results in the control plane.
+// A new assignment or completed step matters even when the worker count
+// stays constant. Ignore elapsed time, token counters and projection order.
+fn assembly_phase(projection: &serde_json::Value) -> Vec<(String, String, String)> {
+    let mut phase: Vec<_> = projection["steps"].as_array().into_iter().flatten().map(|step| (
+        step["step_id"].as_str().unwrap_or_default().to_owned(),
+        step["task_id"].as_str().unwrap_or_default().to_owned(),
+        assembly_report::state(step).to_owned(),
+    )).collect();
+    phase.sort_unstable();
+    phase
+}
+
 fn assembly_progress(run_id: &str, projection: &serde_json::Value, elapsed: Duration, overview: Option<&str>) -> String {
     let steps = projection["steps"].as_array().map(Vec::as_slice).unwrap_or_default();
     // A resumed notification loop can be much younger than the assembly.
@@ -4369,6 +4410,7 @@ impl ChatProvider for Telegram {
         let tg = self;
         Box::pin(async move {
             pending_run::resume(&tg, &ctl);
+            pending_run::follow_recoveries(&tg, &ctl);
             let reports = Telegram::from_state(Arc::clone(&state));
             let report_ctl = ctl.clone();
             tokio::spawn(async move {
@@ -5353,6 +5395,21 @@ mod tests {
         let msg = fmt_run_summary("wfr-test", "failed", &proj, "http://127.0.0.1:7800", None);
         assert!(msg.contains("Partial patch") && msg.contains("/panel"));
         assert!(!msg.contains("127.0.0.1") && !msg.contains("Publication unconfirmed"));
+    }
+
+    #[test]
+    fn phase_changes_for_replacement_tasks_but_not_polling_noise() {
+        let a = serde_json::json!({"step_id":"edit","task_id":"a","status":"running"});
+        let b = serde_json::json!({"step_id":"check","status":"pending"});
+        let current = assembly_phase(&serde_json::json!({"steps":[a,b]}));
+        let mut updated = serde_json::json!({"steps":[b,a]});
+        updated["steps"][1]["tokens"] = 123.into();
+        assert_eq!(current, assembly_phase(&updated));
+        updated["steps"][1]["task_id"] = "replacement".into();
+        assert_ne!(current, assembly_phase(&updated));
+        updated["steps"][1]["task_id"] = "a".into();
+        updated["steps"][1]["status"] = "succeeded".into();
+        assert_ne!(current, assembly_phase(&updated));
     }
 
     #[test]
