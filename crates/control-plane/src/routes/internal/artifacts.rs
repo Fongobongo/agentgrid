@@ -99,7 +99,9 @@ pub async fn get_artifact_node(
             tracing::error!("read_artifact (node) failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    if !allowed {
+    if !allowed && !(name == "changes.patch" && state.store
+        .can_read_resume_patch(&auth.node_id, &task_id)
+        .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?) {
         return Err(StatusCode::NOT_FOUND);
     }
     crate::ha::artifacts::ensure_local(&state, &task_id, &name).await;

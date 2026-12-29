@@ -1023,7 +1023,7 @@ impl Store {
             let now_unix = chrono::Utc::now().timestamp();
             for step in &mut steps {
                 if step.status != WorkflowStepStatus::Running
-                    || step.role != WorkflowRole::Worker
+                    || !(step.role == WorkflowRole::Worker || (run.assembly && step.role == WorkflowRole::Integrator))
                     || step.monitor_task_id.is_some()
                     || step.triage_task_id.is_some()
                 {
@@ -1063,7 +1063,7 @@ impl Store {
                     let kind: String = event.try_get("type")?;
                     let at: String = event.try_get("created_at")?;
                     let idle = now_unix - iso_to_unix(&at).unwrap_or(now_unix);
-                    if kind == "result" || idle < run.monitor_interval_secs as i64 {
+                    if (kind == "result" && step.role == WorkflowRole::Worker) || idle < run.monitor_interval_secs as i64 {
                         continue;
                     }
                     // Summarize tool history without passing the worker's raw
@@ -1544,7 +1544,9 @@ impl Store {
                                     } else {
                                         false
                                     };
-                                    if billing || crate::store::attempts::input_failure(&failure) {
+                                    let timed_out = run.assembly && matches!(step.role, WorkflowRole::Worker | WorkflowRole::Integrator)
+                                        && matches!(failure.as_str(), "timeout" | "agent_timeout");
+                                    if billing || timed_out || crate::store::attempts::input_failure(&failure) {
                                         self.set_step_status(&step.id, WorkflowStepStatus::Blocked).await?;
                                         self.set_role_run_status_by_step(&step.id, WorkflowStepStatus::Blocked).await?;
                                     } else if retryable && attempts < max {
@@ -1981,7 +1983,7 @@ impl Store {
                             parent_acp_session_id,
                             role_id,
                             max_attempts: 1 + worker_retries(&run, step),
-                            timeout_secs: if run.assembly && step.role == WorkflowRole::Worker {
+                            timeout_secs: if run.assembly && matches!(step.role, WorkflowRole::Worker | WorkflowRole::Integrator) {
                                 self.limits.assembly_worker_timeout_secs
                             } else {
                                 None

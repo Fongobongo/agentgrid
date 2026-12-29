@@ -77,13 +77,20 @@ in the queue. A failed or inconclusive check leaves the worker running.
 
 Set `AGENTGRID_ASSEMBLY_WORKER_TIMEOUT_SECS` in the Compose environment
 and recreate the control plane to change the policy. With the default `0`,
-monitored workers have no fixed deadline and new monitored assemblies omit
-the automatic four-hour ceiling. Unmonitored workers retain the ordinary
-task timeout. A positive value (60–86400 seconds) sets a fixed worker deadline
+monitored workers and integrators have no fixed deadline and new monitored assemblies omit
+the automatic four-hour ceiling. Unmonitored workers and integrators retain the ordinary
+task timeout. A positive value (60–86400 seconds) sets a fixed deadline for both roles
 and restores the standard automatic assembly budget. Explicit run budgets,
 manual cancellation, validation timeouts and resource limits still apply.
 Upgrade the node alongside the control plane. Older nodes use the finite
 compatibility timeout carried by each assignment.
+
+After a worker or integrator timeout, assembly recovery can continue once
+on the same route. A saved commit with a nonempty cumulative patch becomes
+the starting tree for the retry. It grants no review or publication approval.
+Another timeout permits only a verified free alternate route, once per step.
+Integrators without a configured fallback chain can use the front chain.
+If no eligible route remains, recovery pauses for operator review.
 
 During an assembly the gateway sends a short progress report every 30 minutes.
 Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate

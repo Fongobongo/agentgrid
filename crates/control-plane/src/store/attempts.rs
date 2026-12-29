@@ -429,6 +429,12 @@ impl Store {
                     .fetch_one(&mut *tx)
                     .await?;
             if max_attempts > 1 && attempt_count < max_attempts
+                && !(matches!(req.error_code.as_deref(), Some("timeout" | "agent_timeout"))
+                    && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM role_runs r JOIN workflow_steps s ON s.id=r.step_run_id
+                         JOIN workflow_runs w ON w.id=s.run_id WHERE r.task_id=? AND w.assembly=1
+                         AND s.role IN ('worker','integrator'))",
+                    ).bind(&task_id).fetch_one(&mut *tx).await?)
                 && !(req.error_code.as_deref().unwrap_or("agent_failed") == "agent_failed"
                     && Self::assembly_payment_required(&task_id, &mut tx).await?)
             {

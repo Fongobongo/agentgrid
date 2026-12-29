@@ -2661,3 +2661,106 @@ async fn operator_recovery_preserves_findings_and_requires_progress_across_round
         s.tick_workflow_run(&run.id).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn timeout_resume_carries_unverified_snapshot_and_bounds_recovery() {
+    let mut s = temp_store().await;
+    std::sync::Arc::make_mut(&mut s.limits).assembly_worker_timeout_secs = None;
+    let tpl = s.create_workflow_template("timeout", &[
+        step("fix-one", &[], WorkflowRole::Integrator),
+        step("later", &["fix-one"], WorkflowRole::Worker),
+    ], &None).await.unwrap();
+    let run = s.create_workflow_run(&tpl.id, None, None, None).await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='mock',monitor_interval_secs=90 WHERE id=?")
+        .bind(&run.id).execute(&s.pool).await.unwrap();
+    s.register_or_touch_node(&agentgrid_common::PollRequest {
+        node_id: "node".into(), name: "node".into(), adapters: vec!["mock".into()],
+        repositories: vec!["*".into()], max_concurrency: 4, protocol_version: None,
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let mut a = s.try_assign("node").await.unwrap().unwrap();
+    let mut previous: Option<String> = None;
+    for (round, sha) in ["a".repeat(40), "b".repeat(40)].into_iter().enumerate() {
+        assert!(a.monitor_managed);
+        s.ack_attempt(&a.attempt_id).await.unwrap();
+        if round == 0 {
+            sqlx::query("UPDATE workflow_steps SET started_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-2 hours') WHERE run_id=?")
+                .bind(&run.id).execute(&s.pool).await.unwrap();
+            s.ingest_events(&a.attempt_id, &IngestEventsRequest {
+                events: vec![IncomingEvent {
+                    sequence: 1, r#type: agentgrid_common::EventType::Result,
+                    payload: serde_json::json!({"text":"still working"}),
+                }],
+            }).await.unwrap();
+            assert!(s.tick_workflow_run(&run.id).await.unwrap().is_empty());
+            sqlx::query("UPDATE task_events SET created_at=strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes') WHERE attempt_id=?")
+                .bind(&a.attempt_id).execute(&s.pool).await.unwrap();
+            assert_eq!(s.tick_workflow_run(&run.id).await.unwrap().len(), 1);
+        }
+        s.save_artifact_bytes(&a.attempt_id, "changes.patch", b"unfinished", None, None).await.unwrap();
+        s.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
+            exit_code: 1, error_code: Some("timeout".into()), commit_sha: Some(sha.clone()),
+            ..Default::default()
+        }).await.unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        if let Some(old) = previous.take() {
+            assert!(!s.can_read_resume_patch("node", &old).await.unwrap());
+        }
+        let opts = s.operator_recovery(&run.id, &a.task_id, "options", "", 45).await.unwrap();
+        assert_eq!(opts["checkpoint"], true);
+        if round == 0 {
+            assert_eq!(opts["automatic"], serde_json::json!(["retry"]));
+            s.operator_recovery(&run.id, &a.task_id, "auto-retry", "", 45).await.unwrap();
+            s.tick_workflow_run(&run.id).await.unwrap();
+        } else {
+            assert_eq!(opts["automatic"], serde_json::json!([]));
+            for action in ["auto-fix", "auto-retry"] {
+                assert!(s.operator_recovery(&run.id, &a.task_id, action, "", 45).await.is_err());
+            }
+            let alt = super::super::fallback_tests::catalog(&s, "backup").await;
+            s.set_role_fallbacks("front", &[alt]).await.unwrap();
+            s.operator_recovery(&run.id, &a.task_id, "auto-switch", "test/backup", 45).await.unwrap();
+        }
+        let next = s.try_assign("node").await.unwrap().unwrap();
+        assert_eq!(next.upstream_commits, vec![sha.clone()]);
+        assert_eq!(next.upstream_task_ids, vec![a.task_id.clone()]);
+        assert!(next.prompt.contains(&sha));
+        assert!(s.can_read_resume_patch("node", &a.task_id).await.unwrap());
+        assert!(!s.can_read_resume_patch("other", &a.task_id).await.unwrap());
+        let replay = s.unacked_assignments("node").await.unwrap().pop().unwrap();
+        assert!(replay.monitor_managed);
+        assert_eq!(replay.upstream_commits, next.upstream_commits);
+        previous = Some(a.task_id);
+        a = next;
+    }
+}
+
+#[tokio::test]
+async fn timeout_resume_worker_skips_blind_retries_without_a_patch() {
+    let mut s = temp_store().await;
+    std::sync::Arc::make_mut(&mut s.limits).assembly_worker_timeout_secs = Some(7200);
+    let tpl = s.create_workflow_template("timeout", &[
+        step("work", &[], WorkflowRole::Worker),
+    ], &None).await.unwrap();
+    let run = s.create_workflow_run(&tpl.id, None, None, None).await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='mock',watchdog_after=5,monitor_interval_secs=90 WHERE id=?")
+        .bind(&run.id).execute(&s.pool).await.unwrap();
+    s.register_or_touch_node(&agentgrid_common::PollRequest {
+        node_id: "node".into(), name: "node".into(), adapters: vec!["mock".into()],
+        repositories: vec!["*".into()], max_concurrency: 4, protocol_version: None,
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let a = s.try_assign("node").await.unwrap().unwrap();
+    assert!(!a.monitor_managed);
+    assert_eq!(a.timeout_secs, 7200);
+    assert_eq!(s.show_task(&a.task_id).await.unwrap().unwrap().max_attempts, 6);
+    s.ack_attempt(&a.attempt_id).await.unwrap();
+    s.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
+        exit_code: 1, error_code: Some("agent_timeout".into()), ..Default::default()
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    assert!(s.try_assign("node").await.unwrap().is_none());
+    let opts = s.operator_recovery(&run.id, &a.task_id, "options", "", 45).await.unwrap();
+    assert_eq!(opts["checkpoint"], false);
+    assert_eq!(opts["automatic"], serde_json::json!(["retry"]));
+}

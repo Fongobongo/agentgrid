@@ -228,6 +228,7 @@ impl ControlPlane {
             {
                 return false
             }
+            None if opts["timeout_resume"] == true => "retry".to_owned(),
             None if opts["repair"] == true => "fix".to_owned(),
             None => self.consult(p, s, false, None).await.unwrap_or_default(),
         };
@@ -266,6 +267,11 @@ impl ControlPlane {
                 "Correcting the failure and rerunning the original checks.",
             ),
             _ => ("", "Retrying the affected step with its original checks."),
+        };
+        let notice = match (opts["timeout_resume"] == true && opts["checkpoint"] == true, action) {
+            (true, "switch") => "Switching to a verified free fallback to continue from the saved patch and rerun checks.",
+            (true, "retry") => "Continuing from the saved patch and rerunning the original checks.",
+            _ => notice,
         };
         let outcome = self.decision(&t, &format!("auto-{action}"), guidance).await;
         let Some(resumed) = outcome.ok().filter(|r| r["resumed"] == true) else {

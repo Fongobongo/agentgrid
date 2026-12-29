@@ -149,7 +149,7 @@ impl Store {
                 assignment.adapter_env_overrides.insert(key.into(), jobs.clone());
             }
         }
-        if assignment.workflow_role.as_deref() == Some("worker")
+        if matches!(assignment.workflow_role.as_deref(), Some("worker" | "integrator"))
             && self.limits.assembly_worker_timeout_secs.is_none()
         {
             assignment.monitor_managed = sqlx::query_scalar(

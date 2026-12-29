@@ -576,7 +576,7 @@ impl Store {
         };
 
         // 2. step_run_id -> workflow_steps row (depends_on JSON + role).
-        let step_row = sqlx::query("SELECT depends_on, role FROM workflow_steps WHERE id = ?")
+        let step_row = sqlx::query("SELECT depends_on, role, resume_attempt_id FROM workflow_steps WHERE id = ?")
             .bind(&step_run_id)
             .fetch_optional(&self.pool)
             .await?;
@@ -592,6 +592,17 @@ impl Store {
             // *prompt* handoff, not its worktree. Cherry-picking that upstream
             // commit would try to merge a no-op base commit and fail.
             return Ok(Vec::new());
+        }
+        // A timeout snapshot already contains the merged prerequisites. Reapplying
+        // their patches on a different node can conflict with the unfinished edits.
+        if let Some(attempt) = step_row.try_get::<Option<String>, _>("resume_attempt_id")? {
+            let snapshot = sqlx::query_as::<_, (String, String)>(
+                "SELECT commit_sha, task_id FROM attempts WHERE id=? AND status='failed'",
+            )
+            .bind(attempt)
+            .fetch_one(&self.pool)
+            .await?;
+            return Ok(vec![snapshot]);
         }
         let deps_json: String = step_row
             .try_get::<String, _>("depends_on")
@@ -638,6 +649,25 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    pub async fn can_read_resume_patch(&self, node: &str, producer: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM attempts src
+             JOIN workflow_steps s ON s.resume_attempt_id=src.id
+             JOIN role_runs r ON r.step_run_id=s.id
+             JOIN attempts dst ON dst.task_id=r.task_id
+             WHERE src.task_id=? AND src.status='failed' AND s.status='running'
+             AND NOT EXISTS(SELECT 1 FROM attempts newer
+                 WHERE newer.task_id=src.task_id AND newer.number>src.number)
+             AND dst.node_id=? AND dst.status IN ('assigned','running','validating')
+             AND NOT EXISTS(SELECT 1 FROM attempts newer
+                 WHERE newer.task_id=dst.task_id AND newer.number>dst.number))",
+        )
+        .bind(producer)
+        .bind(node)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     /// Authorize a node to read an upstream producer task's artifact
