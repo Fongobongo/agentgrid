@@ -92,6 +92,13 @@ Another timeout permits only a verified free alternate route, once per step.
 Integrators without a configured fallback chain can use the front chain.
 If no eligible route remains, recovery pauses for operator review.
 
+When OMP explicitly reports repeated output exhaustion (`omp_output_limit`),
+the control plane skips same-model retries. It permits one switch to a
+verified free route. Workers, integrators and collectors can inherit the
+front chain only if their role has no configured chain. An explicitly empty
+chain disables inheritance. Workers and integrators retain their saved
+snapshot without spending a timeout retry.
+
 During an assembly the gateway sends a short progress report every 30 minutes.
 Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate
 agent instructions and plans remain available in the control plane.

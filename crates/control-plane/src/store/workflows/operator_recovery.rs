@@ -1,6 +1,7 @@
 //! Operator decisions are fenced by the failed task id. A delayed or
 //! duplicated Telegram callback cannot authorize another attempt.
 use super::*;
+use crate::store::attempts::RouteFailure;
 use anyhow::ensure;
 use serde_json::{json, Value};
 
@@ -115,14 +116,20 @@ impl Store {
             .try_get::<Option<String>, _>("fallback_role")?
             .unwrap_or_default();
         let adapter: String = row.try_get("adapter")?;
-        let payment_required = eligible
-            && code == "agent_failed"
-            && Self::assembly_payment_required(task, &mut tx).await?;
+        let route_failure = if eligible && code == "agent_failed" {
+            Self::assembly_route_failure(task, &mut tx).await?
+        } else {
+            None
+        };
+        let payment_required = route_failure == Some(RouteFailure::PaymentRequired);
+        let output_limit = route_failure == Some(RouteFailure::OutputLimit);
+        let switch_only = route_failure.is_some();
         let timed_out = matches!(code.as_str(), "timeout" | "agent_timeout")
             && matches!(role.as_str(), "worker" | "integrator");
         let repeated = timed_out && row.try_get::<i64, _>("timeout_resumes")? > 0;
         // Only a complete, nonempty artifact from this exact attempt is portable.
-        let checkpoint = if timed_out {
+        let resume_work = timed_out || (output_limit && matches!(role.as_str(), "worker" | "integrator"));
+        let checkpoint = if resume_work {
             sqlx::query_as::<_, (String, String, i64, i64)>(
                 "SELECT a.id,a.commit_sha,f.size_bytes,
                  (SELECT count(*) FROM task_events e WHERE e.attempt_id=a.id AND e.type='tool')
@@ -136,7 +143,9 @@ impl Store {
             None
         };
         // An explicitly empty role chain opts out of inheritance.
-        let chain = if ((payment_required && role == "collector") || (repeated && role == "integrator"))
+        let chain = if ((payment_required && role == "collector")
+            || (repeated && role == "integrator")
+            || (output_limit && matches!(role.as_str(), "worker" | "integrator" | "collector")))
             && chain == role
             && !sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM role_model_fallbacks WHERE role=?)",
@@ -151,7 +160,7 @@ impl Store {
         let next =
             if eligible && !rejected && !chain.is_empty() && matches!(action, "options" | "switch")
             {
-                self.next_eligible_fallback(chain, current.as_deref(), &adapter, payment_required || timed_out)
+                self.next_eligible_fallback(chain, current.as_deref(), &adapter, switch_only || timed_out)
                     .await?
             } else {
                 None
@@ -192,7 +201,7 @@ impl Store {
                 // the same model, even if a new commit has a different hash.
                 allowed.retain(|a| *a == if repeated { "switch" } else { "retry" });
             }
-            if payment_required {
+            if switch_only {
                 allowed.retain(|a| *a == "switch");
             }
             // Review rounds are fenced separately from generic retries.
@@ -207,7 +216,7 @@ impl Store {
         }
         if action == "options" {
             return Ok(
-                json!({"eligible":eligible && !matches!(review.stop, Some("budget" | "missing_report")),"series":ordered,"repair":rejected, "automatic":allowed,"payment_required":payment_required,
+                json!({"eligible":eligible && !matches!(review.stop, Some("budget" | "missing_report")),"series":ordered,"repair":rejected, "automatic":allowed,"payment_required":payment_required,"output_limit":output_limit,
                 "timeout_resume":timed_out,"checkpoint":checkpoint.is_some() || row.try_get::<Option<String>, _>("resume_attempt_id")?.is_some(),
                 "report":review.report,"previous_report":review.previous,
                 "review_round":review.rounds+1,"review_stop":review.stop,
@@ -308,10 +317,10 @@ impl Store {
             None => guidance.trim(),
         };
         let mut note = format!("\nRecovery for failed task {task}. Preserve all requirements and checks. Do not publish manually.\n{guidance}");
-        if timed_out {
-            sqlx::query("UPDATE workflow_steps SET timeout_resumes=timeout_resumes+1,
+        if resume_work {
+            sqlx::query("UPDATE workflow_steps SET timeout_resumes=timeout_resumes+?,
                 resume_attempt_id=coalesce(?,resume_attempt_id) WHERE id=?")
-                .bind(checkpoint.as_ref().map(|c| &c.0)).bind(&id).execute(&mut *tx).await?;
+                .bind(timed_out).bind(checkpoint.as_ref().map(|c| &c.0)).bind(&id).execute(&mut *tx).await?;
             if let Some((_, sha, bytes, events)) = checkpoint {
                 note.push_str(&format!("\nUnverified cumulative snapshot {sha} ({bytes} patch bytes, {events} tool events) is already applied. Inspect git diff against the original base and identify remaining work."));
             }
@@ -370,7 +379,7 @@ impl Store {
               SELECT ?,repository,prompt||?,adapter,role_id,fallback_role,requested_node_id,base_commit,network_mode,'queued',?,
               timeout_secs,validation_command,security_profile,opencode_override,adapter_env_overrides,
               CASE WHEN ? THEN 1 ELSE max_attempts END,max_tokens,max_cost_cents,retry_on_node_loss
-              FROM tasks WHERE id=?").bind(&new).bind(&note).bind(now_iso()).bind(payment_required).bind(task).execute(&mut *tx).await?;
+              FROM tasks WHERE id=?").bind(&new).bind(&note).bind(now_iso()).bind(switch_only).bind(task).execute(&mut *tx).await?;
             ensure!(
                 self.rotate_to_model(&new, &mut tx, next).await?.is_some(),
                 "no healthy alternative"

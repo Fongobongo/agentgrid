@@ -54,7 +54,7 @@ pub(super) fn brief(s: &Value) -> String {
         return reason;
     }
     if diagnostic["reason"] == "omp_output_limit" {
-        return "The model repeatedly hit the output limit without producing text or calling a tool.".into();
+        return "The model repeatedly hit the output limit on its last turn.".into();
     }
     let reason = match diagnostic["http"].as_u64() {
         Some(401) => "Provider authentication failed (HTTP 401).",

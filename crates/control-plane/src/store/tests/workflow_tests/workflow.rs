@@ -2523,9 +2523,19 @@ async fn assembly_verifier_gets_a_qualified_route_and_its_own_scheduling_lane() 
 
 #[tokio::test]
 async fn operator_recovery_collector_payment_requires_a_verified_free_route() {
+    check_route_failure(WorkflowRole::Collector, "collector", false).await;
+}
+
+#[tokio::test]
+async fn operator_recovery_output_limit_switches_once_with_checkpoint() {
+    check_route_failure(WorkflowRole::Integrator, "integrator", true).await;
+}
+
+async fn check_route_failure(role: WorkflowRole, lane: &str, output_limit: bool) {
     use super::super::fallback_tests::catalog;
     let s = temp_store().await;
-    let mut collect = step("collect", &[], WorkflowRole::Collector);
+    let mut collect = step("route", &[], role);
+    collect.adapter = Some("omp".into());
     collect.retryable = Some(true);
     collect.max_attempts = Some(2);
     let tpl = s.create_workflow_template("billing", &[collect], &None).await.unwrap();
@@ -2546,11 +2556,15 @@ async fn operator_recovery_collector_payment_requires_a_verified_free_route() {
         events: vec![IncomingEvent {
             sequence: 1,
             r#type: agentgrid_common::EventType::Error,
-            payload: serde_json::json!({"text":r#"402 {"error":{"message":"No active plan"}}"#}),
+            payload: if output_limit { serde_json::json!({"kind":"omp_output_limit"}) } else { serde_json::json!({"text":r#"402 {"error":{"message":"No active plan"}}"#}) },
         }],
     }).await.unwrap();
+    if output_limit {
+        s.save_artifact_bytes(&a.attempt_id, "changes.patch", b"unfinished", None, None).await.unwrap();
+    }
     s.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
-        exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
+        exit_code: 1, error_code: Some("agent_failed".into()),
+        commit_sha: output_limit.then(|| "a".repeat(40)), ..Default::default()
     }).await.unwrap();
     s.tick_workflow_run(&run.id).await.unwrap();
 
@@ -2564,13 +2578,14 @@ async fn operator_recovery_collector_payment_requires_a_verified_free_route() {
         .bind(unhealthy).execute(&s.pool).await.unwrap();
     let options = || s.operator_recovery(&run.id, &a.task_id, "options", "", 45);
     for ids in [vec![paid], vec![]] {
-        s.set_role_fallbacks("collector", &ids).await.unwrap();
+        s.set_role_fallbacks(lane, &ids).await.unwrap();
         let info = options().await.unwrap();
-        assert_eq!(info["payment_required"], true);
+        assert_eq!(info["payment_required"], !output_limit);
+        assert_eq!(info["output_limit"], output_limit);
         assert!(info["alternative"].is_null());
         assert_eq!(info["automatic"], serde_json::json!([]));
     }
-    s.clear_role_fallbacks("collector").await.unwrap();
+    s.clear_role_fallbacks(lane).await.unwrap();
     let info = options().await.unwrap();
     assert_eq!(info["automatic"], serde_json::json!(["switch"]));
     assert_eq!(info["alternative"], "test/free");
@@ -2579,17 +2594,36 @@ async fn operator_recovery_collector_payment_requires_a_verified_free_route() {
     }
     s.operator_recovery(&run.id, &a.task_id, "auto-switch", "test/free", 45).await.unwrap();
     let next = s.try_assign("node").await.unwrap().unwrap();
-    assert_eq!(next.workflow_role.as_deref(), Some("collector"));
+    assert_eq!(next.workflow_role.as_deref(), Some(lane));
+    if output_limit {
+        assert_eq!(next.upstream_task_ids, vec![a.task_id.clone()]);
+        assert_eq!(next.upstream_commits, vec!["a".repeat(40)]);
+        let count: i64 = sqlx::query_scalar("SELECT timeout_resumes FROM workflow_steps WHERE run_id=?")
+            .bind(&run.id).fetch_one(&s.pool).await.unwrap();
+        assert_eq!(count, 0);
+    }
     assert_eq!(next.adapter_env_overrides["MODEL"], "test/free");
     assert!(!next.github_push);
     assert_eq!(s.show_task(&next.task_id).await.unwrap().unwrap().max_attempts, 1);
     s.ack_attempt(&next.attempt_id).await.unwrap();
+    if output_limit {
+        s.ingest_events(&next.attempt_id, &IngestEventsRequest {
+            events: vec![IncomingEvent {
+                sequence: 1, r#type: agentgrid_common::EventType::Error,
+                payload: serde_json::json!({"kind":"omp_output_limit"}),
+            }],
+        }).await.unwrap();
+    }
     s.complete_attempt(&next.attempt_id, &CompleteAttemptRequest {
         exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
     }).await.unwrap();
     s.tick_workflow_run(&run.id).await.unwrap();
     let remaining = s.operator_recovery(&run.id, &next.task_id, "options", "", 45).await.unwrap();
     assert_eq!(remaining["payment_required"], false);
+    if output_limit {
+        assert_eq!(remaining["output_limit"], true);
+        assert_eq!(remaining["automatic"], serde_json::json!([]));
+    }
 }
 
 #[tokio::test]

@@ -1536,17 +1536,17 @@ impl Store {
                                     let rejected = run.assembly && step.role == WorkflowRole::Verifier
                                         && failure == "verification_rejected";
                                     let retryable = !rejected && step.retryable.unwrap_or(false);
-                                    // Leave billing failures to the free-only recovery policy
+                                    // Leave route failures to the free-only recovery policy
                                     // before step retries or watchdog triage can rerun the model.
-                                    let billing = if run.assembly && failure == "agent_failed" {
+                                    let route_failure = if run.assembly && failure == "agent_failed" {
                                         let mut conn = self.pool.acquire().await?;
-                                        Self::assembly_payment_required(&task_id, &mut conn).await?
+                                        Self::assembly_route_failure(&task_id, &mut conn).await?.is_some()
                                     } else {
                                         false
                                     };
                                     let timed_out = run.assembly && matches!(step.role, WorkflowRole::Worker | WorkflowRole::Integrator)
                                         && matches!(failure.as_str(), "timeout" | "agent_timeout");
-                                    if billing || timed_out || crate::store::attempts::input_failure(&failure) {
+                                    if route_failure || timed_out || crate::store::attempts::input_failure(&failure) {
                                         self.set_step_status(&step.id, WorkflowStepStatus::Blocked).await?;
                                         self.set_role_run_status_by_step(&step.id, WorkflowStepStatus::Blocked).await?;
                                     } else if retryable && attempts < max {

@@ -93,6 +93,9 @@ fn advice(s: &Value) -> (&'static str, &'static str) {
         Some(500..=599)=>return ("retry","Retry the affected step after the provider recovers."),
         _=>{}
     }
+    if s["diagnostic"]["reason"] == "omp_output_limit" {
+        return ("switch", "Use a verified free fallback to continue this step. Preserve completed changes and rerun the original checks.");
+    }
     match s["error_code"].as_str().unwrap_or("").split(':').next().unwrap_or("") {
         "merge_conflict"=>("fix","Reconcile both versions of the conflicting files, preserve each independent change and check the affected tests."),
         "upstream_missing"|"upstream_apply_failed"=>("pause","Restore the missing upstream commit or patch on the node before retrying."),
@@ -228,6 +231,7 @@ impl ControlPlane {
             {
                 return false
             }
+            None if opts["output_limit"] == true => "switch".to_owned(),
             None if opts["timeout_resume"] == true => "retry".to_owned(),
             None if opts["repair"] == true => "fix".to_owned(),
             None => self.consult(p, s, false, None).await.unwrap_or_default(),
@@ -268,7 +272,7 @@ impl ControlPlane {
             ),
             _ => ("", "Retrying the affected step with its original checks."),
         };
-        let notice = match (opts["timeout_resume"] == true && opts["checkpoint"] == true, action) {
+        let notice = match ((opts["timeout_resume"] == true || opts["output_limit"] == true) && opts["checkpoint"] == true, action) {
             (true, "switch") => "Switching to a verified free fallback to continue from the saved patch and rerun checks.",
             (true, "retry") => "Continuing from the saved patch and rerunning the original checks.",
             _ => notice,
@@ -789,6 +793,7 @@ mod tests {
             advice(&json!({"error_code":"merge_conflict:12345678:file"})).0,
             "fix"
         );
+        assert_eq!(advice(&json!({"error_code":"agent_failed","diagnostic":{"reason":"omp_output_limit"}})).0, "switch");
         assert_eq!(advice(&json!({"error_code":"timeout"})).0, "plan");
         let mut ctl = ControlPlane::new(
             std::sync::Arc::new(reqwest::Client::new()),

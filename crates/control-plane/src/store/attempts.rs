@@ -18,15 +18,21 @@ pub(super) fn input_failure(code: &str) -> bool {
         Some("merge_conflict" | "upstream_missing" | "upstream_apply_failed"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RouteFailure {
+    PaymentRequired,
+    OutputLimit,
+}
+
 impl Store {
-    /// Billing failures in assemblies go through the free-only recovery policy.
+    /// These terminal route failures require a verified free fallback.
     /// Ignore earlier attempts, normal tool output and successful results.
-    pub(super) async fn assembly_payment_required(
+    pub(super) async fn assembly_route_failure(
         task: &str,
         tx: &mut sqlx::SqliteConnection,
-    ) -> Result<bool> {
-        let events = sqlx::query_scalar::<_, String>(
-            "SELECT payload FROM task_events WHERE attempt_id=(
+    ) -> Result<Option<RouteFailure>> {
+        let events = sqlx::query_as::<_, (String, String)>(
+            "SELECT type,payload FROM task_events WHERE attempt_id=(
                 SELECT a.id FROM attempts a JOIN role_runs r ON r.task_id=a.task_id
                 JOIN workflow_steps s ON s.id=r.step_run_id JOIN workflow_runs w ON w.id=s.run_id
                 WHERE a.task_id=? AND w.assembly=1 ORDER BY a.number DESC LIMIT 1
@@ -37,8 +43,16 @@ impl Store {
         .bind(task)
         .fetch_all(tx)
         .await?;
-        Ok(events.iter().filter_map(|raw| serde_json::from_str(raw).ok())
-            .any(|payload| agentgrid_common::workflow::provider_payment_required(&payload)))
+        for (kind, raw) in events {
+            let Ok(payload) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+            if kind == "error" && payload["kind"] == "omp_output_limit" {
+                return Ok(Some(RouteFailure::OutputLimit));
+            }
+            if agentgrid_common::workflow::provider_payment_required(&payload) {
+                return Ok(Some(RouteFailure::PaymentRequired));
+            }
+        }
+        Ok(None)
     }
 
     pub async fn complete_attempt(
@@ -436,7 +450,7 @@ impl Store {
                          AND s.role IN ('worker','integrator'))",
                     ).bind(&task_id).fetch_one(&mut *tx).await?)
                 && !(req.error_code.as_deref().unwrap_or("agent_failed") == "agent_failed"
-                    && Self::assembly_payment_required(&task_id, &mut tx).await?)
+                    && Self::assembly_route_failure(&task_id, &mut tx).await?.is_some())
             {
                 auto_retry_prompt = row.try_get("prompt").ok();
             }
