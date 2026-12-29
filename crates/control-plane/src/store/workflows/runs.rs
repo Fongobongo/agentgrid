@@ -1859,7 +1859,7 @@ impl Store {
                             .messages_for_step(run_id, &step.step_id)
                             .await
                             .unwrap_or_default();
-                        let mut prompt = if msgs.is_empty() {
+                        let mut prompt = if msgs.is_empty() || (step.id.starts_with("wfe-") && step.role == WorkflowRole::Integrator) {
                             step.prompt.clone()
                         } else {
                             agentgrid_common::render_handoff_block(&step.prompt, &msgs)

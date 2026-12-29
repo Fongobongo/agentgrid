@@ -152,6 +152,10 @@ impl Review {
             offsets.len() == starts.len(),
             "repair boundary outside report"
         );
+        for i in 1..offsets.len() {
+            let from = offsets[i - 1];
+            offsets[i] = from + attached_boundary(&self.report[from..offsets[i]]);
+        }
         offsets.push(offset);
         let groups: Vec<_> = offsets
             .windows(2)
@@ -165,9 +169,53 @@ impl Review {
     }
 }
 
+// Architects occasionally put the next heading or list introduction at the
+// end of the preceding group. Move the boundary, never rewrite the evidence.
+pub(super) fn attached_boundary(left: &str) -> usize {
+    let mut end = left.len();
+    let mut boundary = end;
+    for line in left.split_inclusive('\n').rev() {
+        end -= line.len();
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if text.trim_start_matches('#').starts_with(' ') && text.starts_with('#')
+            || (text.ends_with(':') && text.starts_with("- "))
+        {
+            boundary = end;
+        } else {
+            break;
+        }
+    }
+    if left[..boundary].trim().is_empty() {
+        left.len()
+    } else {
+        boundary
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn headings_travel_with_their_evidence() {
+        let r = Review {
+            report: "first\r\n### second\r\n\r\nbody\n- More defects:\n  - item".into(),
+            ..Default::default()
+        };
+        let groups = r.groups(r#"{"starts":[1,4,6]}"#, true).unwrap();
+        assert_eq!(groups.concat(), r.report);
+        assert_eq!(
+            groups,
+            [
+                "first\r\n",
+                "### second\r\n\r\nbody\n",
+                "- More defects:\n  - item"
+            ]
+        );
+    }
+
     #[test]
     fn boundaries_cover_every_line_and_cannot_supply_instructions() {
         let r = Review {

@@ -88,16 +88,18 @@ compatibility timeout carried by each assignment.
 After a worker or integrator timeout, assembly recovery can continue once
 on the same route. A saved commit with a nonempty cumulative patch becomes
 the starting tree for the retry. It grants no review or publication approval.
-Another timeout permits only a verified free alternate route, once per step.
+Further timeouts permit switching to unused verified free routes.
 Integrators without a configured fallback chain can use the front chain.
 If no eligible route remains, recovery pauses for operator review.
 
-When OMP explicitly reports repeated output exhaustion (`omp_output_limit`),
-the control plane skips same-model retries. It permits one switch to a
-verified free route. Workers, integrators and collectors can inherit the
-front chain only if their role has no configured chain. An explicitly empty
-chain disables inheritance. Workers and integrators retain their saved
-snapshot without spending a timeout retry.
+When an adapter reports output exhaustion on a failed worker or integrator
+task, KRIBot automatically requests a split. This works with a single model
+and requires no planning call. The first edit inherits the saved snapshot.
+Independent review sections become up to eight sequential edits. A single
+finding or a plain task gets one edit followed by a fresh context for tests
+and acceptance checks. The original step retains its downstream dependencies
+and review requirements. Generated edits cannot recursively split themselves.
+A dedicated conflict merge retains its own recovery policy.
 
 During an assembly the gateway sends a short progress report every 30 minutes.
 Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate
@@ -113,18 +115,20 @@ For a Telegram assembly or an ordered series, the gateway checks the failed
 step against the control plane's recovery policy. The architect can request
 a retry, a targeted correction or a switch to a verified free fallback.
 Recognized transport and configuration errors use the recorded diagnosis.
-An assembly agent failure with HTTP 402 skips ordinary retries. The only
-automatic recovery is one switch to an enabled, probe-verified free model
-on an unblocked route. If no `collector` chain exists, the collector uses
-the `front` chain for this decision only. An explicitly empty collector
-chain disables inheritance. Without a suitable alternative the bot reports
-the billing issue and keeps the assembly paused.
+Billing failures, throttling and recognized provider outages skip ordinary
+retries. If a smaller edit also exhausts its output, it can use the same
+fallback policy. Each switch rechecks the configured chain and selects an
+enabled, probe-verified free route that is currently unblocked. The control
+plane excludes routes already tried on this step, including after a restart.
+Workers, integrators and collectors without a configured chain can inherit
+the front chain. An explicitly empty chain disables inheritance. Exhausted
+routes or budgets leave the assembly paused.
 
 Other task retries still follow the project's configured model chain,
 including any paid models already in that chain.
 
 The control plane records each automatic action in the audit log in the
-same transaction as the restart. Ordinary recovery strategies can run once
+same transaction as the restart. Retries, corrections and splits can each run once
 per step, even after a gateway restart. A rejected review allows up to three
 correction rounds on the same step, including earlier recorded corrections.
 The bot sends a progress notice when it resumes work.

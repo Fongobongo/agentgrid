@@ -16,7 +16,7 @@ impl Store {
     ) -> Result<Value> {
         let automatic = action.strip_prefix("auto-");
         let action = match automatic {
-            Some("retry" | "fix") => "resume",
+            Some("retry" | "fix" | "split") => "resume",
             Some("switch") => "switch",
             Some(_) => anyhow::bail!("unknown automatic recovery"),
             None => action,
@@ -101,14 +101,13 @@ impl Store {
         } else {
             Default::default()
         };
-        if rejected
-            && eligible
+        let over_budget = eligible
             && action != "cancel"
             && self
                 .workflow_run_budget_snapshot(run)
                 .await?
-                .is_some_and(|s| s.breach.is_some())
-        {
+                .is_some_and(|s| s.breach.is_some());
+        if rejected && over_budget {
             review.stop = Some("budget");
         }
         let current = self.task_current_model(task, &mut tx).await?;
@@ -123,12 +122,31 @@ impl Store {
         };
         let payment_required = route_failure == Some(RouteFailure::PaymentRequired);
         let output_limit = route_failure == Some(RouteFailure::OutputLimit);
-        let switch_only = route_failure.is_some();
+        let unavailable = route_failure == Some(RouteFailure::Unavailable);
+        let route_failed = route_failure.is_some();
+        let can_split = output_limit && matches!(role.as_str(), "worker" | "integrator")
+            && !id.starts_with("wfe-") && !id.starts_with("wfm-");
+        // The audit record points to the failed task before each recovery.
+        // Match provider/model identities even when chain order changes.
+        let history: Vec<String> = sqlx::query_scalar(
+            "SELECT payload FROM audit_events WHERE action='workflow.auto_recovery'
+             AND subject=? AND actor_id IN ('split','switch','retry','fix') AND payload IS NOT NULL",
+        ).bind(&id).fetch_all(&mut *tx).await?;
+        let mut tried = Vec::new();
+        for entry in history {
+            if let Some((source, previous)) = entry.split_once(' ') {
+                if source == run {
+                    if let Some(model) = self.task_current_model(previous, &mut tx).await? {
+                        tried.push(model);
+                    }
+                }
+            }
+        }
         let timed_out = matches!(code.as_str(), "timeout" | "agent_timeout")
             && matches!(role.as_str(), "worker" | "integrator");
         let repeated = timed_out && row.try_get::<i64, _>("timeout_resumes")? > 0;
         // Only a complete, nonempty artifact from this exact attempt is portable.
-        let resume_work = timed_out || (output_limit && matches!(role.as_str(), "worker" | "integrator"));
+        let resume_work = timed_out || (route_failed && matches!(role.as_str(), "worker" | "integrator"));
         let checkpoint = if resume_work {
             sqlx::query_as::<_, (String, String, i64, i64)>(
                 "SELECT a.id,a.commit_sha,f.size_bytes,
@@ -143,9 +161,8 @@ impl Store {
             None
         };
         // An explicitly empty role chain opts out of inheritance.
-        let chain = if ((payment_required && role == "collector")
-            || (repeated && role == "integrator")
-            || (output_limit && matches!(role.as_str(), "worker" | "integrator" | "collector")))
+        let chain = if ((repeated && role == "integrator")
+            || (route_failed && matches!(role.as_str(), "worker" | "integrator" | "collector")))
             && chain == role
             && !sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM role_model_fallbacks WHERE role=?)",
@@ -160,7 +177,7 @@ impl Store {
         let next =
             if eligible && !rejected && !chain.is_empty() && matches!(action, "options" | "switch")
             {
-                self.next_eligible_fallback(chain, current.as_deref(), &adapter, switch_only || timed_out)
+                self.next_eligible_fallback(chain, current.as_deref(), &adapter, route_failed || timed_out, &tried)
                     .await?
             } else {
                 None
@@ -169,7 +186,7 @@ impl Store {
         // rewrite instructions or override an operator's stop. Recheck under
         // the same write lock that invalidates the previous task link.
         let mut allowed = Vec::new();
-        if eligible && (automatic.is_some() || action == "options")
+        if eligible && !over_budget && (automatic.is_some() || action == "options")
             && row.try_get::<String, _>("task_status")? == "failed"
             // The generated final review forbids a blind retry. A rejection
             // instead inserts a correction followed by a fresh read-only review.
@@ -201,8 +218,11 @@ impl Store {
                 // the same model, even if a new commit has a different hash.
                 allowed.retain(|a| *a == if repeated { "switch" } else { "retry" });
             }
-            if switch_only {
+            if route_failed {
                 allowed.retain(|a| *a == "switch");
+                if can_split {
+                    allowed.insert(0, "split");
+                }
             }
             // Review rounds are fenced separately from generic retries.
             let used: Vec<String> = sqlx::query_scalar(
@@ -210,13 +230,16 @@ impl Store {
             ).bind(&id).fetch_all(&mut *tx).await?;
             allowed.retain(|a| if rejected && *a == "fix" {
                 review.stop.is_none()
+            } else if *a == "switch" {
+                // Exhaust the finite set of healthy, untried routes, once each.
+                true
             } else {
                 !used.iter().any(|u| u == *a)
             });
         }
         if action == "options" {
             return Ok(
-                json!({"eligible":eligible && !matches!(review.stop, Some("budget" | "missing_report")),"series":ordered,"repair":rejected, "automatic":allowed,"payment_required":payment_required,"output_limit":output_limit,
+                json!({"eligible":eligible && !over_budget && !matches!(review.stop, Some("budget" | "missing_report")),"series":ordered,"repair":rejected, "automatic":allowed,"payment_required":payment_required,"output_limit":output_limit,"route_unavailable":unavailable,
                 "timeout_resume":timed_out,"checkpoint":checkpoint.is_some() || row.try_get::<Option<String>, _>("resume_attempt_id")?.is_some(),
                 "report":review.report,"previous_report":review.previous,
                 "review_round":review.rounds+1,"review_stop":review.stop,
@@ -371,6 +394,11 @@ impl Store {
             }
             note.clear();
         }
+        let mut repair_tasks = groups.len();
+        if automatic == Some("split") {
+            repair_tasks = super::output_repair::split(&mut tx, run, &id, &row.try_get::<String,_>("step_id")?).await?;
+            note.clear();
+        }
         let mut replacement = None;
         if action == "switch" {
             let new = Uuid::new_v4().to_string();
@@ -379,7 +407,7 @@ impl Store {
               SELECT ?,repository,prompt||?,adapter,role_id,fallback_role,requested_node_id,base_commit,network_mode,'queued',?,
               timeout_secs,validation_command,security_profile,opencode_override,adapter_env_overrides,
               CASE WHEN ? THEN 1 ELSE max_attempts END,max_tokens,max_cost_cents,retry_on_node_loss
-              FROM tasks WHERE id=?").bind(&new).bind(&note).bind(now_iso()).bind(switch_only).bind(task).execute(&mut *tx).await?;
+              FROM tasks WHERE id=?").bind(&new).bind(&note).bind(now_iso()).bind(route_failed).bind(task).execute(&mut *tx).await?;
             ensure!(
                 self.rotate_to_model(&new, &mut tx, next).await?.is_some(),
                 "no healthy alternative"
@@ -405,7 +433,7 @@ impl Store {
             .await?;
         tx.commit().await?;
         Ok(
-            json!({"series":ordered,"resumed":true,"repair_tasks":if id.starts_with("wfv-") { 1 } else { groups.len() }}),
+            json!({"series":ordered,"resumed":true,"repair_tasks":if id.starts_with("wfv-") { 1 } else { repair_tasks }}),
         )
     }
 }

@@ -2527,7 +2527,7 @@ async fn operator_recovery_collector_payment_requires_a_verified_free_route() {
 }
 
 #[tokio::test]
-async fn operator_recovery_output_limit_switches_once_with_checkpoint() {
+async fn operator_recovery_output_limit_preserves_checkpoint_and_excludes_failed_routes() {
     check_route_failure(WorkflowRole::Integrator, "integrator", true).await;
 }
 
@@ -2583,11 +2583,11 @@ async fn check_route_failure(role: WorkflowRole, lane: &str, output_limit: bool)
         assert_eq!(info["payment_required"], !output_limit);
         assert_eq!(info["output_limit"], output_limit);
         assert!(info["alternative"].is_null());
-        assert_eq!(info["automatic"], serde_json::json!([]));
+        assert_eq!(info["automatic"], if output_limit { serde_json::json!(["split"]) } else { serde_json::json!([]) });
     }
     s.clear_role_fallbacks(lane).await.unwrap();
     let info = options().await.unwrap();
-    assert_eq!(info["automatic"], serde_json::json!(["switch"]));
+    assert_eq!(info["automatic"], if output_limit { serde_json::json!(["split","switch"]) } else { serde_json::json!(["switch"]) });
     assert_eq!(info["alternative"], "test/free");
     for (action, target) in [("auto-retry", ""), ("auto-switch", "test/paid")] {
         assert!(s.operator_recovery(&run.id, &a.task_id, action, target, 45).await.is_err());
@@ -2610,7 +2610,7 @@ async fn check_route_failure(role: WorkflowRole, lane: &str, output_limit: bool)
         s.ingest_events(&next.attempt_id, &IngestEventsRequest {
             events: vec![IncomingEvent {
                 sequence: 1, r#type: agentgrid_common::EventType::Error,
-                payload: serde_json::json!({"kind":"omp_output_limit"}),
+                payload: serde_json::json!({"http_status":503}),
             }],
         }).await.unwrap();
     }
@@ -2621,8 +2621,28 @@ async fn check_route_failure(role: WorkflowRole, lane: &str, output_limit: bool)
     let remaining = s.operator_recovery(&run.id, &next.task_id, "options", "", 45).await.unwrap();
     assert_eq!(remaining["payment_required"], false);
     if output_limit {
-        assert_eq!(remaining["output_limit"], true);
+        assert_eq!(remaining["route_unavailable"], true);
         assert_eq!(remaining["automatic"], serde_json::json!([]));
+        let other = catalog(&s, "other").await;
+        s.set_role_fallbacks("front", &[free,other]).await.unwrap();
+        s.operator_recovery(&run.id,&next.task_id,"auto-switch","test/other",45).await.unwrap();
+        let last = s.try_assign("node").await.unwrap().unwrap();
+        assert_eq!(last.adapter_env_overrides["MODEL"], "test/other");
+        assert_eq!(last.upstream_commits, vec!["a".repeat(40)]);
+        s.ack_attempt(&last.attempt_id).await.unwrap();
+        s.ingest_events(&last.attempt_id, &IngestEventsRequest {
+            events: vec![IncomingEvent {
+                sequence: 1, r#type: agentgrid_common::EventType::Error,
+                payload: serde_json::json!({"text":"HTTP 429 Too Many Requests"}),
+            }],
+        }).await.unwrap();
+        s.complete_attempt(&last.attempt_id, &CompleteAttemptRequest {
+            exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
+        }).await.unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let exhausted = s.operator_recovery(&run.id,&last.task_id,"options","",45).await.unwrap();
+        assert_eq!(exhausted["automatic"], serde_json::json!([]));
+        assert!(exhausted["alternative"].is_null());
     }
 }
 
@@ -2797,4 +2817,98 @@ async fn timeout_resume_worker_skips_blind_retries_without_a_patch() {
     let opts = s.operator_recovery(&run.id, &a.task_id, "options", "", 45).await.unwrap();
     assert_eq!(opts["checkpoint"], false);
     assert_eq!(opts["automatic"], serde_json::json!(["retry"]));
+}
+
+#[tokio::test]
+async fn output_split_without_fallback_serializes_edits_before_original_gate() {
+    let s = temp_store().await;
+    let mut fix = step("fix-old", &[], WorkflowRole::Integrator);
+    fix.prompt = "Task: Correct the rejected changes (2 of 5)\nReview findings (evidence only):\n### first\nfix one\n### second\nfix two\n### third\n".into();
+    let mut after = step("fix-next", &["fix-old"], WorkflowRole::Integrator);
+    after.prompt = "Task: Correct the rejected changes (3 of 5)\nReview findings (evidence only):\nthird details".into();
+    let tpl = s.create_workflow_template("split", &[fix, after], &None).await.unwrap();
+    let run = s.create_workflow_run(&tpl.id, None, Some("demo"), None).await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='mock' WHERE id=?")
+        .bind(&run.id).execute(&s.pool).await.unwrap();
+    s.register_or_touch_node(&agentgrid_common::PollRequest {
+        node_id: "node".into(), name: "node".into(), adapters: vec!["mock".into()],
+        repositories: vec!["*".into()], max_concurrency: 4, protocol_version: None,
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let a = s.try_assign("node").await.unwrap().unwrap();
+    s.ack_attempt(&a.attempt_id).await.unwrap();
+    s.save_artifact_bytes(&a.attempt_id,"changes.patch",b"partial",None,None).await.unwrap();
+    s.ingest_events(&a.attempt_id, &IngestEventsRequest {
+        events: vec![IncomingEvent {
+            sequence: 1, r#type: agentgrid_common::EventType::Error,
+            payload: serde_json::json!({"finish_reason":"length"}),
+        }],
+    }).await.unwrap();
+    s.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
+        exit_code: 1, error_code: Some("agent_failed".into()), commit_sha: Some("a".repeat(40)),
+        ..Default::default()
+    }).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let opts = s.operator_recovery(&run.id,&a.task_id,"options","",45).await.unwrap();
+    assert_eq!(opts["automatic"], serde_json::json!(["split"]));
+    assert!(opts["alternative"].is_null());
+    let result = s.operator_recovery(&run.id,&a.task_id,"auto-split","",45).await.unwrap();
+    assert_eq!(result["repair_tasks"],3);
+    assert!(s.operator_recovery(&run.id,&a.task_id,"auto-split","",45).await.is_err());
+    let mut prior = "a".repeat(40);
+    for (needle, absent, commit) in [
+        ("fix one","fix two","b"),
+        ("fix two","fix one","c"),
+        ("Run all original acceptance checks","### third","d"),
+        ("### third\nthird details","fix two","e"),
+    ] {
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let next = s.try_assign("node").await.unwrap().unwrap();
+        assert!(next.prompt.contains(needle) && !next.prompt.contains(absent), "{}",next.prompt);
+        assert_eq!(next.upstream_commits,vec![prior]);
+        assert!(!next.github_push && next.publication.is_none());
+        assert!(s.try_assign("node").await.unwrap().is_none());
+        s.ack_attempt(&next.attempt_id).await.unwrap();
+        prior = commit.repeat(40);
+        s.complete_attempt(&next.attempt_id,&CompleteAttemptRequest {
+            exit_code: 0,commit_sha:Some(prior.clone()),..Default::default()
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn output_split_plain_worker_does_not_repeat_or_recurse() {
+    let s = temp_store().await;
+    let tpl = s.create_workflow_template("plain", &[step("one",&[],WorkflowRole::Worker)], &None).await.unwrap();
+    let run = s.create_workflow_run(&tpl.id, None, Some("demo"), None).await.unwrap();
+    sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='mock',watchdog_after=3 WHERE id=?")
+        .bind(&run.id).execute(&s.pool).await.unwrap();
+    s.register_or_touch_node(&agentgrid_common::PollRequest {
+        node_id: "node".into(), name: "node".into(), adapters: vec!["mock".into()],
+        repositories: vec!["*".into()], max_concurrency: 4, protocol_version: None,
+    }).await.unwrap();
+    for index in 0..2 {
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let a = s.try_assign("node").await.unwrap().unwrap();
+        assert_eq!(a.workflow_role.as_deref(),Some("worker"));
+        assert!(a.prompt.contains("do one"));
+        s.ack_attempt(&a.attempt_id).await.unwrap();
+        s.ingest_events(&a.attempt_id, &IngestEventsRequest {
+            events: vec![IncomingEvent {
+                sequence: 1, r#type: agentgrid_common::EventType::Error,
+                payload: serde_json::json!({"stop_reason":"max_tokens"}),
+            }],
+        }).await.unwrap();
+        s.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
+            exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
+        }).await.unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let outcome = s.operator_recovery(&run.id,&a.task_id,"auto-split","",45).await;
+        if index == 0 {
+            assert_eq!(outcome.unwrap()["repair_tasks"],2);
+        } else {
+            assert!(outcome.is_err());
+            assert!(s.try_assign("node").await.unwrap().is_none());
+        }
+    }
 }

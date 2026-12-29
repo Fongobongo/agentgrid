@@ -78,3 +78,4 @@ mod series;
 mod steps;
 mod templates;
 mod review_repair;
+mod output_repair;

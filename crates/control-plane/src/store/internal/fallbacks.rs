@@ -199,7 +199,7 @@ impl Store {
         current_model: Option<&str>,
         adapter: &str,
     ) -> Result<Option<CatalogEntry>> {
-        self.next_eligible_fallback(role, current_model, adapter, false).await
+        self.next_eligible_fallback(role, current_model, adapter, false, &[]).await
     }
 
     pub(crate) async fn next_eligible_fallback(
@@ -208,6 +208,7 @@ impl Store {
         current_model: Option<&str>,
         adapter: &str,
         free_only: bool,
+        tried: &[String],
     ) -> Result<Option<CatalogEntry>> {
         let mut first = None;
         let mut passed_current = false;
@@ -220,6 +221,7 @@ impl Store {
             if is_current {
                 passed_current = true;
             } else if (!free_only || entry.tier == "free")
+                && !tried.iter().any(|model| model_matches_entry(model, &entry))
                 && entry.enabled
                 && entry.probe_status == "ok"
                 && !self

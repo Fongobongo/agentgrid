@@ -123,6 +123,9 @@ fn strategy(s: &Value, options: &Value, recommendation: &str) -> Option<&'static
     {
         return None;
     }
+    if options["output_limit"] == true && available("split") {
+        return Some("split");
+    }
     let candidates: &[&str] = match recommendation {
         "switch" => &["switch"],
         "retry" => &["retry", "switch", "fix"],
@@ -231,7 +234,7 @@ impl ControlPlane {
             {
                 return false
             }
-            None if opts["output_limit"] == true => "switch".to_owned(),
+            None if opts["output_limit"] == true || opts["route_unavailable"] == true => "switch".to_owned(),
             None if opts["timeout_resume"] == true => "retry".to_owned(),
             None if opts["repair"] == true => "fix".to_owned(),
             None => self.consult(p, s, false, None).await.unwrap_or_default(),
@@ -241,6 +244,7 @@ impl ControlPlane {
         };
         let plan;
         let (guidance, notice) = match action {
+            "split" => ("", "Splitting the work into focused edits followed by the original checks."),
             "switch" => {
                 let Some(route) = opts["alternative"].as_str() else {
                     return false;
@@ -285,7 +289,9 @@ impl ControlPlane {
                 .await
                 .is_ok_and(|(status, _)| status == "running");
         };
-        let round = if opts["repair"] == true {
+        let round = if action == "split" {
+            format!("{} smaller tasks. ", resumed["repair_tasks"])
+        } else if opts["repair"] == true {
             let count = resumed["repair_tasks"].as_u64().unwrap_or(1);
             let noun = if count == 1 { "task" } else { "tasks" };
             format!(
@@ -736,6 +742,9 @@ mod tests {
         ] {
             assert_eq!(strategy(&s, &repair, risk), None);
         }
+        let limit = json!({"eligible":true,"output_limit":true,"automatic":["split","switch"]});
+        assert_eq!(strategy(&s, &limit, "switch"), Some("split"));
+        assert_eq!(strategy(&s, &limit, "pause"), None);
         let exhausted = json!({"eligible":true,"automatic":[]});
         assert_eq!(strategy(&s, &exhausted, "fix"), None);
         let free = json!({"eligible":true,"automatic":["switch"]});

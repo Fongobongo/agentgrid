@@ -22,10 +22,11 @@ pub(super) fn input_failure(code: &str) -> bool {
 pub(super) enum RouteFailure {
     PaymentRequired,
     OutputLimit,
+    Unavailable,
 }
 
 impl Store {
-    /// These terminal route failures require a verified free fallback.
+    /// Output exhaustion can be split locally. Other route failures need a fallback.
     /// Ignore earlier attempts, normal tool output and successful results.
     pub(super) async fn assembly_route_failure(
         task: &str,
@@ -45,11 +46,33 @@ impl Store {
         .await?;
         for (kind, raw) in events {
             let Ok(payload) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
-            if kind == "error" && payload["kind"] == "omp_output_limit" {
+            // Only failed attempts reach this policy. Never interpret a tool's
+            // output, a successful answer or quoted user instructions as a limit.
+            let text = payload["text"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+            if kind != "stderr" && (matches!(payload["kind"].as_str(),
+                Some("omp_output_limit" | "output_limit" | "max_output_tokens"))
+                || matches!(payload["finish_reason"].as_str().or(payload["stop_reason"].as_str())
+                    .or(payload["stopReason"].as_str()),
+                    Some("length" | "max_tokens" | "max_output_tokens"))
+                || text.starts_with("maximum output tokens exceeded")
+                || text.starts_with("output token limit exceeded")) {
                 return Ok(Some(RouteFailure::OutputLimit));
             }
             if agentgrid_common::workflow::provider_payment_required(&payload) {
                 return Ok(Some(RouteFailure::PaymentRequired));
+            }
+            let status = payload["http_status"].as_u64().or_else(|| {
+                let raw = text.strip_prefix("http ").unwrap_or(&text);
+                let (code, rest) = raw.split_once(' ').unwrap_or((raw, ""));
+                (text.starts_with("http ") || rest.starts_with('{') || rest == "too many requests")
+                    .then(|| code.parse().ok()).flatten()
+            });
+            if matches!(status, Some(408 | 429 | 500..=599))
+                || matches!(payload["kind"].as_str(), Some("rate_limit" | "provider_unavailable"))
+                || (kind == "error" && ["fetch failed", "connection refused", "connection error",
+                    "model unavailable", "service unavailable", "rate limit exceeded", "provider timeout"]
+                    .iter().any(|message| text.starts_with(message))) {
+                return Ok(Some(RouteFailure::Unavailable));
             }
         }
         Ok(None)
