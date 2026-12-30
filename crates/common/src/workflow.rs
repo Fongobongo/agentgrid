@@ -1824,3 +1824,44 @@ pub fn provider_payment_required(payload: &serde_json::Value) -> bool {
                 .is_ok_and(|v| v.get("error").is_some())
         })
 }
+
+// A project URL returning 404 is not a reason to change models. Require
+// provider-specific evidence on an adapter error, never ordinary stderr.
+pub fn missing_model_route(payload: &serde_json::Value) -> bool {
+    let raw = payload["text"].as_str().unwrap_or("").trim();
+    match payload["http_status"].as_u64() {
+        Some(404) => {}
+        None if raw.starts_with("404 {") || raw.starts_with("HTTP 404 ") => {}
+        _ => return false,
+    }
+    let text = raw.to_ascii_lowercase();
+    let body = text
+        .find('{')
+        .and_then(|i| serde_json::from_str::<serde_json::Value>(&text[i..]).ok());
+    let error = body.as_ref().unwrap_or(payload);
+    let code = error
+        .pointer("/error/code")
+        .or_else(|| error.get("code"))
+        .or_else(|| payload.get("provider_code"))
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase);
+    if matches!(
+        code.as_deref(),
+        Some("model_not_found" | "deploymentnotfound" | "deployment_not_found")
+    ) {
+        return true;
+    }
+    let detail = error
+        .get("detail")
+        .or_else(|| error.pointer("/error/message"))
+        .or_else(|| error.get("message"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&text)
+        .to_ascii_lowercase();
+    (detail.starts_with("function id ")
+        && detail.contains("specified function in account")
+        && detail.contains("is not found"))
+        || (detail.starts_with("model ")
+            && (detail.contains("not found") || detail.contains("does not exist")))
+        || detail.starts_with("no endpoints found for ")
+}

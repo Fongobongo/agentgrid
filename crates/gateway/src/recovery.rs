@@ -83,6 +83,9 @@ const CORRECTIONS: &[(&str, &str)] = &[
 ];
 
 fn advice(s: &Value) -> (&'static str, &'static str) {
+    if s["diagnostic"]["reason"] == "missing_model_route" {
+        return ("switch", "Use an available free fallback or restore the provider deployment.");
+    }
     if s["diagnostic"]["reason"] == "invalid_model_route" {
         return ("retry", "Check the model and fallback settings in Control Plane, then retry this step. No checks ran.");
     }
@@ -231,6 +234,7 @@ impl ControlPlane {
         }
         let recommendation = match s["diagnostic"]["http"].as_u64() {
             Some(401 | 403) => return false,
+            Some(404) if opts["route_unavailable"] == true => "switch".to_owned(),
             Some(402 | 429) => "switch".to_owned(),
             Some(500..=599) => "retry".to_owned(),
             Some(_) => return false,

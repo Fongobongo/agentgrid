@@ -2568,9 +2568,15 @@ async fn operator_recovery_output_limit_preserves_checkpoint_and_excludes_failed
     check_route_failure(WorkflowRole::Integrator, "integrator", true).await;
 }
 
+#[tokio::test]
+async fn missing_provider_function_switches_integrator_without_replanning() {
+    check_route_failure(WorkflowRole::Integrator, "integrator", false).await;
+}
+
 async fn check_route_failure(role: WorkflowRole, lane: &str, output_limit: bool) {
     use super::super::fallback_tests::catalog;
     let s = temp_store().await;
+    let missing = lane == "integrator" && !output_limit;
     let mut collect = step("route", &[], role);
     collect.adapter = Some("omp".into());
     collect.retryable = Some(true);
@@ -2593,7 +2599,9 @@ async fn check_route_failure(role: WorkflowRole, lane: &str, output_limit: bool)
         events: vec![IncomingEvent {
             sequence: 1,
             r#type: agentgrid_common::EventType::Error,
-            payload: if output_limit { serde_json::json!({"kind":"omp_output_limit"}) } else { serde_json::json!({"text":r#"402 {"error":{"message":"No active plan"}}"#}) },
+            payload: if missing {
+                serde_json::json!({"text":r#"404 {"status":404,"title":"Not Found","detail":"Function id 'abc' version 'null': Specified function in account 'xyz' is not found"}"#})
+            } else if output_limit { serde_json::json!({"kind":"omp_output_limit"}) } else { serde_json::json!({"text":r#"402 {"error":{"message":"No active plan"}}"#}) },
         }],
     }).await.unwrap();
     if output_limit {
@@ -2617,7 +2625,8 @@ async fn check_route_failure(role: WorkflowRole, lane: &str, output_limit: bool)
     for ids in [vec![paid], vec![]] {
         s.set_role_fallbacks(lane, &ids).await.unwrap();
         let info = options().await.unwrap();
-        assert_eq!(info["payment_required"], !output_limit);
+        assert_eq!(info["payment_required"], !output_limit && !missing);
+        assert_eq!(info["route_unavailable"], missing);
         assert_eq!(info["output_limit"], output_limit);
         assert!(info["alternative"].is_null());
         assert_eq!(info["automatic"], if output_limit { serde_json::json!(["split"]) } else { serde_json::json!([]) });

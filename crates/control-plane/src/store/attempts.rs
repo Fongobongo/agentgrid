@@ -68,6 +68,7 @@ impl Store {
                     .then(|| code.parse().ok()).flatten()
             });
             if matches!(status, Some(408 | 429 | 500..=599))
+                || (kind != "stderr" && agentgrid_common::workflow::missing_model_route(&payload))
                 || matches!(payload["kind"].as_str(), Some("rate_limit" | "provider_unavailable"))
                 || (kind == "error" && ["fetch failed", "connection refused", "connection error",
                     "model unavailable", "service unavailable", "rate limit exceeded", "provider timeout"]

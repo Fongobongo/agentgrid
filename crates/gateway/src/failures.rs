@@ -56,6 +56,9 @@ pub(super) fn brief(s: &Value) -> String {
     if diagnostic["reason"] == "omp_output_limit" {
         return "The model repeatedly hit the output limit on its last turn.".into();
     }
+    if diagnostic["reason"] == "missing_model_route" {
+        return "The provider could not find the requested model or deployment (HTTP 404).".into();
+    }
     let reason = match diagnostic["http"].as_u64() {
         Some(401) => "Provider authentication failed (HTTP 401).",
         Some(402) => "Provider requires payment (HTTP 402). Check the plan or balance.",
@@ -154,6 +157,14 @@ fn extract(events: &[Value], attempt: &Value, task: &Value) -> Value {
                     && agentgrid_common::workflow::provider_payment_required(payload) =>
             {
                 result["http"] = 402.into();
+            }
+            Some("error" | "result")
+                if result["http"].is_null()
+                    && (event["type"] == "error" || payload["is_error"] == true)
+                    && agentgrid_common::workflow::missing_model_route(payload) =>
+            {
+                result["reason"] = "missing_model_route".into();
+                result["http"] = 404.into();
             }
             Some("error") if payload["kind"] == "dsh_turn_end" => {
                 result["reason"] = payload["reason"].clone();
@@ -351,6 +362,23 @@ mod tests {
             let event = json!({"attempt_id":"a","type":kind,"payload":{"text":"HTTP 402"}});
             assert!(extract(&[event], &attempt, &Value::Null)["http"].is_null());
         }
+    }
+
+    #[test]
+    fn distinguishes_missing_models_from_project_errors() {
+        let diagnose = |kind: &str, text: &str| {
+            let event = json!({"attempt_id":"a","type":kind,"payload":{"text":text}});
+            extract(&[event], &json!({"id":"a"}), &Value::Null)
+        };
+        let text = r#"404 {"error":{"code":"model_not_found","message":"private"}}"#;
+        let data = diagnose("error", text);
+        assert_eq!(data["http"], 404);
+        assert!(!data.to_string().contains("private"));
+        assert!(brief(&json!({"diagnostic":data})).contains("HTTP 404"));
+        for kind in ["stderr", "result", "tool", "stdout"] {
+            assert!(diagnose(kind, text)["http"].is_null());
+        }
+        assert!(diagnose("error", r#"404 {"detail":"File not found"}"#)["http"].is_null());
     }
 
     #[test]
