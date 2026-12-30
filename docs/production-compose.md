@@ -153,9 +153,18 @@ stored report. Each correction starts from the preceding commit. A conflict
 review keeps its original merge task. The original read-only review must
 pass before dependent work or publication can proceed.
 
-After the first round the architect must identify a resolved finding and
-cite confirmation in the new report. The control plane checks the line
-references and rejects repeated evidence, commits or nonempty patch digests. If reports repeat, evidence is
+After the first round, the control plane compares successive cumulative
+patches and the latest verifier's tool output. A changed implementation and
+a changed test with a matching passing result can show partial progress
+when both reports mention the affected symbol. The architect checks relevance
+and can request a split by report headings without citing a fully resolved
+finding. Each symbol can support this decision once per review step, even
+across restarts. A passing test alone never approves the changes.
+
+If the patch is unavailable, exceeds 8 MiB, or the test output is unrecognized,
+the architect must cite a resolved finding and confirmation in the new report.
+The control plane rejects repeated evidence, commits or nonempty patch digests.
+If reports repeat, evidence is
 missing, requirements conflict, the architect cannot return a valid plan,
 or the budget is exhausted, automatic correction stops. Reports that exceed
 the configured planning request size are never silently shortened.

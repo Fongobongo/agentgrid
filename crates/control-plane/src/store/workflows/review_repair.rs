@@ -18,6 +18,7 @@ struct Plan {
 pub(super) struct Review {
     pub report: String,
     pub previous: String,
+    pub checks: Vec<String>,
     pub prior_evidence: std::collections::HashSet<String>,
     pub rounds: usize,
     pub stop: Option<&'static str>,
@@ -147,7 +148,12 @@ fn related_progress(fixed: &str, proof: &str) -> bool {
 }
 
 impl Review {
-    pub async fn load(tx: &mut SqliteConnection, step: &str, task: &str) -> Result<Self> {
+    pub async fn load(
+        tx: &mut SqliteConnection,
+        step: &str,
+        task: &str,
+        evidence: Option<super::review_progress::Evidence>,
+    ) -> Result<Self> {
         // Legacy auto-fix entries already store "<run> <rejected task>".
         let history: Vec<String> = sqlx::query_scalar(
             "SELECT COALESCE(payload,'') FROM audit_events WHERE subject=? AND
@@ -156,6 +162,7 @@ impl Review {
         ).bind(step).fetch_all(&mut *tx).await?;
         let current = report(tx, task).await?;
         let mut previous = String::new();
+        let mut checks = Vec::new();
         let mut stop = if current.trim().is_empty() {
             Some("missing_report")
         } else {
@@ -195,6 +202,30 @@ impl Review {
                 }
                 prior_evidence.extend(prior.lines().map(normalize));
                 if i == 0 {
+                    if let Some(e) = evidence.as_ref().filter(|e| {
+                        e.previous_task == prior_task
+                            && Some(&e.current_hash) == current_tree.1.as_ref()
+                            && Some(&e.previous_hash) == prior_tree.1.as_ref()
+                    }) {
+                        let used: Vec<String> = sqlx::query_scalar(
+                            "SELECT payload FROM audit_events WHERE subject=? AND action='workflow.review_progress'"
+                        ).bind(step).fetch_all(&mut *tx).await?;
+                        let mentions = |report: &str, name: &str| {
+                            report
+                                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                                .any(|w| w == name)
+                        };
+                        checks.extend(
+                            e.checks
+                                .iter()
+                                .filter(|name| {
+                                    !used.contains(name)
+                                        && mentions(&prior, name)
+                                        && mentions(&current, name)
+                                })
+                                .cloned(),
+                        );
+                    }
                     previous = prior;
                 }
             }
@@ -202,6 +233,7 @@ impl Review {
         Ok(Self {
             report: current,
             previous,
+            checks,
             prior_evidence,
             rounds: history.len(),
             stop,
@@ -212,7 +244,7 @@ impl Review {
         ensure!(!self.report.trim().is_empty(), "missing review findings");
         let mut starts = if auto && guidance.trim_start().starts_with('{') {
             let plan: Plan = serde_json::from_str(guidance)?;
-            if self.rounds > 0 {
+            if self.rounds > 0 && self.checks.is_empty() {
                 let citation = |text: &str, n: Option<usize>| -> Result<String> {
                     let line = n
                         .and_then(|i| i.checked_sub(1))
@@ -259,16 +291,21 @@ impl Review {
                 && starts.windows(2).all(|p| p[0] < p[1]),
             "invalid repair boundaries"
         );
-        if auto && self.rounds > 0 && starts == [1] {
-            starts.extend(
-                self.report
-                    .lines()
-                    .enumerate()
-                    .filter(|(_, l)| l.trim_start().starts_with("### "))
-                    .skip(1)
-                    .take(MAX_GROUPS - 1)
-                    .map(|(i, _)| i + 1),
-            );
+        if auto && self.rounds > 0 && (starts == [1] || !self.checks.is_empty()) {
+            let headings: Vec<_> = self
+                .report
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| l.trim_start().starts_with("### "))
+                .skip(1)
+                .map(|(i, _)| i + 1)
+                .take(MAX_GROUPS - 1)
+                .collect();
+            // Prefer a finer breakdown for persistent issues. Never insert a
+            // duplicate split next to a heading selected by the architect.
+            if headings.len() + 1 > starts.len() {
+                starts = std::iter::once(1).chain(headings).collect();
+            }
         }
         // Slice the original text at line starts so even CRLF, Unicode and
         // the final unterminated line survive. No model-supplied prose is run.

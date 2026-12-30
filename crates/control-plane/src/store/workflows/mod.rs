@@ -78,5 +78,6 @@ mod series;
 mod steps;
 mod templates;
 mod publication;
+mod review_progress;
 mod review_repair;
 mod output_repair;

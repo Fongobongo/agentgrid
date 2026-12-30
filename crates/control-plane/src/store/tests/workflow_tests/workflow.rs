@@ -2962,3 +2962,93 @@ async fn output_split_plain_worker_does_not_repeat_or_recurse() {
         }
     }
 }
+#[tokio::test]
+async fn partial_review_progress_splits_issues_and_cannot_reuse_a_pass() {
+    let store = temp_store().await;
+    let tpl = store
+        .create_workflow_template(
+            "repair",
+            &[step("acceptance", &[], WorkflowRole::Verifier)],
+            &None,
+        )
+        .await
+        .unwrap();
+    let run = store
+        .create_workflow_run(&tpl.id, None, None, None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='mock' WHERE id=?")
+        .bind(&run.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    store
+        .register_or_touch_node(&agentgrid_common::PollRequest {
+            node_id: "node".into(),
+            name: "node".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 4,
+            protocol_version: None,
+        })
+        .await
+        .unwrap();
+    for round in 1..=3 {
+        store.tick_workflow_run(&run.id).await.unwrap();
+        let a = store.try_assign("node").await.unwrap().unwrap();
+        assert!(a.read_only && a.publication.is_none());
+        store.ack_attempt(&a.attempt_id).await.unwrap();
+        let patch = format!("+++ b/lib.rs\n+fn retry_job() {{\n+  persist({round});\n+++ b/tests/retry.rs\n+fn test_restart() {{\n+  retry_job({round});\n");
+        store
+            .save_artifact_bytes(&a.attempt_id, "changes.patch", patch.as_bytes(), None, None)
+            .await
+            .unwrap();
+        let report = format!("REJECT {round}\n### Recovery\nretry_job still fails on restart\n### Persistence\nmissing state");
+        store.ingest_events(&a.attempt_id, &IngestEventsRequest { events: vec![
+            IncomingEvent {sequence:1,r#type:agentgrid_common::EventType::Tool,
+                payload:serde_json::json!({"result":"test persistence::test_restart ... ok"})},
+            IncomingEvent {sequence:2,r#type:agentgrid_common::EventType::Result,
+                payload:serde_json::json!({"text":report})},
+        ]}).await.unwrap();
+        store
+            .complete_attempt(&a.attempt_id, &CompleteAttemptRequest::default())
+            .await
+            .unwrap();
+        store.tick_workflow_run(&run.id).await.unwrap();
+        let options = store
+            .operator_recovery(&run.id, &a.task_id, "options", "", 45)
+            .await
+            .unwrap();
+        let outcome = store
+            .operator_recovery(&run.id, &a.task_id, "auto-fix", r#"{"starts":[1]}"#, 45)
+            .await;
+        if round == 3 {
+            assert_eq!(options["review_checks"], serde_json::json!([]));
+            assert!(outcome.is_err());
+            break;
+        }
+        if round == 2 {
+            assert_eq!(options["review_checks"], serde_json::json!(["retry_job"]));
+        }
+        assert_eq!(outcome.unwrap()["repair_tasks"], round);
+        for part in 0..round {
+            store.tick_workflow_run(&run.id).await.unwrap();
+            let fix = store.try_assign("node").await.unwrap().unwrap();
+            assert!(!fix.github_push && fix.publication.is_none());
+            if round == 2 {
+                assert!(fix.prompt.contains("Partial progress only"));
+            }
+            store.ack_attempt(&fix.attempt_id).await.unwrap();
+            store
+                .complete_attempt(
+                    &fix.attempt_id,
+                    &CompleteAttemptRequest {
+                        commit_sha: Some(format!("{:040x}", round * 10 + part)),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    }
+}
