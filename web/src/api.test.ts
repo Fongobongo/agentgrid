@@ -72,6 +72,18 @@ describe('getTaskEvents', () => {
 describe('project push mode', () => {
   afterEach(() => vi.unstubAllGlobals());
 
+  it('saves destination and approval together and rejects incomplete responses', async () => {
+    const { projectPushSettings } = await import('./api');
+    const data = {mode: 'branch', approval: 'manual'} as const;
+    const fetch = vi.fn().mockResolvedValueOnce(Response.json(data))
+      .mockResolvedValueOnce(Response.json({mode: 'branch'}));
+    vi.stubGlobal('fetch', fetch);
+    expect(await projectPushSettings('my repo', data)).toEqual(data);
+    expect(fetch).toHaveBeenLastCalledWith('/v1/projects/my%20repo/push-settings',
+      expect.objectContaining({ method: 'PUT', body: JSON.stringify(data) }));
+    await expect(projectPushSettings('demo')).rejects.toThrow('Unknown project publication settings');
+  });
+
   it('loads the project mode and saves a JSON string', async () => {
     const { projectPushMode } = await import('./api');
     const fetch = vi.fn().mockResolvedValueOnce(new Response('"default"'))

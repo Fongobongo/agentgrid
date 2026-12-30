@@ -1,14 +1,14 @@
 import { useEffect, useState } from "react";
-import { projectPushMode, PushMode, RepositoryView } from "../api";
+import { projectPushSettings, PushSettings as Settings, PushMode, RepositoryView } from "../api";
 import { ErrorBox } from "./util";
 
 export default function PushSettings({ repo, onReady, disabled }: {
   repo: RepositoryView;
-  onReady?: (mode: PushMode | null) => void;
+  onReady?: (mode: Settings | null) => void;
   disabled?: boolean;
 }) {
-  const [saved, setSaved] = useState<PushMode | null>(null);
-  const [draft, setDraft] = useState<PushMode | null>(null);
+  const [saved, setSaved] = useState<Settings | null>(null);
+  const [draft, setDraft] = useState<Settings | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -17,7 +17,7 @@ export default function PushSettings({ repo, onReady, disabled }: {
   useEffect(() => {
     let active = true;
     setError(null);
-    projectPushMode(repo.name).then(mode => {
+    projectPushSettings(repo.name).then(mode => {
       if (!active) return;
       setSaved(mode);
       setDraft(mode);
@@ -34,7 +34,7 @@ export default function PushSettings({ repo, onReady, disabled }: {
     setBusy(true);
     setError(null);
     try {
-      const mode = await projectPushMode(repo.name, draft);
+      const mode = await projectPushSettings(repo.name, draft);
       setSaved(mode);
       setDraft(mode);
       setNotice("Saved for new web and Telegram assemblies.");
@@ -53,10 +53,10 @@ export default function PushSettings({ repo, onReady, disabled }: {
         ? <button type="button" onClick={() => setReload(n => n + 1)}>Retry</button>
         : <span role="status">Loading push settings…</span>
       : <>
-        <label>After final approval
-          <select value={draft} onChange={e => {
+        <label>Push destination
+          <select value={draft.mode} onChange={e => {
             const mode = e.target.value as PushMode;
-            setDraft(mode);
+            setDraft({ ...draft, mode });
             setNotice("");
             setError(null);
           }}>
@@ -66,12 +66,25 @@ export default function PushSettings({ repo, onReady, disabled }: {
           </select>
         </label>
         <div className="muted">
-          {draft === "off" ? "No automatic push. Download changes from the run."
+          {draft.mode === "off" ? "No automatic push. Download changes from the run."
             : !/^(https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)/.test(repo.git_url)
               ? "Automatic push requires a GitHub remote. This project will keep changes locally."
-              : draft === "branch" ? "Create a branch for each approved run. The default branch stays unchanged."
+              : draft.mode === "branch" ? "Create a branch for each successful run. The default branch stays unchanged."
               : <>Push directly to <strong>{repo.default_branch}</strong> without opening a pull request. Conflicting updates are rejected.</>}
         </div>
+        <label>Publication approval
+          <select value={draft.approval} disabled={draft.mode === "off"} onChange={e => {
+            setDraft({ ...draft, approval: e.target.value as Settings["approval"] });
+            setNotice("");
+            setError(null);
+          }}>
+            <option value="automatic">Automatic after successful checks</option>
+            <option value="verifier">Require final verifier approval</option>
+            <option value="manual">Require manual approval and final verification</option>
+          </select>
+        </label>
+        {draft.mode !== "off" && draft.approval === "manual" &&
+          <div className="muted">Review the assembled changes in Approvals before final verification. Requests expire after 24 hours.</div>}
         <div className="push-actions">
           <button type="button" disabled={draft === saved} onClick={save}>
             {busy ? "Saving…" : "Save push settings"}

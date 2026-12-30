@@ -323,7 +323,7 @@ pub struct Assignment {
     /// nodes/CPs ignore it safely.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_role: Option<String>,
-    /// Present only on the system final review of an auto-publishing run.
+    /// Present only on the final collector or final review of an auto-publishing run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publication: Option<AssemblyPublish>,
     /// Per-task cost ceilings (see `CreateTaskRequest`); enforced by the

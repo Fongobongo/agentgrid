@@ -40,6 +40,16 @@ impl Store {
             .await?.rows_affected()==1)
     }
 
+    pub async fn project_push_settings(&self, repository: &str) -> Result<Option<(String, String)>> {
+        Ok(sqlx::query_as("SELECT push_mode, push_approval FROM repositories WHERE name=?")
+            .bind(repository).fetch_optional(&self.pool).await?)
+    }
+
+    pub async fn set_project_push_settings(&self, repository: &str, mode: &str, approval: &str) -> Result<bool> {
+        Ok(self.write_one(sqlx::query("UPDATE repositories SET push_mode=?, push_approval=? WHERE name=?")
+            .bind(mode).bind(approval).bind(repository)).await?.rows_affected() == 1)
+    }
+
     pub async fn project_push_mode(&self, repository: &str) -> Result<Option<String>> {
         Ok(
             sqlx::query_scalar("SELECT push_mode FROM repositories WHERE name=?")

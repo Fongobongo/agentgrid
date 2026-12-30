@@ -2024,6 +2024,22 @@ export async function projectPushMode(repo: string, mode?: PushMode): Promise<Pu
   return value;
 }
 
+export interface PushSettings {
+  mode: PushMode;
+  approval: "automatic" | "verifier" | "manual";
+}
+
+export async function projectPushSettings(repo: string, settings?: PushSettings): Promise<PushSettings> {
+  const path = `/v1/projects/${encodeURIComponent(repo)}/push-settings`;
+  const response = await reqOk(await req(settings === undefined ? "GET" : "PUT", path, settings));
+  const value = await response.json();
+  if (!["default", "branch", "off"].includes(value?.mode) ||
+      !["automatic", "verifier", "manual"].includes(value?.approval)) {
+    throw new Error("Unknown project publication settings.");
+  }
+  return value;
+}
+
 export interface ProjectPlans {
   revision: string;
   manual: string[];

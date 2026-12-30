@@ -162,6 +162,7 @@ const OPERATOR_READ: &[&str] = &[
     "/v1/projects/{repository}/prompt",
     "/v1/projects/{repository}/models",
     "/v1/projects/{repository}/push-mode",
+    "/v1/projects/{repository}/push-settings",
     "/v1/projects/{repository}/toolchains",
     "/v1/provisioning",
     "/v1/repos/{repo}/learnings",

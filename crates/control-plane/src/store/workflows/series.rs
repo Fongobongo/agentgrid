@@ -42,10 +42,9 @@ impl Store {
         ensure!(
             req.auto_push
                 && req.auto_approve_plan
-                && req.post_merge_review
                 && req.base_commit.is_none()
                 && req.context.is_none(),
-            "requires reviewed default-branch publication"
+            "requires default-branch publication"
         );
         let mut unique = std::collections::HashSet::new();
         ensure!(
@@ -118,15 +117,18 @@ impl Store {
         let policy_matches = row.try_get::<Option<String>, _>("mode")?.as_deref()
             == Some("default")
             && row.try_get::<Option<String>, _>("current_branch")?.as_ref() == Some(&branch);
-        // Only a daemon receipt for the final successful review can unlock
+        // Only a daemon receipt for the successful publication step can unlock
         // the next item. Never infer publication from a model's prose.
         let sha: Option<String> = sqlx::query_scalar(
             "SELECT a.commit_sha FROM workflow_steps s JOIN role_runs rr ON rr.step_run_id=s.id
              JOIN tasks t ON t.id=rr.task_id JOIN attempts a ON a.task_id=t.id
              JOIN task_events e ON e.attempt_id=a.id
-             WHERE s.run_id=? AND s.role='verifier' AND s.status='succeeded'
+             JOIN workflow_runs w ON w.id=s.run_id
+             WHERE s.run_id=? AND s.status='succeeded'
+             AND ((w.post_merge_review=0 AND s.role='collector' AND s.step_id='collect')
+             OR (w.post_merge_review=1 AND s.role='verifier'
              AND (s.step_id='verify' OR (s.repair_round>0 AND s.step_id='verify-r'||s.repair_round))
-             AND s.repair_round=(SELECT MAX(repair_round) FROM workflow_steps WHERE run_id=s.run_id AND role='verifier')
+             AND s.repair_round=(SELECT MAX(repair_round) FROM workflow_steps WHERE run_id=s.run_id AND role='verifier')))
              AND t.status='succeeded' AND a.status='succeeded'
              AND a.number=(SELECT MAX(number) FROM attempts WHERE task_id=t.id)
              AND e.ingest_id=(SELECT MAX(ingest_id) FROM task_events WHERE attempt_id=a.id

@@ -141,8 +141,9 @@ including any paid models already in that chain.
 
 The control plane records each automatic action in the audit log in the
 same transaction as the restart. Retries, corrections and splits can each run once
-per step, even after a gateway restart. A rejected review allows up to three
-correction rounds on the same step, including earlier recorded corrections.
+per step, even after a gateway restart. Review corrections continue while
+the reports show fresh progress and the workflow budget allows it. Repeated
+findings require a regression test that fails before the fix and passes after it.
 The bot sends a progress notice when it resumes work.
 
 For a rejected review the architect sees the complete latest report and,
@@ -154,7 +155,7 @@ pass before dependent work or publication can proceed.
 
 After the first round the architect must identify a resolved finding and
 cite confirmation in the new report. The control plane checks the line
-references and rejects repeated evidence. If reports repeat, evidence is
+references and rejects repeated evidence, commits or nonempty patch digests. If reports repeat, evidence is
 missing, requirements conflict, the architect cannot return a valid plan,
 or the budget is exhausted, automatic correction stops. Reports that exceed
 the configured planning request size are never silently shortened.

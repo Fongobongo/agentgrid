@@ -164,7 +164,7 @@ fn review_prompt(opts: &Value) -> Result<String> {
     if previous.is_empty() {
         prompt.push_str(r#"Format: {"starts":[1,25]}."#);
     } else {
-        prompt.push_str(r#"Continue only when CURRENT confirms at least one concrete blocker from PREVIOUS was resolved. Rewording, omitted findings or changed totals alone do not count. Cite its previous line (resolved) and the new confirming line (evidence), both substantive non-heading lines. Format: {"starts":[1,25],"resolved":8,"evidence":13}."#);
+        prompt.push_str(r#"Continue only when CURRENT confirms at least one concrete blocker from PREVIOUS was resolved. Rewording, omitted findings or changed totals alone do not count. Cite its previous line (resolved) and the new confirming line (evidence), both substantive non-heading lines naming the same test or behavior. Cite an explicit passing result. Split remaining independent blockers into separate tasks. Format: {"starts":[1,25],"resolved":8,"evidence":13}."#);
         prompt.push_str("\nPREVIOUS\n");
         prompt.push_str(&numbered(previous));
     }
@@ -483,7 +483,7 @@ impl ControlPlane {
         );
         if opts["repair"] == true {
             let reason = match opts["review_stop"].as_str() {
-                Some("round_limit") => "Automatic repair limit reached.",
+                Some("unchanged_patch") => "The reviewed commit or patch has already been checked.",
                 Some("budget") => "Workflow budget exhausted.",
                 Some("repeated_report") => "The verifier repeated an earlier rejection.",
                 Some("missing_history" | "missing_report") => "Review evidence is unavailable.",

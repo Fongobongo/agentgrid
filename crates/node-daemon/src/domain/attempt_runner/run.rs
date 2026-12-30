@@ -178,7 +178,7 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
             None
         };
         let reviewed =
-            if prep_assignment.publication.is_some() && !prep_assignment.git_url.is_empty() {
+            if prep_assignment.publication.is_some() && prep_assignment.read_only && !prep_assignment.git_url.is_empty() {
                 Some(git::workspace_head(&ws)?)
             } else {
                 None
@@ -578,7 +578,7 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
             {
                 tracing::warn!("assembly finalization failed: {e}");
                 exit_code = 1;
-                error_code = Some(if assignment.publication.is_some() && !sink.review_approved() {
+                error_code = Some(if assignment.publication.is_some() && assignment.read_only && !sink.review_approved() {
                     "verification_rejected".into()
                 } else {
                     "assembly_verification_failed".into()
@@ -1669,7 +1669,7 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
         {
             tracing::warn!("assembly finalization failed: {e}");
             code = 1;
-            error_code = Some(if assignment.publication.is_some() && !sink.review_approved() {
+            error_code = Some(if assignment.publication.is_some() && assignment.read_only && !sink.review_approved() {
                 "verification_rejected".into()
             } else {
                 "assembly_verification_failed".into()

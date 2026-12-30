@@ -1564,7 +1564,7 @@ async fn check_monitor_activity(reply: &str, resumed: bool) {
 }
 
 #[tokio::test]
-async fn assembly_publication_targets_only_the_final_review_and_survives_redelivery() {
+async fn assembly_publication_honors_project_policy_and_survives_redelivery() {
     let mut store = temp_store().await;
     let limits = std::sync::Arc::make_mut(&mut store.limits);
     limits.default_task_timeout_secs = 3600;
@@ -1593,12 +1593,19 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
         protocol_version: None,
     };
     store.register_or_touch_node(&poll).await.unwrap();
-    for mode in ["default", "branch", "off"] {
+    assert_eq!(store.project_push_settings("demo").await.unwrap().unwrap().1,"automatic");
+    for (mode, approval, explicit, deny) in [
+        ("default","automatic",false,false), ("branch","automatic",false,false),
+        ("default","verifier",false,false), ("branch","manual",false,false),
+        ("default","manual",false,true), ("off","manual",false,false),
+        ("default","automatic",true,false),
+    ] {
+        let reviewed = explicit || mode != "off" && approval != "automatic";
         let timed = mode == "branch";
         let monitored = mode != "off";
         std::sync::Arc::make_mut(&mut store.limits).assembly_worker_timeout_secs =
             timed.then_some(10_800);
-        store.set_project_push_mode("demo", mode).await.unwrap();
+        store.set_project_push_settings("demo", mode, approval).await.unwrap();
         let run = store
             .create_assembly_run(
                 &agentgrid_common::AssemblyRequest {
@@ -1607,7 +1614,7 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
                     monitor_interval_secs: if monitored { 90 } else { 0 },
                     repository: Some("demo".into()),
                     auto_push: true,
-                    post_merge_review: true,
+                    post_merge_review: explicit,
                     auto_approve_plan: true,
                     ..Default::default()
                 },
@@ -1619,13 +1626,30 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
         let budget = tpl.budget.unwrap();
         assert_eq!(budget.max_wall_seconds.is_none(), monitored && !timed);
         assert_eq!(budget.max_rounds, Some(50));
-        store.set_project_push_mode("demo", "off").await.unwrap();
+        assert_eq!(run.post_merge_review, reviewed);
+        store.set_project_push_settings("demo", "off", "automatic").await.unwrap();
         for step in ["front", "arch", "worker", "collect", "verify"] {
+            if step == "verify" && !reviewed { break; }
             if step == "worker" {
                 // Approval expands the DAG and returns. New steps activate on the next tick.
                 store.tick_workflow_run(&run.id).await.unwrap();
             }
             store.tick_workflow_run(&run.id).await.unwrap();
+            if step == "verify" && approval == "manual" {
+                store.tick_workflow_run(&run.id).await.unwrap();
+                assert!(store.try_assign("n1").await.unwrap().is_none());
+                let pending = store.list_approvals(Some(agentgrid_common::ApprovalStatus::Pending),None,None).await.unwrap();
+                assert_eq!(pending.len(),1);
+                assert!(pending[0].permission.contains(&run.id));
+                assert!(pending[0].permission.contains(&"a".repeat(40)));
+                let event = if deny { agentgrid_common::ApprovalEvent::Deny } else { agentgrid_common::ApprovalEvent::Allow };
+                assert!(store.answer_approval(&pending[0].id,event,None,"admin").await.unwrap());
+                store.tick_workflow_run(&run.id).await.unwrap();
+                if deny {
+                    assert!(store.try_assign("n1").await.unwrap().is_none());
+                    break;
+                }
+            }
             let a = store
                 .try_assign("n1")
                 .await
@@ -1665,8 +1689,8 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
             assert_eq!(a.read_only, replay.read_only);
             assert_eq!(a.publication, replay.publication);
             assert_eq!(a.upstream_commits, replay.upstream_commits);
-            if step == "verify" && mode != "off" {
-                assert!(a.read_only);
+            if step == (if reviewed { "verify" } else { "collect" }) && mode != "off" {
+                assert_eq!(a.read_only, reviewed);
                 assert_eq!(a.default_branch, "trunk");
                 assert_eq!(
                     a.publication.unwrap(),
@@ -1713,7 +1737,7 @@ async fn assembly_publication_targets_only_the_final_review_and_survives_redeliv
                 .unwrap()
                 .unwrap()
                 .status,
-            WorkflowRunStatus::Succeeded
+            if deny { WorkflowRunStatus::Blocked } else { WorkflowRunStatus::Succeeded }
         );
     }
 }
@@ -1754,6 +1778,12 @@ async fn front_gate_and_research_cannot_write_validate_or_push_on_redelivery() {
 
 #[tokio::test]
 async fn assembly_series_recovers_across_restarts_without_replaying_a_push() {
+    for reviewed in [false,true] {
+        check_series_restart(reviewed).await;
+    }
+}
+
+async fn check_series_restart(reviewed: bool) {
     use agentgrid_common::{AssemblyRequest, EventType, IncomingEvent, IngestEventsRequest};
     let path = std::env::temp_dir().join(format!("ag-series-{}.db", Uuid::new_v4()));
     let path = path.to_str().unwrap();
@@ -1774,7 +1804,7 @@ async fn assembly_series_recovers_across_restarts_without_replaying_a_push() {
         repository: Some("demo".into()),
         auto_push: true,
         auto_approve_plan: true,
-        post_merge_review: true,
+        post_merge_review: reviewed,
         ..Default::default()
     };
     let goals = ["one".into(), "two".into(), "three".into()];
@@ -1809,6 +1839,7 @@ async fn assembly_series_recovers_across_restarts_without_replaying_a_push() {
         .unwrap();
     let sha = "a".repeat(40);
     for step in ["front", "arch", "worker", "collect", "verify"] {
+        if step == "verify" && !reviewed { break; }
         if step == "worker" {
             store.tick_workflow_run(run).await.unwrap();
         }
@@ -1816,7 +1847,8 @@ async fn assembly_series_recovers_across_restarts_without_replaying_a_push() {
         store.advance_assembly_series().await.unwrap();
         let a = store.try_assign("n1").await.unwrap().unwrap();
         store.ack_attempt(&a.attempt_id).await.unwrap();
-        if step == "verify" {
+        if a.publication.is_some() {
+            assert_eq!(step, if reviewed { "verify" } else { "collect" });
             store.ingest_events(&a.attempt_id,&IngestEventsRequest{events:vec![IncomingEvent{
                 sequence:1,r#type:EventType::Result,payload:serde_json::json!({"text":"APPROVE"}),
             }, IncomingEvent { sequence:2,r#type:EventType::Status,
@@ -2663,25 +2695,38 @@ async fn operator_recovery_preserves_findings_and_requires_progress_across_round
     s.tick_workflow_run(&run.id).await.unwrap();
     let mut previous = String::new();
     let mut commit = String::new();
-    for round in 1..=4 {
+    for round in 1..=5 {
         let v = s.try_assign("node").await.unwrap().unwrap();
         assert!(v.read_only);
         if round > 1 { assert_eq!(v.upstream_commits, [commit.clone()]); }
         s.ack_attempt(&v.attempt_id).await.unwrap();
-        let report = format!("REJECT\ncheck {round} failed\n{}\ncheck {} now passed\nКОНЕЦ-{round}",
-            "длинный отчёт ".repeat(1100), round-1);
+        let report_round = if round == 5 { 1 } else { round };
+        let report = format!("REJECT\ncheck {report_round} failed\n{}\ncheck {} now passed\nКОНЕЦ-{report_round}",
+            "длинный отчёт ".repeat(1100), report_round-1);
         s.ingest_events(&v.attempt_id, &IngestEventsRequest { events: vec![IncomingEvent {
             sequence: 1, r#type: agentgrid_common::EventType::Result,
             payload: serde_json::json!({"text":report}),
         }] }).await.unwrap();
         s.complete_attempt(&v.attempt_id, &CompleteAttemptRequest::default()).await.unwrap();
         s.tick_workflow_run(&run.id).await.unwrap();
+        if round <= 2 {
+            sqlx::query("INSERT INTO artifacts(id,attempt_id,name,size_bytes,sha256,stored_at)
+                VALUES (?,?,'changes.patch',100,?,?)").bind(Uuid::new_v4().to_string())
+                .bind(&v.attempt_id).bind("f".repeat(64)).bind(now_iso()).execute(&s.pool).await.unwrap();
+        }
+        if round == 2 {
+            let stalled = s.operator_recovery(&run.id,&v.task_id,"options","",45).await.unwrap();
+            assert_eq!(stalled["review_stop"], "unchanged_patch");
+            assert_eq!(stalled["automatic"], serde_json::json!([]));
+            sqlx::query("UPDATE artifacts SET sha256=? WHERE attempt_id=?")
+                .bind("b".repeat(64)).bind(&v.attempt_id).execute(&s.pool).await.unwrap();
+        }
         let options = s.operator_recovery(&run.id,&v.task_id,"options","",45).await.unwrap();
         assert_eq!(options["report"],report);
         assert_eq!(options["review_round"],round);
         let plan = r#"{"starts":[1,4],"resolved":2,"evidence":4}"#;
-        if round == 4 {
-            assert_eq!(options["review_stop"],"round_limit");
+        if round == 5 {
+            assert_eq!(options["review_stop"],"repeated_report");
             assert!(s.operator_recovery(&run.id,&v.task_id,"auto-fix",plan,45).await.is_err());
             assert!(s.try_assign("node").await.unwrap().is_none());
             break;

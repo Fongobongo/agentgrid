@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ApiError, createAssembly, listRepos, projectPushMode, PushMode, RepositoryView } from "../api";
+import { ApiError, createAssembly, listRepos, projectPushSettings, PushSettings as Settings, PushMode, RepositoryView } from "../api";
 import PushSettings from "./PushSettings";
 import { ErrorBox } from "./util";
 
@@ -30,9 +30,9 @@ export function buildAssemblyBody(f: AssemblyForm): Record<string, unknown> {
   if (f.repository.trim()) body.repository = f.repository.trim();
   if (f.adapter.trim()) body.adapter = f.adapter.trim();
   if (f.autoApprove) body.auto_approve_plan = true;
-  const reviewedPush = !!f.repository.trim() && !f.githubPush &&
+  const projectPush = !!f.repository.trim() && !f.githubPush &&
     (f.pushMode === "default" || f.pushMode === "branch");
-  if (reviewedPush) body.auto_push = true;
+  if (projectPush) body.auto_push = true;
   if (f.githubPush) {
     body.github_push = true;
     if (f.githubRepo.trim()) body.github_repo = f.githubRepo.trim();
@@ -44,7 +44,7 @@ export function buildAssemblyBody(f: AssemblyForm): Record<string, unknown> {
   if (f.brainAdapter.trim()) body.brain_adapter = f.brainAdapter.trim();
   if (f.brainModel.trim()) body.brain_model = f.brainModel.trim();
   body.watchdog_after = f.watchdogAfter;
-  if (reviewedPush || f.postMergeReview) body.post_merge_review = true;
+  if (f.postMergeReview) body.post_merge_review = true;
   body.monitor_interval_secs = f.monitorInterval;
   return body;
 }
@@ -61,12 +61,13 @@ export default function Assembly({
   const [repository, setRepository] = useState("");
   const [autoApprove, setAutoApprove] = useState(false);
   const [repos, setRepos] = useState<RepositoryView[]>([]);
-  const [pushMode, setPushMode] = useState<PushMode | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const pushMode = settings?.mode ?? null;
   const [publish, setPublish] = useState("project");
   const githubPush = publish === "collector";
   const project = repos.find(r => r.name === repository);
   const useProject = !!project && publish === "project";
-  const requireReview = useProject && !!pushMode && pushMode !== "off";
+  const projectPush = useProject && !!pushMode && pushMode !== "off";
   const [githubRepo, setGithubRepo] = useState("");
   const [githubIssue, setGithubIssue] = useState("");
   const [githubCreate, setGithubCreate] = useState(false);
@@ -87,7 +88,7 @@ export default function Assembly({
   const body = buildAssemblyBody({
     goal, adapter, repository, autoApprove, githubPush, githubRepo, githubIssue,
     githubCreate, frontAdapter, frontModel, brainAdapter, brainModel, watchdogAfter,
-    postMergeReview, monitorInterval, pushMode: useProject ? pushMode : null,
+    postMergeReview: !projectPush && postMergeReview, monitorInterval, pushMode: useProject ? pushMode : null,
   });
 
   const submit = async (e: React.FormEvent) => {
@@ -108,7 +109,8 @@ export default function Assembly({
     }
     setBusy(true);
     try {
-      if (useProject && await projectPushMode(repository) !== pushMode) {
+      const current = useProject ? await projectPushSettings(repository) : null;
+      if (current && (current.mode !== pushMode || current.approval !== settings?.approval)) {
         setError(new Error("Push settings changed. Select the project again to review the current mode."));
         return;
       }
@@ -153,7 +155,7 @@ export default function Assembly({
           <select value={repository} disabled={busy} onChange={e => {
             setRepository(e.target.value);
             setPublish("project");
-            setPushMode(null);
+            setSettings(null);
             setError(null);
           }}>
             <option value="">No project · plain directory</option>
@@ -164,7 +166,7 @@ export default function Assembly({
           Publication for this run
           <select value={publish} disabled={busy} onChange={e => {
             setPublish(e.target.value);
-            setPushMode(null);
+            setSettings(null);
             setError(null);
           }}>
             <option value="project">{project ? "Use project push settings" : "No automatic push"}</option>
@@ -172,7 +174,7 @@ export default function Assembly({
             <option value="collector">Publish via collector · GitHub PR or new repository</option>
           </select>
         </label>
-        {project && useProject && <PushSettings key={project.id} repo={project} onReady={setPushMode} disabled={busy} />}
+        {project && useProject && <PushSettings key={project.id} repo={project} onReady={setSettings} disabled={busy} />}
         {githubPush && <div className="form advanced">
           <strong>Collector publication</strong>
           <span className="muted">The collector pushes before final review. Project push settings do not apply.</span>
@@ -209,11 +211,10 @@ export default function Assembly({
           />
           Auto-approve plan (skip the PlanReady pause; audited)
         </label>
-        <label className="check">
-          <input type="checkbox" checked={requireReview || postMergeReview}
-            disabled={requireReview} onChange={e => setPostMergeReview(e.target.checked)} />
-          Final review after merge{requireReview && " · required for automatic push"}
-        </label>
+        {!projectPush && <label className="check">
+          <input type="checkbox" checked={postMergeReview} onChange={e => setPostMergeReview(e.target.checked)} />
+          Final review after merge
+        </label>}
         <details>
           <summary>Front door (cheap) / brain (smart) models</summary>
           <label>

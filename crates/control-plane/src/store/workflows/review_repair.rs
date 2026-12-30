@@ -4,7 +4,6 @@ use anyhow::{ensure, Result};
 use serde::Deserialize;
 use sqlx::SqliteConnection;
 
-pub(super) const MAX_ROUNDS: usize = 3;
 const MAX_GROUPS: usize = 8;
 
 #[derive(Deserialize)]
@@ -19,6 +18,7 @@ struct Plan {
 pub(super) struct Review {
     pub report: String,
     pub previous: String,
+    pub prior_evidence: std::collections::HashSet<String>,
     pub rounds: usize,
     pub stop: Option<&'static str>,
 }
@@ -36,31 +36,142 @@ async fn report(tx: &mut SqliteConnection, task: &str) -> Result<String> {
     Ok(text.unwrap_or_default())
 }
 
+async fn tree(tx: &mut SqliteConnection, task: &str) -> Result<(Option<String>, Option<String>)> {
+    Ok(sqlx::query_as(
+        "SELECT NULLIF(a.commit_sha,''),NULLIF(f.sha256,'') FROM attempts a
+         LEFT JOIN artifacts f ON f.attempt_id=a.id AND f.name='changes.patch' AND f.size_bytes>0
+         WHERE a.task_id=? ORDER BY a.number DESC LIMIT 1",
+    )
+    .bind(task)
+    .fetch_optional(tx)
+    .await?
+    .unwrap_or_default())
+}
+
+fn normalize(line: &str) -> String {
+    line.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+// The architect judges meaning. Reject obvious mismatches independently:
+// totals, negative claims, and citations without a shared subject.
+fn related_progress(fixed: &str, proof: &str) -> bool {
+    let words = |line: &str| {
+        line.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let old = words(fixed);
+    let new = words(proof);
+    let negative = [
+        "fail",
+        "failed",
+        "fails",
+        "not",
+        "missing",
+        "still",
+        "unresolved",
+        "broken",
+        "не",
+        "нет",
+        "ошибка",
+        "провален",
+    ];
+    let positive = [
+        "passed",
+        "passes",
+        "pass",
+        "fixed",
+        "resolved",
+        "confirms",
+        "verified",
+        "works",
+        "covered",
+        "исправлено",
+        "исправлен",
+        "проходит",
+        "пройден",
+        "подтверждено",
+    ];
+    if !old.iter().any(|w| {
+        negative.contains(&w.as_str())
+            || matches!(
+                w.as_str(),
+                "gap"
+                    | "absent"
+                    | "fails"
+                    | "failure"
+                    | "incorrect"
+                    | "blocker"
+                    | "reject"
+                    | "lacks"
+                    | "отсутствует"
+                    | "отсутствуют"
+            )
+    }) || new.iter().any(|w| negative.contains(&w.as_str()))
+        || !new.iter().any(|w| positive.contains(&w.as_str()))
+    {
+        return false;
+    }
+    let generic = [
+        "test",
+        "tests",
+        "check",
+        "checks",
+        "assertions",
+        "cases",
+        "total",
+        "now",
+        "the",
+        "and",
+        "for",
+        "with",
+        "тесты",
+        "тест",
+        "проверки",
+    ];
+    old.iter().any(|w| {
+        new.contains(w)
+            && !positive.contains(&w.as_str())
+            && !generic.contains(&w.as_str())
+            && w.chars().count() >= 4
+            && w.chars().any(char::is_alphabetic)
+    }) || old.windows(2).any(|pair| {
+        matches!(pair[0].as_str(), "check" | "test" | "тест" | "проверка")
+            && pair[1].parse::<usize>().is_ok()
+            && new.windows(2).any(|p| p == pair)
+    })
+}
+
 impl Review {
     pub async fn load(tx: &mut SqliteConnection, step: &str, task: &str) -> Result<Self> {
         // Legacy auto-fix entries already store "<run> <rejected task>".
         let history: Vec<String> = sqlx::query_scalar(
             "SELECT COALESCE(payload,'') FROM audit_events WHERE subject=? AND
              ((action='workflow.auto_recovery' AND actor_id='fix') OR action='workflow.review_repair')
-             ORDER BY created_at DESC, rowid DESC LIMIT 3",
+             ORDER BY created_at DESC, rowid DESC",
         ).bind(step).fetch_all(&mut *tx).await?;
         let current = report(tx, task).await?;
         let mut previous = String::new();
         let mut stop = if current.trim().is_empty() {
             Some("missing_report")
-        } else if history.len() >= MAX_ROUNDS {
-            Some("round_limit")
         } else {
             None
         };
+        let mut prior_evidence = std::collections::HashSet::new();
         if stop.is_none() {
+            let current_tree = tree(tx, task).await?;
             let normalized = current
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ")
                 .to_lowercase();
             for (i, entry) in history.iter().enumerate() {
-                let prior = report(tx, entry.split_whitespace().nth(1).unwrap_or("")).await?;
+                let prior_task = entry.split_whitespace().nth(1).unwrap_or("");
+                let prior = report(tx, prior_task).await?;
                 if prior.is_empty() {
                     stop = Some("missing_history");
                     break;
@@ -75,6 +186,14 @@ impl Review {
                     stop = Some("repeated_report");
                     break;
                 }
+                let prior_tree = tree(tx, prior_task).await?;
+                if current_tree.0.is_some() && current_tree.0 == prior_tree.0
+                    || current_tree.1.is_some() && current_tree.1 == prior_tree.1
+                {
+                    stop = Some("unchanged_patch");
+                    break;
+                }
+                prior_evidence.extend(prior.lines().map(normalize));
                 if i == 0 {
                     previous = prior;
                 }
@@ -83,6 +202,7 @@ impl Review {
         Ok(Self {
             report: current,
             previous,
+            prior_evidence,
             rounds: history.len(),
             stop,
         })
@@ -90,7 +210,7 @@ impl Review {
 
     pub fn groups(&self, guidance: &str, auto: bool) -> Result<Vec<&str>> {
         ensure!(!self.report.trim().is_empty(), "missing review findings");
-        let starts = if auto && guidance.trim_start().starts_with('{') {
+        let mut starts = if auto && guidance.trim_start().starts_with('{') {
             let plan: Plan = serde_json::from_str(guidance)?;
             if self.rounds > 0 {
                 let citation = |text: &str, n: Option<usize>| -> Result<String> {
@@ -103,14 +223,15 @@ impl Review {
                         line.len() >= 8 && !line.starts_with('#'),
                         "missing progress citation"
                     );
-                    Ok(line.to_lowercase())
+                    Ok(normalize(line))
                 };
                 let fixed = citation(&self.previous, plan.resolved)?;
                 let proof = citation(&self.report, plan.evidence)?;
                 ensure!(
-                    !self.report.to_lowercase().contains(&fixed)
-                        && !self.previous.to_lowercase().contains(&proof),
-                    "unchanged evidence"
+                    !self.report.lines().any(|l| normalize(l) == fixed)
+                        && !self.prior_evidence.contains(&proof)
+                        && related_progress(&fixed, &proof),
+                    "missing or repeated progress evidence"
                 );
             }
             plan.starts
@@ -138,6 +259,17 @@ impl Review {
                 && starts.windows(2).all(|p| p[0] < p[1]),
             "invalid repair boundaries"
         );
+        if auto && self.rounds > 0 && starts == [1] {
+            starts.extend(
+                self.report
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, l)| l.trim_start().starts_with("### "))
+                    .skip(1)
+                    .take(MAX_GROUPS - 1)
+                    .map(|(i, _)| i + 1),
+            );
+        }
         // Slice the original text at line starts so even CRLF, Unicode and
         // the final unterminated line survive. No model-supplied prose is run.
         let mut offsets = vec![0];
@@ -198,6 +330,34 @@ pub(super) fn attached_boundary(left: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn progress_requires_fresh_related_evidence() {
+        for proof in [
+            "restart_test failed again",
+            "restart_test not fixed",
+            "another_test passed",
+            "148 tests passed",
+        ] {
+            assert!(!related_progress("restart_test failed", proof));
+        }
+        assert!(related_progress(
+            "restart_test failed",
+            "restart_test passed"
+        ));
+        assert!(!related_progress(
+            "restart_test passed",
+            "restart_test now passed"
+        ));
+        let r = Review {
+            previous: "restart_test failed".into(),
+            report: "restart_test passed\n### first\nissue one\n### second\nissue two".into(),
+            rounds: 4,
+            ..Default::default()
+        };
+        let plan = r#"{"starts":[1],"resolved":1,"evidence":1}"#;
+        assert_eq!(r.groups(plan, true).unwrap().len(), 2);
+    }
+
     #[test]
     fn headings_travel_with_their_evidence() {
         let r = Review {

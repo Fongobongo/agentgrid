@@ -1340,7 +1340,7 @@ pub struct CreateWorkflowRunRequest {
 /// carries it from there.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AssemblyRequest {
-    /// Apply the registered project's publication mode after final review.
+    /// Apply the registered project's publication mode and approval policy.
     /// The default targets its main branch. No PR or repository creation.
     #[serde(default)]
     pub auto_push: bool,
@@ -1459,9 +1459,9 @@ pub fn assembly_architect_prompt(goal: &str, adapter: &str) -> String {
          updates to one final worker depending on those tasks. Tell the other workers to leave \
          the checklist untouched. Do not split a small task just to fill slots;\n\
          - for a small documentation-only change use one worker with a source-to-output check. \
-         The system will collect and review it. Avoid redundant reviews and builds;\n\
+         The system will collect it and apply project settings. Avoid redundant reviews and builds;\n\
          - workers edit and test files only. The host commits changes and publishes \
-         the reviewed result according to project settings. Do not ask workers to \
+         the result according to project settings. Do not ask workers to \
          commit, push or configure remotes;\n\
          - dependencies must be acyclic; every referenced id must exist;\n\
          - do NOT add a final merge/collect step: the system appends collection automatically."

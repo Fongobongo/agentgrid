@@ -285,9 +285,17 @@ impl Store {
         req: &agentgrid_common::AssemblyRequest,
         prompt_limit: usize,
     ) -> Result<WorkflowRun> {
-        if req.auto_push && (!req.post_merge_review || req.github_push || req.github_create) {
-            anyhow::bail!("auto_push requires a final review and no explicit GitHub write-back");
+        if req.auto_push && (req.github_push || req.github_create) {
+            anyhow::bail!("auto_push conflicts with explicit GitHub write-back");
         }
+        let policy: Option<(String, String)> = if req.auto_push {
+            sqlx::query_as("SELECT push_mode, push_approval FROM repositories WHERE name=?")
+                .bind(req.repository.as_deref()).fetch_optional(&mut *tx).await?
+        } else {
+            None
+        };
+        let (mode, approval) = policy.unwrap_or_else(|| ("off".into(), "automatic".into()));
+        let review = req.post_merge_review || (mode != "off" && approval != "automatic");
         if req.goal.trim().is_empty() {
             anyhow::bail!("goal must not be empty");
         }
@@ -391,8 +399,7 @@ impl Store {
                 "UPDATE workflow_runs SET assembly = 1, adapter = ?, \
                  front_adapter = ?, front_model = ?, brain_adapter = ?, brain_model = ?, \
                  worker_model = ?, watchdog_after = ?, post_merge_review = ?, monitor_interval_secs = ?, \
-                 push_mode = CASE WHEN ? THEN COALESCE((SELECT push_mode FROM repositories \
-                 WHERE name=workflow_runs.repository), 'off') ELSE 'off' END WHERE id = ?",
+                 push_mode = ?, manual_push_approval = ? WHERE id = ?",
             )
             .bind(&adapter)
             .bind(&front_adapter)
@@ -401,9 +408,10 @@ impl Store {
             .bind(req.brain_model.as_deref())
             .bind(req.worker_model.as_deref())
             .bind(req.watchdog_after as i64)
-            .bind(if req.post_merge_review { 1i64 } else { 0 })
+            .bind(review)
             .bind(req.monitor_interval_secs as i64)
-            .bind(req.auto_push)
+            .bind(&mode)
+            .bind(mode != "off" && approval == "manual")
             .bind(&run.id)
             .execute(tx).await?;
         Ok(WorkflowRun {
@@ -415,7 +423,7 @@ impl Store {
             brain_model: req.brain_model.clone(),
             worker_model: req.worker_model.clone(),
             watchdog_after: req.watchdog_after,
-            post_merge_review: req.post_merge_review,
+            post_merge_review: review,
             monitor_interval_secs: req.monitor_interval_secs,
             ..run
         })
@@ -1852,6 +1860,13 @@ impl Store {
                         status_by_id.get(d.as_str()) == Some(&WorkflowStepStatus::Succeeded)
                     });
                     if ready {
+                        if run.assembly && run.post_merge_review && step.role == WorkflowRole::Verifier
+                            && (step.step_id == "verify" || (step.repair_round > 0
+                                && step.step_id == format!("verify-r{}", step.repair_round)))
+                            && !self.publication_ready(&step.id).await?
+                        {
+                            continue;
+                        }
                         // Stage 13 typed mailbox: render the orchestrator-mediated
                         // handoff block from upstream steps into this step's
                         // prompt (only direct deps + broadcasts emitted so far).
@@ -1865,7 +1880,7 @@ impl Store {
                             agentgrid_common::render_handoff_block(&step.prompt, &msgs)
                         };
                         if run.assembly && step.role == WorkflowRole::Verifier {
-                            prompt.push_str("\n\nFinal verdict required. Only if every required check passed, reply exactly APPROVE. Otherwise report REJECT with the blocking evidence or return the requested fenced repair plan. Never approve incomplete checks.");
+                            prompt.push_str("\n\nFinal verdict required. Only if every required check passed, reply exactly APPROVE. Otherwise report REJECT with the blocking evidence or return the requested fenced repair plan. Never approve incomplete checks. For repairs check the regression on the production path. In rejection reports give each remaining blocker a separate ### heading. For each resolved blocker include a line naming the same test or behavior and its passing evidence.");
                         }
                         // Use the architect's model on escalation without granting
                         // the planning role write access or reusing its session.

@@ -32,7 +32,7 @@ use crate::sandbox;
 use crate::validation::run_validation;
 
 /// Keep the assembled commit reachable even when push is unavailable. The
-/// review must explicitly approve the same commit the node prepared.
+/// optional verifier must approve the exact commit the node prepared.
 pub(super) async fn finish_assembly(
     cfg: &Config,
     assignment: &Assignment,
@@ -52,7 +52,8 @@ pub(super) async fn finish_assembly(
     }
     if publish.is_some() {
         anyhow::ensure!(
-            assignment.read_only && sink.review_approved() && reviewed == commit,
+            publication_allowed(assignment.workflow_role.as_deref(), assignment.read_only,
+                sink.review_approved(), reviewed, commit),
             "missing approval or changed review tree"
         );
     }
@@ -386,4 +387,25 @@ pub(crate) async fn github_writeback(
             }
         }
     }
+}
+
+// CP grants publication only to the last step after all prerequisites.
+// Both runner paths reach this point only after successful validation.
+fn publication_allowed(role: Option<&str>, read_only: bool, approved: bool, reviewed: Option<&str>, commit: Option<&str>) -> bool {
+    match role {
+        Some("collector") => !read_only && commit.is_some(),
+        Some("verifier") => read_only && approved && reviewed.is_some() && reviewed == commit,
+        _ => false,
+    }
+}
+
+#[test]
+fn publication_respects_role_and_review_tree() {
+    let sha = Some("a");
+    assert!(publication_allowed(Some("collector"), false, false, None, sha));
+    assert!(publication_allowed(Some("verifier"), true, true, sha, sha));
+    assert!(!publication_allowed(Some("verifier"), true, false, sha, sha));
+    assert!(!publication_allowed(Some("verifier"), true, true, sha, Some("b")));
+    assert!(!publication_allowed(Some("worker"), false, true, sha, sha));
+    assert!(!publication_allowed(Some("integrator"), false, true, sha, sha));
 }

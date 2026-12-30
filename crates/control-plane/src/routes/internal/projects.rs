@@ -69,6 +69,44 @@ pub async fn set_plans(
     get_plans(State(state), Extension(auth), Path(repository)).await
 }
 
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushSettings {
+    mode: String,
+    approval: String,
+}
+
+pub async fn get_push_settings(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+) -> Result<Json<PushSettings>, StatusCode> {
+    admin(&auth)?;
+    state.store.project_push_settings(&repository).await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map(|(mode, approval)| Json(PushSettings { mode, approval }))
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+pub async fn set_push_settings(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthedUser>,
+    Path(repository): Path<String>,
+    Json(settings): Json<PushSettings>,
+) -> Result<Json<PushSettings>, StatusCode> {
+    admin(&auth)?;
+    if !matches!(settings.mode.as_str(), "default" | "branch" | "off")
+        || !matches!(settings.approval.as_str(), "automatic" | "verifier" | "manual")
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if !state.store.set_project_push_settings(&repository, &settings.mode, &settings.approval)
+        .await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    Ok(Json(settings))
+}
+
 pub async fn get_push_mode(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthedUser>,

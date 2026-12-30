@@ -1521,7 +1521,7 @@ paths:
                 message_id: { type: integer, format: int64 }
                 conversation_id: { type: string }
                 goals: { type: array, items: { type: string }, minItems: 1, uniqueItems: true }
-                request: { type: object, description: Assembly request with auto_push and auto_approve_plan and post_merge_review enabled }
+                request: { type: object, description: Assembly request with auto_push and auto_approve_plan enabled }
   /v1/assembly-series/reports:
     get:
       summary: List pending Telegram reports and active series runs (admin)
@@ -2466,6 +2466,42 @@ paths:
               schema: { $ref: '#/components/schemas/ProjectPlans' }
         '400': { description: Invalid relative paths or inconsistent scan }
         '409': { description: Selection or project changed. Reload before saving. }
+  /v1/projects/{repository}/push-settings:
+    parameters:
+      - name: repository
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Read the project publication policy (admin)
+      responses:
+        '200':
+          description: Publication policy
+          content:
+            application/json:
+              schema: &pushSettings
+                type: object
+                required: [mode, approval]
+                additionalProperties: false
+                properties:
+                  mode: { type: string, enum: [default, branch, 'off'] }
+                  approval: { type: string, enum: [automatic, verifier, manual], default: automatic }
+        '404': { description: Unknown project }
+    put:
+      summary: Update the destination and approval policy for new assemblies (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: *pushSettings
+      responses:
+        '200':
+          description: Saved publication policy
+          content:
+            application/json:
+              schema: *pushSettings
+        '400': { description: Unknown mode or approval policy }
+        '404': { description: Unknown project }
   /v1/projects/{repository}/push-mode:
     parameters:
       - name: repository
@@ -2481,7 +2517,7 @@ paths:
             application/json:
               schema: { type: string, enum: [default, branch, 'off'] }
     put:
-      summary: Set the publication mode for future reviewed assemblies (admin)
+      summary: Set the publication mode for future assemblies (admin)
       requestBody:
         required: true
         content:

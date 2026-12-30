@@ -65,11 +65,11 @@ describe('buildAssemblyBody', () => {
     });
   });
 
-  it.each(['default', 'branch'] as const)('requires review for project mode %s', pushMode => {
+  it.each(['default', 'branch'] as const)('delegates approval to CP for project mode %s', pushMode => {
     const body = buildAssemblyBody({ ...base, repository: 'demo', pushMode,
       githubCreate: true, githubRepo: 'stale/target', githubIssue: '5' });
     expect(body).toEqual({ goal: base.goal, repository: 'demo', auto_push: true,
-      post_merge_review: true, watchdog_after: 2, monitor_interval_secs: 0 });
+      watchdog_after: 2, monitor_interval_secs: 0 });
   });
 
   it('keeps disabled, local, and collector runs separate from automatic push', () => {

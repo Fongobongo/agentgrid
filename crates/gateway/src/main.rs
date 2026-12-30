@@ -787,10 +787,10 @@ fn plan_status_question(text: &str) -> bool {
 fn publication_note(mode: &str) -> &'static str {
     match mode {
         "default" => {
-            "The AgentGrid node creates commits and pushes to the default branch after review."
+            "The AgentGrid node creates commits and pushes to the default branch after successful checks."
         }
         "branch" => {
-            "The AgentGrid node creates commits and pushes to a separate branch after review."
+            "The AgentGrid node creates commits and pushes to a separate branch after successful checks."
         }
         "off" => {
             "The AgentGrid node creates commits. Automatic push is disabled for this project."
@@ -975,7 +975,7 @@ impl ControlPlane {
         Ok(format!("cancel {id}: {}", r.status()))
     }
     /// One-button assembly: goal in, architect-planned multi-host build out.
-    /// Use the selected project’s publication policy after final review.
+    /// Use the selected project’s publication policy after successful checks.
     async fn assemble(
         &self,
         chat_id: i64,
@@ -996,7 +996,7 @@ impl ControlPlane {
                 "adapter": adapter,
                 "auto_approve_plan": true,
                 "watchdog_after": agentgrid_common::default_watchdog_after(),
-                "post_merge_review": true,
+                "post_merge_review": false,
                 "monitor_interval_secs": 90,
             }))
             .send()
@@ -1724,7 +1724,7 @@ impl ControlPlane {
         let mut retried = false;
         let mut briefs = loop {
             let mut prompt = assembly_front_gate_prompt(&enriched);
-            prompt.push_str("\nThe sandbox Git directory is intentionally read-only and its remote may be absent. Disregard older sandbox Git warnings. Never infer project publish capability from them or ask for Git setup. Only the node publishes reviewed commits.");
+            prompt.push_str("\nThe sandbox Git directory is intentionally read-only and its remote may be absent. Disregard older sandbox Git warnings. Never infer project publish capability from them or ask for Git setup. Only the node publishes commits according to project policy.");
             prompt.push_str("\nUse English for all Telegram answers, clarifications and public task titles, even for requests and history in another language. Preserve filenames, identifiers and requested artifact languages.");
             if !ordered && !plan_question {
                 prompt.push_str("\nFor SUFFICIENT only, begin the brief with a public first line in this format: SUFFICIENT: Task: <English action and specific target, max 70 ASCII characters>. Example: SUFFICIENT: Task: Fix duplicate message delivery. Put the full self-contained brief on the following lines. Never include secrets, raw requests, links or private context in the title. Resolve continuation requests to concrete work from evidence.");
@@ -1836,7 +1836,7 @@ impl ControlPlane {
             "worker_model": worker,
             "auto_approve_plan": true,
             "watchdog_after": agentgrid_common::default_watchdog_after(),
-            "post_merge_review": true,
+            "post_merge_review": false,
             "monitor_interval_secs": 90,
         });
         if !manual_plans.is_empty() {

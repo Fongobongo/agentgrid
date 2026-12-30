@@ -357,10 +357,14 @@ is an explicit alternative that runs before final review. **Runs** shows the
 reported push outcome and offers a patch download when available.
 
 A Telegram project build or `/assemble` with a selected project requests automatic
-publication after final review. The node pushes the reviewed commit to the
-registered GitHub repository's default branch (for example, `master` or `main`).
-It requires a successful read-only review with an explicit `APPROVE` result
-and an unchanged review commit. The node uses its GitHub token or existing
+publication to the registered GitHub repository's default branch. The project
+**Publication approval** setting applies to new assemblies. The default
+(`automatic`) publishes the final collector commit after successful checks.
+Plan approval and verification tasks in the plan remain independent.
+Choose `verifier` to require an extra read-only review with an explicit
+`APPROVE` on an unchanged commit. Choose `manual` to also inspect and allow
+the inputs to that review in **Approvals** or Telegram `/approvals`. Denial
+or expiry after 24 hours blocks publication. The node uses its GitHub token or existing
 Git credential helper. No force push or PR is involved.
 
 | Telegram command | Applies to new runs of project `demo` |
@@ -394,7 +398,7 @@ For ordered publication, ask “Делай всё по очереди с ком�
 The gateway requires an explicit `SUFFICIENT` decision with an ordered list of
 goals. In `default` mode the control plane saves the entire list and the first
 run together in SQLite. Only one series can run per project. Each successful
-review and confirmed push starts the next goal from the published SHA. A failed
+assembly with a confirmed push starts the next goal from the published SHA. A failed
 run, missing push confirmation or change of project, branch or push mode stops
 the sequence. In `branch` and `off` modes one assembly handles the list so all
 steps share the same history.
@@ -406,8 +410,11 @@ between Telegram accepting a report and the gateway acknowledging delivery can
 repeat that report. Queues from older gateway versions cannot be recovered.
 
 Admins can read or set the same mode with `GET` or `PUT /v1/projects/demo/push-mode`.
-The PUT body is a JSON string. API clients opt in with `auto_push: true` and
-`post_merge_review: true` on `POST /v1/assembly`. The explicit `github_push`
+The PUT body is a JSON string and preserves the approval policy.
+Use `GET` or `PUT /v1/projects/demo/push-settings` for both fields together,
+for example `{"mode":"branch","approval":"manual"}`. API clients opt in with
+`auto_push: true` on `POST /v1/assembly`. Explicit `post_merge_review: true`
+adds a verifier even for automatic publication. The explicit `github_push`
 collector and PR workflow is a separate option.
 
 The Telegram report distinguishes build success from publication. If the branch

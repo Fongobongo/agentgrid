@@ -252,6 +252,12 @@ impl Store {
                             att.is_some_and(|a| a.has_patch),
                         )
                     }
+                    None if s.role == WorkflowRole::Verifier && s.status == WorkflowStepStatus::Pending
+                        && sqlx::query_scalar::<_, bool>(
+                            "SELECT EXISTS(SELECT 1 FROM approvals WHERE scope='assembly_publish'
+                             AND step_run_id=? AND status='pending')"
+                        ).bind(&s.id).fetch_one(&self.pool).await? =>
+                        (None, "awaiting_publication_approval".into(), None, None, None, None, false),
                     None => (None, "pending".to_string(), None, None, None, None, false),
                 };
             out.push(agentgrid_common::StepProjection {

@@ -201,9 +201,12 @@ fn queue_reasons(steps: &[Value]) -> String {
 
 pub(super) fn workers(steps: &[Value], status: &str, overview: Option<&str>) -> String {
     let tasks: Vec<_> = steps.iter().filter(|s| worker(s)).collect();
+    let mut out = String::new();
+    if steps.iter().any(|s| s["verdict"] == "awaiting_publication_approval") {
+        out.push_str("Waiting for manual publication approval · /approvals\n");
+    }
     let queued_checks = steps.iter().filter(|s| queued_non_worker(s)).count();
     let count = |st: &str| tasks.iter().filter(|s| state(s) == st).count();
-    let mut out = String::new();
     if tasks.len() < steps.len() {
         let done = steps.iter().filter(|s| state(s) == "succeeded").count();
         let _ = writeln!(out, "Steps: {done} of {} completed", steps.len());

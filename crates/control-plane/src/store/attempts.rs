@@ -525,7 +525,7 @@ impl Store {
             .bind(&node_id)
             .execute(&mut *tx)
             .await?;
-        // Competitor plan 1.1 (diff review UI): on a successful completion,
+        // Competitor plan 1.1 (diff review UI): on a successful standalone completion,
         // create a pending patch-review approval so the operator must
         // acknowledge the `changes.patch` before the task is treated as
         // accepted. The task status stays `succeeded`; the approval records
@@ -565,7 +565,9 @@ impl Store {
             .to_string();
             sqlx::query(
                 "INSERT INTO approvals (id, task_id, attempt_id, session_id, permission, status, created_at, expires_at, step_run_id, scope) \
-                 VALUES (?, ?, ?, NULL, ?, 'pending', ?, ?, NULL, 'task_patch_review')",
+                 SELECT ?, ?, ?, NULL, ?, 'pending', ?, ?, NULL, 'task_patch_review'
+                 WHERE NOT EXISTS (SELECT 1 FROM role_runs rr JOIN workflow_steps s ON s.id=rr.step_run_id
+                 JOIN workflow_runs w ON w.id=s.run_id WHERE rr.task_id=? AND w.assembly=1)",
             )
             .bind(&approval_id)
             .bind(&task_id)
@@ -573,6 +575,7 @@ impl Store {
             .bind(&perm)
             .bind(&approval_now)
             .bind(&approval_expires)
+            .bind(&task_id)
             .execute(&mut *tx)
             .await?;
         }
