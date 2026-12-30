@@ -388,6 +388,38 @@ in any order, so the gateway bridge reconnects and the node retries CP access.
 
 ## Updates and rollback
 
+### Updating Control Plane while workers are busy
+
+For a single-node installation with a verified backup and a schema compatible
+with both releases, stage the release with `prepare.sh` as shown below. Build
+the selected images and start one updater from the repository root.
+
+```bash
+deploy/compose/production.sh build control-plane
+systemd-run --user --unit=agentgrid-update-cp --working-directory="$PWD" \
+  "$PWD/deploy/compose/update_cp.py"
+journalctl --user -fu agentgrid-update-cp
+```
+
+For a paired release, include `gateway` in the build command and append
+`--with-gateway` to the updater command. To run in the foreground, execute
+`deploy/compose/update_cp.py` directly. The updater uses the Compose environment
+selected by `production.sh`. With systemd, pass a custom environment path using
+`--setenv=AG_COMPOSE_ENV=/absolute/path` before the executable. Supply
+`--credentials FILE` for a custom private file containing `ADMIN_USER` and
+`ADMIN_PASS` (default `$AG_ROOT/credentials.env` for the standard layout).
+
+The updater waits indefinitely for assigned, running and validating tasks to
+finish. Queued work may remain. It checks the container and image IDs again,
+drains the node, rechecks activity, and activates only the selected services.
+It verifies readiness and binary hashes, attempts image rollback on failure
+and restores scheduling. The configurable `--startup-timeout` (900 seconds,
+0 for unlimited) applies only to readiness after restart. Monitor the journal
+until scheduling is restored. The transient unit requires a running user
+manager and does not survive a host reboot.
+
+### Full stack update
+
 At an idle point run `deploy/compose/checkpoint.sh` before rebuilding. Pass
 the installation root as the first argument for a custom location. It rejects
 active work, verifies a SQLite snapshot, archives essential state and tags
