@@ -109,6 +109,24 @@ class Update:
                 print("Retrying scheduling recovery:", error, flush=True)
                 time.sleep(4)
 
+    def prepare(self, build, rollback_tag):
+        self.check()
+        for service, (container, ref, previous, target, digest) in self.targets.items():
+            repo = ref.removesuffix(":latest")
+            if rollback_tag:
+                previous = image(repo + ":" + rollback_tag)
+                binary = "/usr/local/bin/agentgrid-" + service
+                actual = output(DC, "exec", "-T", service, "sha256sum", binary)
+                saved = output("docker", "run", "--rm", "--network=none", "--entrypoint",
+                               "sha256sum", previous, binary)
+                require(saved == actual, service + " rollback binary mismatch")
+                self.targets[service] = (container, ref, previous, target, digest)
+            output("docker", "tag", previous, repo + ":before-update")
+        if build:
+            subprocess.run([DC, "build", *self.services], check=True)
+            for service, (container, ref, previous, _, digest) in self.targets.items():
+                self.targets[service] = (container, ref, previous, image(ref), digest)
+
     def check(self):
         for service, (container, ref, _, target, _) in self.targets.items():
             require(output(DC, "ps", "-q", service) == container, service + " was replaced")
@@ -133,8 +151,6 @@ class Update:
 
     def deploy(self):
         print("Workers idle. Updating", *self.services, flush=True)
-        for _, ref, previous, _, _ in self.targets.values():
-            output("docker", "tag", previous, ref.removesuffix(":latest") + ":before-update")
         try:
             self.launch()
             for service, (_, _, _, _, digest) in self.targets.items():
@@ -154,6 +170,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--with-gateway", action="store_true")
     parser.add_argument("--credentials", type=Path)
+    parser.add_argument("--build", action="store_true", help="build staged images after saving rollback tags")
+    parser.add_argument("--rollback-tag", help="local tag of reconstructed rollback images")
     parser.add_argument("--startup-timeout", type=int, default=900,
                         help="seconds for CP readiness after restart, 0 disables this check's timeout")
     args = parser.parse_args()
@@ -164,6 +182,7 @@ def main():
                     args.credentials, args.startup_timeout)
     with (update.state.parent / ".update-cp.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        update.prepare(args.build, args.rollback_tag)
         db = sqlite3.connect((update.state / "control-plane.db").as_uri() + "?mode=ro", uri=True)
         when_idle(db, update.check, update.drain, update.deploy)
         print("Update verified and scheduling restored", flush=True)

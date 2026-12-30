@@ -56,6 +56,20 @@ class IdleDeployment(unittest.TestCase):
             cp.when_idle(self.db, Mock(), self.drain, self.deploy)
         self.assertEqual(self.transitions, [])
 
+    def test_preserve_old_image_before_rebuilding(self):
+        update = cp.Update.__new__(cp.Update)
+        update.targets = {"control-plane": ("cid", "cp", "previous", "previous", "digest")}
+        update.services = ["control-plane"]
+        update.check = Mock()
+        calls = []
+        with patch.object(cp, "output", lambda *args: calls.append(args)), patch.object(
+            cp.subprocess, "run", lambda args, **kw: calls.append(tuple(args))
+        ), patch.object(cp, "image", return_value="new"):
+            update.prepare(True, None)
+        self.assertEqual(calls, [("docker", "tag", "previous", "cp:before-update"),
+                                 (cp.DC, "build", "control-plane")])
+        self.assertEqual(update.targets["control-plane"][2:4], ("previous", "new"))
+
     def test_rollback_and_restore_scheduler(self):
         update = cp.Update.__new__(cp.Update)
         update.targets = {"control-plane": ("cid", "cp", "previous", "target", "digest")}

@@ -391,19 +391,22 @@ in any order, so the gateway bridge reconnects and the node retries CP access.
 ### Updating Control Plane while workers are busy
 
 For a single-node installation with a verified backup and a schema compatible
-with both releases, stage the release with `prepare.sh` as shown below. Build
-the selected images and start one updater from the repository root.
+with both releases, stage the release with `prepare.sh` as shown below. Start
+the updater from the repository root.
 
 ```bash
-deploy/compose/production.sh build control-plane
 systemd-run --user --unit=agentgrid-update-cp --working-directory="$PWD" \
-  "$PWD/deploy/compose/update_cp.py"
+  "$PWD/deploy/compose/update_cp.py" --build
 journalctl --user -fu agentgrid-update-cp
 ```
 
-For a paired release, include `gateway` in the build command and append
-`--with-gateway` to the updater command. To run in the foreground, execute
-`deploy/compose/update_cp.py` directly. The updater uses the Compose environment
+The `--build` option tags the running images for rollback before Compose
+replaces their tags. Omit it only for prebuilt images with the previous
+images still available locally. If an old image ID has disappeared, supply
+`--rollback-tag TAG` for trusted local images rebuilt from the prior release.
+The updater checks their binaries against the running containers.
+For a paired release, append `--with-gateway` to the updater command. To run in the foreground, execute
+`deploy/compose/update_cp.py --build` directly. The updater uses the Compose environment
 selected by `production.sh`. With systemd, pass a custom environment path using
 `--setenv=AG_COMPOSE_ENV=/absolute/path` before the executable. Supply
 `--credentials FILE` for a custom private file containing `ADMIN_USER` and
