@@ -3795,6 +3795,9 @@ fn fmt_run_summary(run_id: &str, status: &str, proj: &serde_json::Value, base: &
             }
         }
     }
+    if matches!(status, "running" | "pending") {
+        steps.retain(|s| assembly_report::state(s) != "running");
+    }
     for s in steps.iter().take(20) {
         let role = s["role"].as_str().unwrap_or("");
         let verdict = assembly_report::state(s);
@@ -4255,9 +4258,6 @@ fn assembly_progress(run_id: &str, projection: &serde_json::Value, elapsed: Dura
         .unwrap_or(elapsed);
     let mut text = format!("Assembly in progress · {} min\n", elapsed.as_secs() / 60);
     text.push_str(&assembly_report::workers(steps, "running", overview));
-    for s in steps.iter().filter(|s| !assembly_report::worker(s) && assembly_report::state(s) == "running").take(4) {
-        text.push_str(&format!("• {} running\n", assembly_report::label(s)));
-    }
     text.push_str(&format!("/show {run_id}"));
     text
 }
@@ -5472,7 +5472,7 @@ mod tests {
         let s = fmt_run_summary("wfr-1", "running", &proj, "http://localhost", None);
         assert!(s.contains("wfr-1"));
         assert!(s.contains("Tasks: 1 of 1 completed"));
-        assert!(s.contains("c [route unavailable] [Merge changes] running"));
+        assert!(s.contains("Collector · c [route unavailable] [Merge changes] · running"));
         let stalled = serde_json::json!({"steps": [
             {"step_id":"w2","role":"worker","status":"blocked","verdict":"pending"}
         ]});

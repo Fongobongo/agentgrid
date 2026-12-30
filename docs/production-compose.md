@@ -107,6 +107,13 @@ in an allowed chat. A restored watcher reports the current stage immediately.
 For ordinary assemblies, stage or assignment changes trigger an update at
 most once a minute. Unchanged runs retain the 30-minute progress interval.
 Ordered series keep their own delivery queue.
+
+Telegram progress and `/show` list assigned, running and validating executors
+across roles, including review, integration, monitoring and triage. The
+implementation task count is separate from the total step count. The regular
+slot count reflects configured concurrency and the front reserve. Placement
+can still be limited by node health, resources and dependencies. Work from
+other chats is counted anonymously.
 Use `/show wfr-…` with the full run ID for a current step breakdown. Intermediate
 agent instructions and plans remain available in the control plane.
 For a failed assembly, use `/why wfr-…` with the full run ID to see the failed

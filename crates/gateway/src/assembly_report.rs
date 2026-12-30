@@ -22,7 +22,28 @@ pub(super) fn state(s: &Value) -> &str {
     }
 }
 
+pub(super) fn executor_role(s: &Value) -> &str {
+    match s["role"].as_str() {
+        Some("monitor") => "Monitor",
+        Some("triage") => "Triage",
+        _ if s["step_id"] == "front" => "Reception",
+        Some("architect") => "Architect",
+        Some("reviewer") => "Reviewer",
+        Some("verifier") => "Verifier",
+        Some("integrator") => "Integrator",
+        Some("collector") => "Collector",
+        _ if worker(s) => "Worker",
+        _ => "Executor",
+    }
+}
+
 pub(super) fn description(s: &Value) -> &str {
+    match s["role"].as_str() {
+        Some("monitor") => return "Check progress",
+        Some("reviewer") => return "Review changes",
+        Some("triage") => return "Diagnose failure",
+        _ => {}
+    }
     match s["step_id"].as_str() {
         Some("front") => return "Review the request",
         Some("arch") => return "Plan the work",
@@ -181,22 +202,25 @@ fn queue_reasons(steps: &[Value]) -> String {
 pub(super) fn workers(steps: &[Value], status: &str, overview: Option<&str>) -> String {
     let tasks: Vec<_> = steps.iter().filter(|s| worker(s)).collect();
     let queued_checks = steps.iter().filter(|s| queued_non_worker(s)).count();
-    if tasks.is_empty() && queued_checks == 0 {
-        return overview.unwrap_or_default().to_owned();
-    }
     let count = |st: &str| tasks.iter().filter(|s| state(s) == st).count();
-    let mut out = format!(
-        "Tasks: {} of {} completed\n",
-        count("succeeded"),
-        tasks.len()
-    );
+    let mut out = String::new();
+    if tasks.len() < steps.len() {
+        let done = steps.iter().filter(|s| state(s) == "succeeded").count();
+        let _ = writeln!(out, "Steps: {done} of {} completed", steps.len());
+    }
+    if !tasks.is_empty() {
+        let _ = writeln!(out, "Tasks: {} of {} completed (implementation)", count("succeeded"), tasks.len());
+    }
     if let Some(summary) = overview {
         out.push_str(summary);
     } else if matches!(status, "running" | "pending") {
         out.push_str("Global worker status unavailable. This assembly only:\n");
-        for s in tasks.iter().filter(|s| state(s) == "running").take(8) {
-            let _ = writeln!(out, "• {} · running", label(s));
+        for s in steps.iter().filter(|s| state(s) == "running") {
+            let _ = writeln!(out, "• {} · {} · running", executor_role(s), label(s));
         }
+    }
+    if tasks.is_empty() && queued_checks == 0 {
+        return out;
     }
     if count("pending") + queued_checks > 0 && matches!(status, "running" | "pending") {
         let _ = writeln!(out, "Queue here: {}", queue_reasons(steps));
