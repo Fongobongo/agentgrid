@@ -32,7 +32,7 @@ use crate::sandbox;
 use crate::validation::run_validation;
 
 /// Keep the assembled commit reachable even when push is unavailable. The
-/// optional verifier must approve the exact commit the node prepared.
+/// review must explicitly approve the same commit the node prepared.
 pub(super) async fn finish_assembly(
     cfg: &Config,
     assignment: &Assignment,

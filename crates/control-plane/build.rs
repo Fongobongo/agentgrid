@@ -19,5 +19,6 @@ fn main() {
             })
             .expect("create placeholder web/dist");
     }
+    println!("cargo:rerun-if-changed=migrations");
     println!("cargo:rerun-if-changed=../../web/dist/index.html");
 }

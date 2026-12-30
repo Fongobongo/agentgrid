@@ -149,6 +149,40 @@ impl Store {
                 assignment.adapter_env_overrides.insert(key.into(), jobs.clone());
             }
         }
+        if assignment.workflow_role.as_deref() == Some("collector") {
+            assignment.publication = sqlx::query_as::<_, (String, String)>(
+                "SELECT w.id, w.push_mode FROM role_runs rr JOIN workflow_steps s ON s.id=rr.step_run_id \
+                 JOIN workflow_runs w ON w.id=s.run_id WHERE rr.task_id=? AND w.push_mode IN ('default','branch') \
+                 AND w.assembly=1 AND w.status='running' AND s.status='running'
+                 AND w.post_merge_review=0 AND w.manual_push_approval=0 AND s.role='collector' AND s.step_id='collect'
+                 AND EXISTS (SELECT 1 FROM repositories r WHERE r.name=w.repository AND r.push_mode=w.push_mode)
+                 AND NOT EXISTS (SELECT 1 FROM workflow_steps other WHERE other.run_id=w.id \
+                 AND other.id<>s.id AND other.status NOT IN ('succeeded','skipped'))",
+            )
+            .bind(&assignment.task_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|(run_id, mode)| agentgrid_common::AssemblyPublish {
+                run_id, separate_branch: mode == "branch",
+            });
+        }
+        // Recheck the approved inputs and destination on every delivery.
+        // A disabled or retargeted project must never publish an old request.
+        if assignment.workflow_role.as_deref() == Some("verifier")
+            && !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM role_runs rr JOIN workflow_steps s ON s.id=rr.step_run_id
+                 JOIN workflow_runs w ON w.id=s.run_id JOIN repositories r ON r.name=w.repository
+                 WHERE rr.task_id=? AND s.status='running' AND w.push_mode IN ('default','branch')
+                 AND r.push_mode=w.push_mode
+                 AND (w.manual_push_approval=0 OR (json_array_length(s.depends_on)>0
+                   AND json_array_length(s.depends_on)=(SELECT COUNT(*) FROM publication_inputs i
+                     WHERE i.step=s.id AND EXISTS (SELECT 1 FROM approvals p
+                      WHERE p.scope='assembly_publish' AND p.step_run_id=i.step
+                      AND p.attempt_id=i.attempt AND p.permission=i.permission AND p.status='allowed')))))",
+            ).bind(&assignment.task_id).fetch_one(&self.pool).await?
+        {
+            return Ok(());
+        }
         if matches!(assignment.workflow_role.as_deref(), Some("worker" | "integrator"))
             && self.limits.assembly_worker_timeout_secs.is_none()
         {
@@ -161,19 +195,12 @@ impl Store {
             .fetch_one(&self.pool)
             .await?;
         }
-        if matches!(assignment.workflow_role.as_deref(), Some("verifier" | "collector")) {
+        if assignment.workflow_role.as_deref() == Some("verifier") {
             assignment.publication = sqlx::query_as::<_, (String, String)>(
                 "SELECT w.id, w.push_mode FROM role_runs rr JOIN workflow_steps s ON s.id=rr.step_run_id \
                  JOIN workflow_runs w ON w.id=s.run_id WHERE rr.task_id=? AND w.push_mode IN ('default','branch') \
-                 AND w.assembly=1 AND w.status='running' AND s.status='running'
-                 AND ((w.post_merge_review=0 AND s.role='collector' AND s.step_id='collect')
-                   OR (w.post_merge_review=1 AND s.role='verifier'
-                   AND (s.step_id='verify' OR (s.repair_round>0 AND s.step_id='verify-r'||s.repair_round))))
-                 AND (w.manual_push_approval=0 OR (json_array_length(s.depends_on)>0
-                   AND json_array_length(s.depends_on)=(SELECT COUNT(*) FROM publication_inputs i
-                     WHERE i.step=s.id AND EXISTS (SELECT 1 FROM approvals p
-                      WHERE p.scope='assembly_publish' AND p.step_run_id=i.step
-                      AND p.attempt_id=i.attempt AND p.permission=i.permission AND p.status='allowed'))))
+                 AND w.assembly=1 AND w.post_merge_review=1 AND w.status='running' \
+                 AND (s.step_id='verify' OR (s.repair_round>0 AND s.step_id='verify-r'||s.repair_round)) \
                  AND NOT EXISTS (SELECT 1 FROM workflow_steps other WHERE other.run_id=w.id \
                  AND other.id<>s.id AND other.status NOT IN ('succeeded','skipped'))",
             )

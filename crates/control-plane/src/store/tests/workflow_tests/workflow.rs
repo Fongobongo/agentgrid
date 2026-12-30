@@ -1627,7 +1627,7 @@ async fn assembly_publication_honors_project_policy_and_survives_redelivery() {
         assert_eq!(budget.max_wall_seconds.is_none(), monitored && !timed);
         assert_eq!(budget.max_rounds, Some(50));
         assert_eq!(run.post_merge_review, reviewed);
-        store.set_project_push_settings("demo", "off", "automatic").await.unwrap();
+        store.set_project_push_settings("demo", mode, "automatic").await.unwrap();
         for step in ["front", "arch", "worker", "collect", "verify"] {
             if step == "verify" && !reviewed { break; }
             if step == "worker" {
@@ -1680,6 +1680,15 @@ async fn assembly_publication_honors_project_policy_and_survives_redelivery() {
                 .unwrap()
                 .pop()
                 .unwrap();
+            assert_eq!(a.publication, replay.publication);
+            let final_step = if reviewed { "verify" } else { "collect" };
+            let expected_push = (step == final_step && mode != "off").then(|| agentgrid_common::AssemblyPublish {
+                run_id: run.id.clone(),
+                separate_branch: mode == "branch",
+            });
+            assert_eq!(a.publication, expected_push);
+            store.set_project_push_mode("demo", "off").await.unwrap();
+            let a = store.unacked_assignments("n1").await.unwrap().pop().unwrap();
             let expected = if timed && step == "worker" { 10_800 } else { 3600 };
             assert_eq!(a.monitor_managed, monitored && !timed && step == "worker");
             assert_eq!(a.monitor_managed, replay.monitor_managed);
@@ -1687,21 +1696,17 @@ async fn assembly_publication_honors_project_policy_and_survives_redelivery() {
             assert_eq!(replay.timeout_secs, expected, "redelivered {step}");
             assert_eq!(a.read_only, matches!(step, "front" | "arch" | "verify"));
             assert_eq!(a.read_only, replay.read_only);
-            assert_eq!(a.publication, replay.publication);
             assert_eq!(a.upstream_commits, replay.upstream_commits);
-            if step == (if reviewed { "verify" } else { "collect" }) && mode != "off" {
-                assert_eq!(a.read_only, reviewed);
+            if step == "verify" {
+                assert!(a.read_only);
                 assert_eq!(a.default_branch, "trunk");
-                assert_eq!(
-                    a.publication.unwrap(),
-                    agentgrid_common::AssemblyPublish {
-                        run_id: run.id.clone(),
-                        separate_branch: mode == "branch",
-                    }
-                );
+                // Mode was flipped to `off` after run creation, so even an old
+                // push request must not be assigned publication.
+                assert!(a.publication.is_none());
             } else {
                 assert!(a.publication.is_none());
             }
+            store.set_project_push_mode("demo",mode).await.unwrap();
             store.ack_attempt(&a.attempt_id).await.unwrap();
             if step == "verify" {
                 store.ingest_events(&a.attempt_id, &IngestEventsRequest { events: vec![IncomingEvent {

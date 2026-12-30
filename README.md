@@ -360,7 +360,8 @@ A Telegram project build or `/assemble` with a selected project requests automat
 publication to the registered GitHub repository's default branch. The project
 **Publication approval** setting applies to new assemblies. The default
 (`automatic`) publishes the final collector commit after successful checks.
-Plan approval and verification tasks in the plan remain independent.
+Disabling push or changing its destination mode before assignment or redelivery
+withholds publication. Plan approval and verification tasks remain independent.
 Choose `verifier` to require an extra read-only review with an explicit
 `APPROVE` on an unchanged commit. Choose `manual` to also inspect and allow
 the inputs to that review in **Approvals** or Telegram `/approvals`. Denial
