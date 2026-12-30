@@ -48,11 +48,17 @@ pub(super) async fn collect(store: &Store, task: &str) -> Result<Option<Evidence
         patches.push(String::from_utf8(bytes)?);
     }
     let outputs: Vec<String> = sqlx::query_scalar(
-        "SELECT substr(json_extract(payload,'$.result'),1,65536) FROM task_events
+        "SELECT substr(CASE json_type(payload,'$.result')
+             WHEN 'text' THEN json_extract(payload,'$.result')
+             WHEN 'object' THEN (SELECT group_concat(json_extract(block.value,'$.text'),char(10))
+                FROM json_each(payload,'$.result.content') block
+                WHERE CASE WHEN block.type='object' THEN json_extract(block.value,'$.type')='text' END)
+             END,1,65536) AS output
+         FROM task_events
          WHERE attempt_id=(SELECT id FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1)
-         AND type='tool' AND json_extract(payload,'$.error') IS NULL
-         AND typeof(json_extract(payload,'$.result'))='text'
-         AND (payload LIKE '%passed%' OR payload LIKE '% ... ok%' OR payload LIKE '%PASS %')
+         AND type='tool' AND COALESCE(json_extract(payload,'$.error'),0)=0
+         AND COALESCE(json_extract(payload,'$.result.isError'),0)=0
+         AND (output LIKE '%passed%' OR output LIKE '% ... ok%' OR output LIKE '%PASS %')
          ORDER BY sequence DESC LIMIT 64",
     )
     .bind(task)
@@ -119,7 +125,11 @@ fn passed(outputs: &[String]) -> BTreeSet<&str> {
             } else if let Some(name) = line
                 .strip_prefix("test ")
                 .and_then(|l| l.strip_suffix(" ... ok"))
-                .or_else(|| line.strip_suffix(" PASSED"))
+                .or_else(|| {
+                    line.split_once(" PASSED").and_then(|(name, tail)| {
+                        (tail.trim().is_empty() || tail.trim().starts_with('[')).then_some(name)
+                    })
+                })
                 .or_else(|| {
                     line.strip_prefix("--- PASS: ")
                         .and_then(|l| l.split_whitespace().next())

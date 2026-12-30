@@ -2964,6 +2964,13 @@ async fn output_split_plain_worker_does_not_repeat_or_recurse() {
 }
 #[tokio::test]
 async fn partial_review_progress_splits_issues_and_cannot_reuse_a_pass() {
+    for nested in [false, true] {
+        check_tool_evidence(nested, false).await;
+        check_tool_evidence(nested, true).await;
+    }
+}
+
+async fn check_tool_evidence(nested: bool, error: bool) {
     let store = temp_store().await;
     let tpl = store
         .create_workflow_template(
@@ -3004,9 +3011,15 @@ async fn partial_review_progress_splits_issues_and_cannot_reuse_a_pass() {
             .await
             .unwrap();
         let report = format!("REJECT {round}\n### Recovery\nretry_job still fails on restart\n### Persistence\nmissing state");
+        let output = "test persistence::test_restart ... ok";
+        let result = if nested {
+            serde_json::json!({"content":[{"type":"text","text":"running tests"},{"type":"text","text":output}]})
+        } else {
+            serde_json::json!(output)
+        };
         store.ingest_events(&a.attempt_id, &IngestEventsRequest { events: vec![
             IncomingEvent {sequence:1,r#type:agentgrid_common::EventType::Tool,
-                payload:serde_json::json!({"result":"test persistence::test_restart ... ok"})},
+                payload:serde_json::json!({"result":result,"error":error})},
             IncomingEvent {sequence:2,r#type:agentgrid_common::EventType::Result,
                 payload:serde_json::json!({"text":report})},
         ]}).await.unwrap();
@@ -3022,7 +3035,7 @@ async fn partial_review_progress_splits_issues_and_cannot_reuse_a_pass() {
         let outcome = store
             .operator_recovery(&run.id, &a.task_id, "auto-fix", r#"{"starts":[1]}"#, 45)
             .await;
-        if round == 3 {
+        if round == 3 || (round == 2 && error) {
             assert_eq!(options["review_checks"], serde_json::json!([]));
             assert!(outcome.is_err());
             break;
