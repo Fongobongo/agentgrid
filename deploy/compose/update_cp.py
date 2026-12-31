@@ -37,20 +37,25 @@ def active(db):
 
 
 def node_id(db):
-    nodes = db.execute("SELECT id, drained FROM nodes WHERE status='online'").fetchall()
-    require(len(nodes) == 1 and not nodes[0][1], "Expected one online, undrained node")
-    return nodes[0][0]
+    nodes = db.execute(
+        "SELECT id, drained, status FROM nodes WHERE status IN ('online','degraded')"
+    ).fetchall()
+    require(len(nodes) == 1 and not nodes[0][1], "Expected one connected, undrained node")
+    return nodes[0][0], nodes[0][2]
 
 
 def when_idle(db, check, drain, deploy):
-    node = node_id(db)
+    node, _ = node_id(db)
     print("Waiting for idle workers without a deadline", flush=True)
     while True:
-        if active(db):
+        current, status = node_id(db)
+        require(current == node, "Node changed while waiting")
+        if status == "degraded" or active(db):
             time.sleep(2)
             continue
         check()
-        require(node_id(db) == node, "Node changed while waiting")
+        if node_id(db) != (node, "online"):
+            continue
         mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM, signal.SIGINT})
         try:
             drain(node, True)

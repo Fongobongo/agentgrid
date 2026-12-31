@@ -22,6 +22,18 @@ class IdleDeployment(unittest.TestCase):
         self.transitions.append(value)
         self.db.execute("UPDATE nodes SET drained=? WHERE id=?", (value, node))
 
+    def test_wait_for_resource_pressure_to_clear(self):
+        self.db.execute("UPDATE nodes SET status='degraded'")
+
+        def recover(seconds):
+            self.assertEqual(self.transitions, [])
+            self.db.execute("UPDATE nodes SET status='online'")
+
+        with patch.object(cp.time, "sleep", recover):
+            cp.when_idle(self.db, Mock(), self.drain, self.deploy)
+        self.assertEqual(self.transitions, [True, False])
+        self.deploy.assert_called_once()
+
     def test_long_work_and_assignment_race(self):
         self.db.execute("UPDATE tasks SET status='running'")
         elapsed = 0
