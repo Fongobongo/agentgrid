@@ -1679,6 +1679,9 @@ pub struct WorkflowRunWithSteps {
 /// the node it is assigned to, and the latest attempt verdict.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StepProjection {
+    /// Completed or in-flight free route checks and next due time (Unix seconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_wait: Option<RouteWait>,
     pub step_id: String,
     pub role: WorkflowRole,
     pub status: WorkflowStepStatus,
@@ -1716,6 +1719,13 @@ pub struct StepProjection {
     /// Latest `result` event text of the step's task, truncated (plan 3.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouteWait {
+    pub rounds: i64,
+    pub due: i64,
+    pub limit: u32,
 }
 
 /// Live projection of a workflow run's Loop Engineering budget state: the

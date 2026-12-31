@@ -11,6 +11,9 @@ pub(super) fn worker(s: &Value) -> bool {
 }
 
 pub(super) fn state(s: &Value) -> &str {
+    if s["route_wait"].is_object() {
+        return "waiting for free route";
+    }
     // A dispatched workflow step can still be queued for a node or retry.
     match s["status"].as_str() {
         Some(status @ ("failed" | "blocked" | "cancelled" | "skipped" | "succeeded")) => status,
@@ -202,6 +205,15 @@ fn queue_reasons(steps: &[Value]) -> String {
 pub(super) fn workers(steps: &[Value], status: &str, overview: Option<&str>) -> String {
     let tasks: Vec<_> = steps.iter().filter(|s| worker(s)).collect();
     let mut out = String::new();
+    for step in steps.iter().filter(|s| s["route_wait"].is_object()) {
+        let wait = &step["route_wait"];
+        let limit = match wait["limit"].as_u64().unwrap_or(0) {
+            0 => "unlimited".to_owned(),
+            n => n.to_string(),
+        };
+        let _ = writeln!(out, "Waiting for a free model · {} · checks {} / {limit}",
+            label(step), wait["rounds"].as_u64().unwrap_or(0));
+    }
     if steps.iter().any(|s| s["verdict"] == "awaiting_publication_approval") {
         out.push_str("Waiting for manual publication approval · /approvals\n");
     }
@@ -252,6 +264,16 @@ pub(super) fn workers(steps: &[Value], status: &str, overview: Option<&str>) -> 
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn route_wait_is_visible_without_an_active_worker() {
+        let steps = [json!({"step_id":"w2","status":"blocked","role":"worker",
+            "route_wait":{"rounds":3,"limit":0}})];
+        let text = workers(&steps, "running", None);
+        assert!(text.contains("Waiting for a free model"));
+        assert!(text.contains("3 / unlimited"));
+        assert!(!text.contains("Blocked:"));
+    }
+
     #[test]
     fn assigned_tasks_are_distinct_from_the_queue() {
         let steps = vec![

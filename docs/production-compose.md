@@ -133,12 +133,30 @@ fallback policy. Each switch rechecks the configured chain and selects an
 enabled, probe-verified free route that is currently unblocked. The control
 plane excludes routes already tried on this step, including after a restart.
 Workers, integrators and collectors without a configured chain can inherit
-the front chain. An explicitly empty chain disables inheritance. If a provider
-failure leaves no automatic action, the gateway requests one fresh check per
-failed task of untried free fallbacks previously throttled with HTTP 429 or
-a runtime rate limit. Active cooldowns still apply. The control plane checks
-eligibility again after probing. Inspecting options alone never probes. Exhausted
-routes or budgets leave the assembly paused.
+the front chain. An explicitly empty chain disables inheritance.
+
+### Waiting for free routes
+
+In Control Plane, open **Model catalog** and set **Free route retry limit**.
+The default of **0** waits indefinitely. A positive value pauses a step after
+that many rounds without a usable route. The setting is also available as
+`route_retry_limit` on `/v1/model-catalog/check/settings`.
+
+Once the eligible free routes have failed, the assembly stays running and
+the step waits without occupying a worker. The first check is due after one
+minute. Subsequent checks back off to two, four, eight and then sixteen
+minutes. A round probes the enabled free entries in the configured chain,
+including previously attempted entries. A cooldown skips that entry. If all
+are cooling down, the scheduler checks again later without counting a round.
+The scheduler rechecks the chain, tier and failed task before dispatching.
+A probe followed by another provider failure keeps the step's counter.
+
+SQLite preserves the schedule across restarts. Telegram shows the waiting
+step and check count. Cancellation, explicit retry restrictions, workflow
+budgets and publication checks still apply. An empty chain or a chain with
+no enabled free entries requires configuration. Inspecting options alone
+never probes. Older stopped runs can use the refresh action to recheck
+throttled routes.
 
 Other task retries still follow the project's configured model chain,
 including any paid models already in that chain.

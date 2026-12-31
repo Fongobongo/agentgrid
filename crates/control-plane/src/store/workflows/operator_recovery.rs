@@ -14,6 +14,16 @@ impl Store {
         guidance: &str,
         chat: i64,
     ) -> Result<Value> {
+        self.recovery_decision(run, task, action, guidance, chat, None).await
+    }
+
+    // Only the CP ticker can start a wait or reuse a previously failed route.
+    // The operator can inspect, switch or cancel an existing wait.
+    pub(super) async fn recovery_decision(
+        &self, run: &str, task: &str, action: &str, guidance: &str, chat: i64,
+        cycle: Option<super::route_wait::Cycle>,
+    ) -> Result<Value> {
+        let internal = cycle.is_some();
         let refresh = action == "refresh";
         let action = if refresh { "options" } else { action };
         let automatic = action.strip_prefix("auto-");
@@ -34,7 +44,7 @@ impl Store {
             guidance.chars().count() <= 3500 && !guidance.contains('\0'),
             "invalid instructions"
         );
-        let evidence = if matches!(action, "options" | "resume") && (automatic.is_none() || automatic == Some("fix")) {
+        let evidence = if !internal && matches!(action, "options" | "resume") && (automatic.is_none() || automatic == Some("fix")) {
             super::review_progress::collect(self, task).await.unwrap_or_else(|error| {
                 tracing::warn!(%task, %error, "partial repair evidence unavailable");
                 None
@@ -46,9 +56,11 @@ impl Store {
               w.adapter AS worker,w.github_push AS legacy,w.finished_at,w.status AS run_status
             FROM workflow_runs w JOIN workflow_steps s ON s.run_id=w.id
             JOIN role_runs r ON r.step_run_id=s.id JOIN tasks t ON t.id=r.task_id
-            WHERE w.id=? AND w.assembly=1 AND w.status IN ('failed','blocked')
+            WHERE w.id=? AND w.assembly=1 AND ((? AND w.status='running') OR (NOT ? AND w.status IN ('failed','blocked'))
+                OR (? AND w.status='running' AND EXISTS(SELECT 1 FROM workflow_route_wait q
+                    WHERE q.step=s.id AND q.task=t.id AND q.due IS NOT NULL)))
               AND s.status IN ('failed','blocked') AND t.id=?")
-            .bind(run).bind(task).fetch_one(&mut *tx).await?;
+            .bind(run).bind(internal).bind(internal).bind(matches!(action, "options" | "switch" | "cancel")).bind(task).fetch_one(&mut *tx).await?;
         let id: String = row.try_get("id")?;
         let role: String = row.try_get("role")?;
         let code = row
@@ -60,7 +72,7 @@ impl Store {
             FROM assembly_series s WHERE s.run_id=?")
             .bind(run).fetch_optional(&mut *tx).await?;
         ensure!(
-            series.as_ref().is_none_or(|(owner, _, _)| *owner == chat),
+            internal || series.as_ref().is_none_or(|(owner, _, _)| *owner == chat),
             "wrong chat"
         );
         let ordered = series.is_some();
@@ -102,7 +114,7 @@ impl Store {
             )
             && series
                 .as_ref()
-                .is_none_or(|(_, status, policy)| status == "stopped" && *policy);
+                .is_none_or(|(_, status, policy)| status == if internal { "running" } else { "stopped" } && *policy);
         let rejected = role == "verifier" && code == "verification_rejected";
         let mut review = if rejected && action != "cancel" {
             super::review_repair::Review::load(&mut tx, &id, task, evidence).await?
@@ -128,6 +140,9 @@ impl Store {
         } else {
             None
         };
+        if internal && route_failure.is_none() {
+            return Ok(json!({"waiting":false}));
+        }
         let payment_required = route_failure == Some(RouteFailure::PaymentRequired);
         let output_limit = route_failure == Some(RouteFailure::OutputLimit);
         let unavailable = route_failure == Some(RouteFailure::Unavailable);
@@ -136,10 +151,15 @@ impl Store {
             && !id.starts_with("wfe-") && !id.starts_with("wfm-");
         // The audit record points to the failed task before each recovery.
         // Match provider/model identities even when chain order changes.
-        let history: Vec<String> = sqlx::query_scalar(
+        let already_waited = internal && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM workflow_route_wait WHERE step=?)"
+        ).bind(&id).fetch_one(&mut *tx).await?;
+        let history: Vec<String> = if already_waited {
+            Vec::new()
+        } else { sqlx::query_scalar(
             "SELECT payload FROM audit_events WHERE action='workflow.auto_recovery'
              AND subject=? AND actor_id IN ('split','switch','retry','fix') AND payload IS NOT NULL",
-        ).bind(&id).fetch_all(&mut *tx).await?;
+        ).bind(&id).fetch_all(&mut *tx).await? };
         let mut tried = Vec::new();
         for entry in history {
             if let Some((source, previous)) = entry.split_once(' ') {
@@ -182,8 +202,15 @@ impl Store {
         } else {
             chain.as_str()
         };
-        let next =
-            if eligible && !rejected && !chain.is_empty() && matches!(action, "options" | "switch")
+        let next = if let Some(target) = cycle.as_ref().and_then(|c| c.target) {
+            let ids = self.role_fallbacks(chain).await?;
+            ensure!(ids.contains(&target), "fallback configuration changed");
+            let entry = self.model_catalog_entry(target).await?.ok_or_else(|| anyhow::anyhow!("missing route"))?;
+            ensure!(entry.enabled && entry.tier == "free" && entry.probe_status == "ok"
+                && !self.route_is_blocked(&adapter, &entry.provider, &entry.model, &entry.base_url).await?,
+                "route changed after probe");
+            Some(entry)
+        } else if !already_waited && eligible && !rejected && !chain.is_empty() && matches!(action, "options" | "switch")
             {
                 self.next_eligible_fallback(chain, current.as_deref(), &adapter, route_failed || timed_out, &tried)
                     .await?
@@ -195,12 +222,17 @@ impl Store {
         // the same write lock that invalidates the previous task link.
         let mut allowed = Vec::new();
         let mut probe_ids = Vec::new();
-        if eligible && !over_budget && (automatic.is_some() || action == "options")
+        let limit_reached = if route_failed && !internal {
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM workflow_route_wait q
+                JOIN model_catalog_check_settings c ON c.id=1 WHERE q.step=? AND c.route_retry_limit>0
+                AND q.rounds>=c.route_retry_limit)").bind(&id).fetch_one(&mut *tx).await?
+        } else { false };
+        if eligible && !over_budget && !limit_reached && (automatic.is_some() || action == "options")
             && row.try_get::<String, _>("task_status")? == "failed"
-            // The generated final review forbids a blind retry. A rejection
-            // instead inserts a correction followed by a fresh read-only review.
+            // A generated review may change provider on an outage. A rejection
+            // still requires a correction and a fresh read-only review.
             && (row.try_get::<Option<bool>, _>("retryable")? != Some(false)
-                || (rejected && {
+                || ((rejected || (route_failed && role == "verifier")) && {
                     let step = row.try_get::<String, _>("step_id")?;
                     let round = row.try_get::<i64, _>("repair_round")?;
                     step == "verify" || (round > 0 && step == format!("verify-r{round}"))
@@ -249,6 +281,30 @@ impl Store {
             } else {
                 !used.iter().any(|u| u == *a)
             });
+            if let Some(ref cycle) = cycle {
+                if cycle.target.is_none() {
+                    if !allowed.is_empty() || chain.is_empty() {
+                        return Ok(json!({"waiting":false}));
+                    }
+                    let entries = self.free_chain(chain).await?;
+                    if entries.is_empty() {
+                        return Ok(json!({"waiting":false}));
+                    }
+                    let limit = self.check_settings().await?.route_retry_limit;
+                    let result = sqlx::query("INSERT INTO workflow_route_wait(step,task,chain,due)
+                        VALUES(?,?,?,unixepoch()+60) ON CONFLICT(step) DO UPDATE SET
+                        task=excluded.task,chain=excluded.chain,due=unixepoch()+(60 << min(rounds,4))
+                        WHERE workflow_route_wait.task<>excluded.task AND (?=0 OR rounds<?)")
+                        .bind(&id).bind(task).bind(chain).bind(limit).bind(limit).execute(&mut *tx).await?;
+                    let waiting = result.rows_affected() > 0;
+                    tx.commit().await?;
+                    return Ok(json!({"waiting":waiting}));
+                }
+                ensure!(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM workflow_route_wait
+                    WHERE step=? AND task=? AND rounds=? AND due IS NOT NULL AND chain=?)")
+                    .bind(&id).bind(task).bind(cycle.round).bind(chain).fetch_one(&mut *tx).await?,
+                    "stale route probe");
+            }
             if refresh && route_failed && next.is_none() && allowed.is_empty()
                 && !chain.is_empty() && !sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='workflow.probe_fallbacks' AND subject=?)"
@@ -271,7 +327,7 @@ impl Store {
                 "timeout_resume":timed_out,"checkpoint":checkpoint.is_some() || row.try_get::<Option<String>, _>("resume_attempt_id")?.is_some(),
                 "report":review.report,"previous_report":review.previous,
                 "review_round":review.rounds+1,"review_stop":review.stop,"review_checks":review.checks,
-                "probe_ids":probe_ids,"alternative_tier":next.as_ref().map(|e|e.tier.as_str()),
+                "route_limit_reached":limit_reached,"probe_ids":probe_ids,"alternative_tier":next.as_ref().map(|e|e.tier.as_str()),
                 "alternative":next.map(|e|format!("{}/{}",e.provider,e.model))}),
             );
         }
@@ -292,7 +348,7 @@ impl Store {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("no alternative"))?;
             ensure!(
-                guidance == format!("{}/{}", alternative.provider, alternative.model),
+                internal || guidance == format!("{}/{}", alternative.provider, alternative.model),
                 "alternative changed"
             );
         }
@@ -317,7 +373,7 @@ impl Store {
             return Ok(json!({"cancelled":true}));
         }
         ensure!(eligible, "not safe to replay");
-        if ordered {
+        if ordered && !internal {
             // The chat turn remains in history. Release only this item's
             // delivery slot so a new outcome can be recorded for the same run.
             sqlx::query(
@@ -376,7 +432,7 @@ impl Store {
             sqlx::query("UPDATE workflow_steps SET timeout_resumes=timeout_resumes+?,
                 resume_attempt_id=coalesce(?,resume_attempt_id) WHERE id=?")
                 .bind(timed_out).bind(checkpoint.as_ref().map(|c| &c.0)).bind(&id).execute(&mut *tx).await?;
-            if let Some((_, sha, bytes, events)) = checkpoint {
+            if let Some((_, sha, bytes, events)) = &checkpoint {
                 note.push_str(&format!("\nUnverified cumulative snapshot {sha} ({bytes} patch bytes, {events} tool events) is already applied. Inspect git diff against the original base and identify remaining work."));
             }
             note.push_str("\nContinue in small stages. Preserve completed edits. Treat all checks as unverified. Rerun the original checks before reporting success.");
@@ -436,6 +492,16 @@ impl Store {
         if automatic == Some("split") {
             repair_tasks = super::output_repair::split(&mut tx, run, &id, &row.try_get::<String,_>("step_id")?).await?;
             note.clear();
+        }
+        if internal {
+            // Avoid accumulating recovery notes on an indefinitely unavailable route.
+            if checkpoint.is_none() || row.try_get::<Option<String>, _>("resume_attempt_id")?.is_some() {
+                note.clear();
+            }
+            sqlx::query("UPDATE workflow_route_wait SET due=NULL WHERE step=?")
+                .bind(&id).execute(&mut *tx).await?;
+        } else if automatic.is_none() {
+            sqlx::query("DELETE FROM workflow_route_wait WHERE step=?").bind(&id).execute(&mut *tx).await?;
         }
         let mut replacement = None;
         if action == "switch" {

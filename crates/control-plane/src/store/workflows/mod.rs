@@ -72,6 +72,7 @@ mod query;
 mod assembly_plan;
 mod conflict_recovery;
 mod operator_recovery;
+mod route_wait;
 mod runs;
 mod schedules;
 mod series;

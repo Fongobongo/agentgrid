@@ -260,7 +260,16 @@ impl Store {
                         (None, "awaiting_publication_approval".into(), None, None, None, None, false),
                     None => (None, "pending".to_string(), None, None, None, None, false),
                 };
+            let route_wait = if s.status == WorkflowStepStatus::Blocked
+                && run.status == agentgrid_common::WorkflowRunStatus::Running {
+                sqlx::query_as::<_, (i64, i64, u32)>(
+                    "SELECT rounds,due,COALESCE((SELECT route_retry_limit FROM model_catalog_check_settings WHERE id=1),0)
+                     FROM workflow_route_wait WHERE step=? AND task=? AND due IS NOT NULL"
+                ).bind(&s.id).bind(&task_id).fetch_optional(&self.pool).await?
+                    .map(|(rounds, due, limit)| agentgrid_common::workflow::RouteWait { rounds, due, limit })
+            } else { None };
             out.push(agentgrid_common::StepProjection {
+                route_wait,
                 step_id: s.step_id.clone(),
                 role: s.role,
                 status: s.status,

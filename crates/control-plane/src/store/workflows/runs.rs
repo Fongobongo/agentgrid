@@ -2106,6 +2106,18 @@ impl Store {
             .iter()
             .any(|s| s.status == WorkflowStepStatus::Blocked);
         if any_blocked {
+            if run.assembly && !any_failed {
+                let mut waiting = true;
+                for step in steps2.iter().filter(|s| s.status == WorkflowStepStatus::Blocked) {
+                    if !self.waiting_for_route(run_id, &step.id).await? {
+                        waiting = false;
+                        break;
+                    }
+                }
+                if waiting {
+                    return Ok(created);
+                }
+            }
             // Terminal-but-not-failed: await human/repair. No finished_at.
             self.set_workflow_run_status(run_id, WorkflowRunStatus::Blocked, None)
                 .await?;

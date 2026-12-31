@@ -508,6 +508,9 @@ impl ControlPlane {
             failures::brief(s),
             tip
         );
+        if opts["route_limit_reached"] == true {
+            text.push_str("\nThe configured free route retry limit was reached.");
+        }
         if opts["repair"] == true {
             let reason = match opts["review_stop"].as_str() {
                 Some("unchanged_patch") => "The reviewed commit or patch has already been checked.",

@@ -1777,6 +1777,7 @@ export interface CatalogCheckSummary {
 }
 
 export interface CheckSettings {
+  route_retry_limit: number;
   check_free: boolean;
   check_paid: boolean;
   probe_daily: boolean;

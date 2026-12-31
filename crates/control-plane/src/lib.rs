@@ -812,6 +812,19 @@ fn start_background(state: Arc<AppState>) {
             }
         });
     }
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                if state.ha.is_leader() {
+                    if let Err(e) = model_check::retry_waiting_routes(&state).await {
+                        tracing::warn!("free route retry failed: {e}");
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+    }
     // Free-model health check: every 24 h by default (override with
     // AGENTGRID_MODEL_CHECK_INTERVAL_SECS). The first run is delayed so boot
     // is not blocked on provider HTTP calls; HA leaders only.
@@ -832,6 +845,7 @@ fn start_background(state: Arc<AppState>) {
                             check_free: true,
                             check_paid: false,
                             probe_daily: true,
+                            route_retry_limit: 0,
                         },
                     );
                     let options = model_check::CheckOptions {

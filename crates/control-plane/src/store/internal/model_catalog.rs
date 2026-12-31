@@ -152,6 +152,7 @@ pub struct CheckSettings {
     pub check_free: bool,
     pub check_paid: bool,
     pub probe_daily: bool,
+    pub route_retry_limit: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -159,6 +160,7 @@ pub struct CheckSettingsPatch {
     pub check_free: Option<bool>,
     pub check_paid: Option<bool>,
     pub probe_daily: Option<bool>,
+    pub route_retry_limit: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -534,19 +536,21 @@ impl Store {
     }
 
     pub async fn check_settings(&self) -> Result<CheckSettings> {
-        let row: Option<(i64, i64, i64)> = sqlx::query_as(
-            "SELECT check_free, check_paid, probe_daily \
+        let row: Option<(i64, i64, i64, u32)> = sqlx::query_as(
+            "SELECT check_free, check_paid, probe_daily, route_retry_limit \
              FROM model_catalog_check_settings WHERE id = 1",
         )
         .fetch_optional(&self.pool)
         .await?;
         Ok(match row {
-            Some((f, p, d)) => CheckSettings {
+            Some((f, p, d, route_retry_limit)) => CheckSettings {
+                route_retry_limit,
                 check_free: f != 0,
                 check_paid: p != 0,
                 probe_daily: d != 0,
             },
             None => CheckSettings {
+                route_retry_limit: 0,
                 check_free: true,
                 check_paid: false,
                 probe_daily: true,
@@ -557,22 +561,24 @@ impl Store {
     pub async fn set_check_settings(&self, patch: CheckSettingsPatch) -> Result<CheckSettings> {
         let cur = self.check_settings().await?;
         let next = CheckSettings {
+            route_retry_limit: patch.route_retry_limit.unwrap_or(cur.route_retry_limit),
             check_free: patch.check_free.unwrap_or(cur.check_free),
             check_paid: patch.check_paid.unwrap_or(cur.check_paid),
             probe_daily: patch.probe_daily.unwrap_or(cur.probe_daily),
         };
         self.write_one(
             sqlx::query(
-                "INSERT INTO model_catalog_check_settings (id, check_free, check_paid, probe_daily) \
-                 VALUES (1, ?, ?, ?) \
+                "INSERT INTO model_catalog_check_settings (id, check_free, check_paid, probe_daily, route_retry_limit) \
+                 VALUES (1, ?, ?, ?, ?) \
                  ON CONFLICT(id) DO UPDATE SET \
                     check_free = excluded.check_free, \
                     check_paid = excluded.check_paid, \
-                    probe_daily = excluded.probe_daily",
+                    probe_daily = excluded.probe_daily, route_retry_limit = excluded.route_retry_limit",
             )
             .bind(next.check_free as i64)
             .bind(next.check_paid as i64)
-            .bind(next.probe_daily as i64),
+            .bind(next.probe_daily as i64)
+            .bind(next.route_retry_limit),
         )
         .await?;
         Ok(next)

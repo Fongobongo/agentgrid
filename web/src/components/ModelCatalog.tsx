@@ -159,14 +159,17 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
     }
   };
 
-  const toggleSetting = async (key: keyof CheckSettings) => {
+  const toggleSetting = (key: Exclude<keyof CheckSettings, "route_retry_limit">) =>
+    settings && saveSettings({ [key]: !settings[key] });
+
+  const saveSettings = async (patch: Partial<CheckSettings>) => {
     if (!settings) return;
     setError(null);
     setBusy(true);
     try {
-      const next = await updateCheckSettings({ [key]: !settings[key] });
+      const next = await updateCheckSettings(patch);
       setSettings(next);
-      setNotice("Daily check settings saved.");
+      setNotice("Model settings saved.");
     } catch (e) {
       setError(e instanceof Error ? e : new Error(String(e)));
     } finally {
@@ -504,6 +507,24 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
             Send a test completion during the daily check
           </label>
         </div>
+      )}
+      {settings && (
+        <form className="form" onSubmit={(event) => {
+          event.preventDefault();
+          const value = new FormData(event.currentTarget).get("route_retry_limit");
+          if (value !== null) void saveSettings({ route_retry_limit: Number(value) });
+        }}>
+          <label>
+            Free route retry limit
+            <input key={settings.route_retry_limit} type="number" name="route_retry_limit"
+              min={0} max={4294967295} step={1} required defaultValue={settings.route_retry_limit} />
+          </label>
+          <p className="muted">
+            0 waits indefinitely (default). One attempt checks the configured free routes
+            for a blocked assembly step. Waiting uses no worker slot.
+          </p>
+          <button type="submit" disabled={busy}>Save retry limit</button>
+        </form>
       )}
       <button type="button" disabled={busy} onClick={checkNow}>
         {busy ? "Working…" : "Check now"}

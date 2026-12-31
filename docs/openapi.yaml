@@ -2705,12 +2705,12 @@ paths:
         '403': { description: Admin only }
   /v1/model-catalog/check/settings:
     get:
-      summary: Per-tier daily check settings
+      summary: Model checks and assembly route retries
       responses:
-        '200': { description: '{ check_free, check_paid, probe_daily }' }
+        '200': { description: '{ check_free, check_paid, probe_daily, route_retry_limit }' }
         '403': { description: Admin only }
     put:
-      summary: Enable/disable daily checks for free and paid entries
+      summary: Configure daily checks and the number of free route retry rounds
       requestBody:
         required: true
         content:
@@ -2721,6 +2721,12 @@ paths:
                 check_free: { type: boolean, default: true }
                 check_paid: { type: boolean, default: false }
                 probe_daily: { type: boolean, default: true }
+                route_retry_limit:
+                  type: integer
+                  minimum: 0
+                  maximum: 4294967295
+                  default: 0
+                  description: Maximum free route checks per assembly step. Zero waits indefinitely.
       responses:
         '200': { description: Updated settings }
         '403': { description: Admin only }

@@ -3086,3 +3086,103 @@ async fn check_tool_evidence(nested: bool, error: bool) {
         }
     }
 }
+
+#[tokio::test]
+async fn route_wait_is_durable_free_only_and_obeys_live_retry_limit() {
+    use crate::store::model_catalog::CheckSettingsPatch;
+    use super::super::fallback_tests::catalog;
+
+    std::env::set_var("AGENTGRID_DISK_CRITICAL_MB", "0");
+    for finite in [false, true] {
+        let path = std::env::temp_dir().join(format!("route-wait-{}.db", Uuid::new_v4()));
+        let s = Store::open(path.to_str().unwrap()).await.unwrap();
+        assert_eq!(s.check_settings().await.unwrap().route_retry_limit, 0);
+        let mut job = step("edit", &[], WorkflowRole::Integrator);
+        job.adapter = Some("omp".into());
+        let tpl = s.create_workflow_template("offline", &[job], &None).await.unwrap();
+        let run = s.create_workflow_run(&tpl.id, None, Some("demo"), None).await.unwrap();
+        sqlx::query("UPDATE workflow_runs SET assembly=1,adapter='omp' WHERE id=?")
+            .bind(&run.id).execute(&s.pool).await.unwrap();
+        s.register_or_touch_node(&agentgrid_common::PollRequest {
+            node_id: "node".into(), name: "node".into(),
+            adapters: vec!["omp".into()], repositories: vec!["*".into()],
+            max_concurrency: 1, protocol_version: None,
+        }).await.unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        let a = s.try_assign("node").await.unwrap().unwrap();
+        s.ack_attempt(&a.attempt_id).await.unwrap();
+        let paid = catalog(&s, "costs").await;
+        let free = catalog(&s, "back").await;
+        s.set_role_fallbacks("front", &[paid, free]).await.unwrap();
+        sqlx::query("UPDATE model_catalog SET tier='paid' WHERE id=?")
+            .bind(paid).execute(&s.pool).await.unwrap();
+        s.record_probe(free, false, Some("429"), 2, false).await.unwrap();
+        s.ingest_events(&a.attempt_id, &IngestEventsRequest {
+            events: vec![IncomingEvent {
+                sequence: 1, r#type: agentgrid_common::EventType::Error,
+                payload: serde_json::json!({"http_status":402}),
+            }],
+        }).await.unwrap();
+        s.complete_attempt(&a.attempt_id, &CompleteAttemptRequest {
+            exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
+        }).await.unwrap();
+        s.tick_workflow_run(&run.id).await.unwrap();
+        assert!(s.try_assign("node").await.unwrap().is_none());
+        let projection = s.get_workflow_run_projection(&run.id).await.unwrap().unwrap();
+        assert_eq!(projection.run.status, WorkflowRunStatus::Running);
+        assert_eq!(projection.steps[0].route_wait.as_ref().unwrap().rounds, 0);
+        assert!(s.claim_route_check().await.unwrap().is_none());
+        drop(s);
+        let s = Store::open(path.to_str().unwrap()).await.unwrap();
+        for round in 1..=4 {
+            if finite && round == 2 {
+                s.set_check_settings(CheckSettingsPatch {
+                    route_retry_limit: Some(2), ..Default::default()
+                }).await.unwrap();
+            }
+            sqlx::query("UPDATE workflow_route_wait SET due=0 WHERE due IS NOT NULL")
+                .execute(&s.pool).await.unwrap();
+            let check = s.claim_route_check().await.unwrap().unwrap();
+            assert_eq!(check.round, round);
+            assert_eq!(check.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![free]);
+            assert!(s.claim_route_check().await.unwrap().is_none());
+            if round == 4 {
+                s.record_probe(free, true, None, 2, false).await.unwrap();
+                assert!(s.finish_route_check(&check, Some(free)).await.unwrap());
+                assert!(s.finish_route_check(&check, Some(free)).await.is_err());
+                let resumed = s.try_assign("node").await.unwrap().unwrap();
+                assert_eq!(resumed.adapter_env_overrides["MODEL"], "test/back");
+                assert!(!resumed.github_push);
+                // A tiny probe may succeed just before the actual model call fails.
+                s.ack_attempt(&resumed.attempt_id).await.unwrap();
+                s.ingest_events(&resumed.attempt_id, &IngestEventsRequest {
+                    events: vec![IncomingEvent {
+                        sequence: 1, r#type: agentgrid_common::EventType::Error,
+                        payload: serde_json::json!({"http_status":503}),
+                    }],
+                }).await.unwrap();
+                s.complete_attempt(&resumed.attempt_id, &CompleteAttemptRequest {
+                    exit_code: 1, error_code: Some("agent_failed".into()), ..Default::default()
+                }).await.unwrap();
+                s.tick_workflow_run(&run.id).await.unwrap();
+                let projection = s.get_workflow_run_projection(&run.id).await.unwrap().unwrap();
+                assert_eq!(projection.steps[0].route_wait.as_ref().unwrap().rounds, 4);
+                s.operator_recovery(&run.id, &resumed.task_id, "cancel", "", 0).await.unwrap();
+                sqlx::query("UPDATE workflow_route_wait SET due=0").execute(&s.pool).await.unwrap();
+                assert!(s.claim_route_check().await.unwrap().is_none());
+                break;
+            }
+            assert!(!s.finish_route_check(&check, None).await.unwrap());
+            s.tick_workflow_run(&run.id).await.unwrap();
+            if finite && round == 2 {
+                assert_eq!(s.get_workflow_run(&run.id).await.unwrap().unwrap().status, WorkflowRunStatus::Blocked);
+                let options = s.operator_recovery(&run.id, &a.task_id, "refresh", "", 0).await.unwrap();
+                assert_eq!(options["route_limit_reached"], true);
+                assert_eq!(options["automatic"], serde_json::json!([]));
+                assert!(s.claim_route_check().await.unwrap().is_none());
+                break;
+            }
+            assert_eq!(s.get_workflow_run(&run.id).await.unwrap().unwrap().status, WorkflowRunStatus::Running);
+        }
+    }
+}

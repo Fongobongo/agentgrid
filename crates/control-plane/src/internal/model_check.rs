@@ -443,6 +443,28 @@ async fn run_probes(
     Ok(summary)
 }
 
+/// The leader owns probing. No worker, SQLite transaction or Telegram
+/// connection is held while providers answer.
+pub(crate) async fn retry_waiting_routes(state: &Arc<AppState>) -> Result<()> {
+    let Some(check) = state.store.claim_route_check().await? else { return Ok(()) };
+    let summary = run_probes(state, check.entries.clone(), false).await?;
+    let mut target = None;
+    if summary.ok > 0 {
+        for entry in &check.entries {
+            if state.store.model_catalog_entry(entry.id).await?.is_some_and(|latest|
+                latest.probe_status == "ok" && latest.provider == entry.provider
+                && latest.model == entry.model && latest.base_url == entry.base_url) {
+                target = Some(entry.id);
+                break;
+            }
+        }
+    }
+    if state.ha.is_leader() && state.store.finish_route_check(&check, target).await? {
+        state.assignment_notify.notify_waiters();
+    }
+    Ok(())
+}
+
 /// Recheck the tier after the recovery transaction released its lock.
 pub(crate) async fn probe_free_fallbacks(state: &Arc<AppState>, ids: &[i64]) -> Result<()> {
     let mut entries = Vec::new();
