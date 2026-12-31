@@ -544,7 +544,16 @@ pub async fn recover_assembly(
     }
     let result = state.store.operator_recovery(&id, &req.task, &req.action, &req.guidance, req.chat)
         .await.map_err(|_| StatusCode::CONFLICT)?;
-    if !matches!(req.action.as_str(), "lookup" | "options") {
+    if req.action == "refresh" {
+        let ids: Vec<i64> = serde_json::from_value(result["probe_ids"].clone())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if !ids.is_empty() {
+            crate::model_check::probe_free_fallbacks(&state, &ids).await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            return state.store.operator_recovery(&id, &req.task, "options", "", req.chat)
+                .await.map(Json).map_err(|_| StatusCode::CONFLICT);
+        }
+    } else if !matches!(req.action.as_str(), "lookup" | "options") {
         let _ = state.store.audit("user", Some(&user.username), "workflow.recovery", Some(&id), Some(&format!("{} {}", req.action, req.task))).await;
         state.assignment_notify.notify_waiters();
     }

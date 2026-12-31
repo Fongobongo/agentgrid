@@ -443,6 +443,20 @@ async fn run_probes(
     Ok(summary)
 }
 
+/// Recheck the tier after the recovery transaction released its lock.
+pub(crate) async fn probe_free_fallbacks(state: &Arc<AppState>, ids: &[i64]) -> Result<()> {
+    let mut entries = Vec::new();
+    for &id in ids {
+        if let Some(entry) = state.store.model_catalog_entry(id).await? {
+            if entry.enabled && entry.tier == "free" && entry.probe_status == "error" {
+                entries.push(entry);
+            }
+        }
+    }
+    run_probes(state, entries, false).await?;
+    Ok(())
+}
+
 /// Manual probe of chosen (or all enabled) catalog entries, independent of
 /// the daily settings and of the `/models` availability state.
 pub async fn probe_catalog(

@@ -133,7 +133,11 @@ fallback policy. Each switch rechecks the configured chain and selects an
 enabled, probe-verified free route that is currently unblocked. The control
 plane excludes routes already tried on this step, including after a restart.
 Workers, integrators and collectors without a configured chain can inherit
-the front chain. An explicitly empty chain disables inheritance. Exhausted
+the front chain. An explicitly empty chain disables inheritance. If a provider
+failure leaves no automatic action, the gateway requests one fresh check per
+failed task of untried free fallbacks previously throttled with HTTP 429 or
+a runtime rate limit. Active cooldowns still apply. The control plane checks
+eligibility again after probing. Inspecting options alone never probes. Exhausted
 routes or budgets leave the assembly paused.
 
 Other task retries still follow the project's configured model chain,

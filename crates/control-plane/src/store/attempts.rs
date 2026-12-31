@@ -69,6 +69,7 @@ impl Store {
             });
             if matches!(status, Some(408 | 429 | 500..=599))
                 || (kind != "stderr" && agentgrid_common::workflow::missing_model_route(&payload))
+                || (kind == "error" && text.starts_with("401 unauthorized client detected"))
                 || matches!(payload["kind"].as_str(), Some("rate_limit" | "provider_unavailable"))
                 || (kind == "error" && ["fetch failed", "connection refused", "connection error",
                     "model unavailable", "service unavailable", "rate limit exceeded", "provider timeout"]

@@ -237,6 +237,33 @@ impl Store {
         Ok(first)
     }
 
+    /// Only reconsider explicit throttling after the adapter cooldown. Failed
+    /// auth, disabled entries and unconfigured providers stay out of recovery.
+    pub(crate) async fn throttled_fallbacks(
+        &self,
+        role: &str,
+        adapter: &str,
+        current: Option<&str>,
+        tried: &[String],
+    ) -> Result<Vec<i64>> {
+        let mut ids = Vec::new();
+        for id in self.role_fallbacks(role).await? {
+            let Some(entry) = self.model_catalog_entry(id).await? else { continue };
+            let reason = entry.probe_error.as_deref().unwrap_or("").to_ascii_lowercase();
+            if entry.enabled && entry.tier == "free" && entry.probe_status == "error"
+                && (reason.starts_with("runtime provider rate limited:")
+                    || reason.starts_with("http status client error (429 ")
+                    || reason.starts_with("http 429"))
+                && !current.is_some_and(|model| model_matches_entry(model, &entry))
+                && !tried.iter().any(|model| model_matches_entry(model, &entry))
+                && !self.route_is_blocked(adapter, &entry.provider, &entry.model, &entry.base_url).await?
+            {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// The model an attempt actually used, before `rotate_task_model` rewrites
     /// the task for its retry. Callers must capture this before rotation.
     pub(crate) async fn task_current_model(

@@ -1609,6 +1609,10 @@ paths:
       description: |
         The task must still be linked to a failed or blocked step. Use lookup
         to confirm a historical Telegram report and options to inspect eligibility.
+        The payment_required flag describes the failed attempt. alternative_tier
+        describes the proposed replacement. The refresh action can recheck
+        configured free routes after throttling once per failed task and returns
+        current options without resuming work.
         For switch, guidance must match the provider/model returned by options.
       requestBody:
         required: true
@@ -1619,7 +1623,7 @@ paths:
               required: [task, action, chat]
               properties:
                 task: { type: string }
-                action: { type: string, enum: [lookup, options, resume, switch, cancel] }
+                action: { type: string, enum: [lookup, options, refresh, resume, switch, cancel] }
                 chat: { type: integer, format: int64 }
                 guidance: { type: string, maxLength: 3500 }
       responses:

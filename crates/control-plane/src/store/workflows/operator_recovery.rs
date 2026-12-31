@@ -14,6 +14,8 @@ impl Store {
         guidance: &str,
         chat: i64,
     ) -> Result<Value> {
+        let refresh = action == "refresh";
+        let action = if refresh { "options" } else { action };
         let automatic = action.strip_prefix("auto-");
         let action = match automatic {
             Some("retry" | "fix" | "split") => "resume",
@@ -192,6 +194,7 @@ impl Store {
         // rewrite instructions or override an operator's stop. Recheck under
         // the same write lock that invalidates the previous task link.
         let mut allowed = Vec::new();
+        let mut probe_ids = Vec::new();
         if eligible && !over_budget && (automatic.is_some() || action == "options")
             && row.try_get::<String, _>("task_status")? == "failed"
             // The generated final review forbids a blind retry. A rejection
@@ -246,13 +249,29 @@ impl Store {
             } else {
                 !used.iter().any(|u| u == *a)
             });
+            if refresh && route_failed && next.is_none() && allowed.is_empty()
+                && !chain.is_empty() && !sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM audit_events WHERE action='workflow.probe_fallbacks' AND subject=?)"
+                ).bind(task).fetch_one(&mut *tx).await?
+            {
+                probe_ids = self.throttled_fallbacks(chain, &adapter, current.as_deref(), &tried).await?;
+                if !probe_ids.is_empty() {
+                    self.audit_tx(&mut tx, "system", None, "workflow.probe_fallbacks",
+                        Some(task), Some(run)).await?;
+                }
+            }
         }
         if action == "options" {
+            if !probe_ids.is_empty() {
+                // Commit the claim and release the lock before inference.
+                tx.commit().await?;
+            }
             return Ok(
                 json!({"eligible":eligible && !over_budget && !matches!(review.stop, Some("budget" | "missing_report")),"series":ordered,"repair":rejected, "automatic":allowed,"payment_required":payment_required,"output_limit":output_limit,"route_unavailable":unavailable,
                 "timeout_resume":timed_out,"checkpoint":checkpoint.is_some() || row.try_get::<Option<String>, _>("resume_attempt_id")?.is_some(),
                 "report":review.report,"previous_report":review.previous,
                 "review_round":review.rounds+1,"review_stop":review.stop,"review_checks":review.checks,
+                "probe_ids":probe_ids,"alternative_tier":next.as_ref().map(|e|e.tier.as_str()),
                 "alternative":next.map(|e|format!("{}/{}",e.provider,e.model))}),
             );
         }

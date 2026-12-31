@@ -223,9 +223,19 @@ impl ControlPlane {
             task: task.into(),
             conversation: String::new(),
         };
-        let Ok(opts) = self.decision(&t, "options", "").await else {
+        let Ok(mut opts) = self.decision(&t, "options", "").await else {
             return false;
         };
+        if opts["series"] == series && opts["eligible"] == true
+            && opts["automatic"].as_array().is_some_and(Vec::is_empty)
+            && (opts["payment_required"] == true || opts["route_unavailable"] == true
+                || opts["output_limit"] == true)
+        {
+            let Ok(updated) = self.decision(&t, "refresh", "").await else {
+                return false;
+            };
+            opts = updated;
+        }
         if opts["series"] != series
             || opts["eligible"] != true
             || !opts["automatic"].as_array().is_some_and(|a| !a.is_empty())
@@ -517,7 +527,10 @@ impl ControlPlane {
                 recommendation["text"].as_str().unwrap_or("Keep paused")
             ));
             if let Some(alt) = opts["alternative"].as_str() {
-                text.push_str(&format!("\nAlternative · {alt}"))
+                let tier = opts["alternative_tier"].as_str().unwrap_or("unknown tier");
+                text.push_str(&format!("\nAlternative · {alt} ({tier})"))
+            } else if opts["payment_required"] == true || opts["route_unavailable"] == true {
+                text.push_str("\nNo untried free route is currently available in the configured fallback chain.");
             }
             text.push_str("\nLow risk · Inspect details or keep paused.\nModerate risk · Resuming may change files and publish after the configured checks. Reply here with instructions for this step.");
         } else {

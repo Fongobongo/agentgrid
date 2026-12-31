@@ -2632,7 +2632,19 @@ async fn check_route_failure(role: WorkflowRole, lane: &str, output_limit: bool)
         assert_eq!(info["automatic"], if output_limit { serde_json::json!(["split"]) } else { serde_json::json!([]) });
     }
     s.clear_role_fallbacks(lane).await.unwrap();
+    if !output_limit {
+        sqlx::query("UPDATE model_catalog SET probe_status='error',probe_error='HTTP status client error (429 Too Many Requests)' WHERE id IN (?,?)")
+            .bind(paid).bind(free).execute(&s.pool).await.unwrap();
+        sqlx::query("UPDATE model_catalog SET probe_error='runtime provider authentication failed: 401' WHERE id=?")
+            .bind(unhealthy).execute(&s.pool).await.unwrap();
+        let refresh = || s.operator_recovery(&run.id, &a.task_id, "refresh", "", 45);
+        assert_eq!(options().await.unwrap()["probe_ids"], serde_json::json!([]));
+        assert_eq!(refresh().await.unwrap()["probe_ids"], serde_json::json!([free]));
+        assert_eq!(refresh().await.unwrap()["probe_ids"], serde_json::json!([]));
+        s.record_probe(free, true, None, 10, false).await.unwrap();
+    }
     let info = options().await.unwrap();
+    assert_eq!(info["alternative_tier"], "free");
     assert_eq!(info["automatic"], if output_limit { serde_json::json!(["split","switch"]) } else { serde_json::json!(["switch"]) });
     assert_eq!(info["alternative"], "test/free");
     for (action, target) in [("auto-retry", ""), ("auto-switch", "test/paid")] {
