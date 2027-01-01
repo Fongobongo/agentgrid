@@ -2346,7 +2346,7 @@ impl ControlPlane {
 
     /// Never pass a status, timeout or partial output to the project gate.
     async fn await_task_answer(&self, task_id: &str) -> Result<TaskAnswer> {
-        let started = std::time::Instant::now();
+        let mut last_progress = std::time::Instant::now();
         let mut cursor = 0;
         let mut acc = AnswerState::default();
         loop {
@@ -2380,6 +2380,10 @@ impl ControlPlane {
                         .as_u64()
                         .filter(|id| *id > cursor)
                         .ok_or_else(|| anyhow::anyhow!("invalid event cursor"))?;
+                    if events.iter().any(|e| matches!(e["type"].as_str(),
+                        Some("stdout" | "stderr" | "tool" | "artifact" | "result"))) {
+                        last_progress = std::time::Instant::now();
+                    }
                     acc.add(&events);
                 }
                 if !terminal || events.len() < 100 {
@@ -2393,7 +2397,7 @@ impl ControlPlane {
                     scan: acc.scan,
                 });
             }
-            if started.elapsed() > timeout {
+            if last_progress.elapsed() > timeout {
                 bail!("Timed out waiting for task {task_id}. Check /show {task_id}");
             }
             tokio::time::sleep(Duration::from_secs(2)).await;

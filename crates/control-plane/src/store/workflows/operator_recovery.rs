@@ -37,7 +37,7 @@ impl Store {
                               AND x.id<>s.id AND x.status<>'succeeded')
                AND NOT EXISTS(SELECT 1 FROM workflow_runs x WHERE x.template_id=w.template_id AND x.id<>w.id)
                AND NOT EXISTS(SELECT 1 FROM assembly_series WHERE run_id=w.id)
-               AND NOT EXISTS(SELECT 1 FROM attempts a JOIN task_events e ON e.attempt_id=a.id
+               AND NOT EXISTS(SELECT 1 FROM attempts a JOIN decoded_task_events e ON e.attempt_id=a.id
                               WHERE a.task_id=t.id AND e.type='status'
                               AND json_extract(e.payload,'$.kind')='assembly_publish')",
         ).bind(run).bind(task).fetch_one(&mut *tx).await?;
@@ -141,7 +141,7 @@ impl Store {
             ensure!(ordered || conversation.is_some(), "unrelated chat");
             return Ok(json!({"conversation":conversation}));
         }
-        let published:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attempts a JOIN task_events e ON e.attempt_id=a.id
+        let published:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM attempts a JOIN decoded_task_events e ON e.attempt_id=a.id
             WHERE a.task_id=? AND e.type='status' AND json_extract(e.payload,'$.kind')='assembly_publish'
             AND json_extract(e.payload,'$.status')='pushed')").bind(task).fetch_one(&mut *tx).await?;
         let stopped = row.try_get::<String, _>("run_status")? == "blocked"
@@ -225,7 +225,7 @@ impl Store {
         let checkpoint = if resume_work {
             sqlx::query_as::<_, (String, String, i64, i64)>(
                 "SELECT a.id,a.commit_sha,f.size_bytes,
-                 (SELECT count(*) FROM task_events e WHERE e.attempt_id=a.id AND e.type='tool')
+                 (SELECT count(*) FROM decoded_task_events e WHERE e.attempt_id=a.id AND e.type='tool')
                  FROM attempts a JOIN artifacts f ON f.attempt_id=a.id
                  WHERE a.task_id=? AND a.status='failed' AND f.name='changes.patch'
                  AND f.size_bytes>0 AND length(a.commit_sha) IN (40,64)
@@ -285,7 +285,7 @@ impl Store {
                     step == "verify" || (round > 0 && step == format!("verify-r{round}"))
                 }))
             && !sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM attempts a JOIN task_events e ON e.attempt_id=a.id
+                "SELECT EXISTS(SELECT 1 FROM attempts a JOIN decoded_task_events e ON e.attempt_id=a.id
                  WHERE a.task_id=? AND e.type='status' AND json_extract(e.payload,'$.kind')='assembly_publish')"
             ).bind(task).fetch_one(&mut *tx).await?
         {

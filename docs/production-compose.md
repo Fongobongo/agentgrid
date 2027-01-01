@@ -75,13 +75,17 @@ runs, the control plane discards any stale request to stop or retry.
 Checks need a free execution slot. If none is available, the check waits
 in the queue. A failed or inconclusive check leaves the worker running.
 
-Set `AGENTGRID_ASSEMBLY_WORKER_TIMEOUT_SECS` in the Compose environment
-and recreate the control plane to change the policy. With the default `0`,
-monitored workers and integrators have no fixed deadline and new monitored assemblies omit
-the automatic four-hour ceiling. Unmonitored workers and integrators retain the ordinary
-task timeout. A positive value (60–86400 seconds) sets a fixed deadline for both roles
-and restores the standard automatic assembly budget. Explicit run budgets,
-manual cancellation, validation timeouts and resource limits still apply.
+New tasks of every role have no fixed wall-clock limit by default. The
+node stops the adapter after an hour without stdout, stderr, tool, artifact
+or result events. Monitored workers and integrators use the front monitor
+instead. Automatic assemblies have no default four-hour cap.
+
+To set a fixed default, configure `AGENTGRID_DEFAULT_TASK_TIMEOUT_SECS`
+in the Compose environment and recreate the control plane. Set
+`AGENTGRID_ASSEMBLY_WORKER_TIMEOUT_SECS` to override the monitor policy
+for workers and integrators. Both settings default to 0 and accept a
+positive duration of 60–86400 seconds. Explicit run budgets, manual
+cancellation, validation timeouts and resource limits still apply.
 Upgrade the node alongside the control plane. Older nodes use the finite
 compatibility timeout carried by each assignment.
 
@@ -271,6 +275,20 @@ be running and the checkout must stay in place. The job verifies each archive be
 daily archives, preserves manual backups and appends to `backup.log` in the
 state directory. Active work prevents a snapshot. Check the log for skips.
 
+Each update checkpoint keeps a compressed `backup.tar.gz` beside its Docker
+metadata. These checkpoints are independent of daily rotation. The scheduled
+restore check uses temporary space under `backups/` for the unpacked files
+and a second database copy. Allow space for both.
+
+On first startup with schema 136, the control plane rebuilds event search
+and compresses existing stdout, stderr, tool and log payloads between 1 KiB
+and 16 MiB when zstd reduces their size. Allow extra startup time and free
+space for the migration WAL. SQLite reuses freed pages inside the live file.
+The event API still returns JSON. Direct SQLite reads of `task_events.payload`
+may now return a zstd BLOB. The `decoded_task_events` view requires the
+control plane's SQLite functions. For rollback to an older binary, restore
+the matching pre-upgrade checkpoint in a separate directory.
+
 Archives contain plaintext secrets including the database encryption key,
 node credentials and possibly model, Git or bot credentials inside project
 files. Protect them like administrator access and transfer them over a secure
@@ -289,8 +307,8 @@ archives. In particular node.env is executable shell configuration.
    ```
 
    Omit the optional mounts if unused. A completed Compose checkpoint
-   directory containing state.tar, compose.env inside state.tar, and
-   control-plane.db also works. The installer checks SQLite integrity,
+   directory also works, including older directories with uncompressed
+   `state.tar` and `control-plane.db` files. The installer checks SQLite integrity,
    remaps managed paths, resets web sessions, preserves user accounts and
    node identity, and disables Telegram autostart. Log in with your existing
    password. Review project paths, sandbox settings, keys and push permissions.

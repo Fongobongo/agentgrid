@@ -21,17 +21,21 @@ def require_idle(db):
         raise SystemExit("Active tasks or workflows. Wait for an idle deployment.")
 
 
-def snapshot(database, dest, check_idle=True):
+def snapshot(database, dest, control_plane=True):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-        if check_idle:
+        if control_plane:
             require_idle(db)
-        with closing(sqlite3.connect(dest)) as target:
-            db.backup(target)
+            # Skip free pages left by event compression and FTS rebuilds.
+            db.execute("VACUUM INTO ?", (str(dest),))
+        else:
+            with closing(sqlite3.connect(dest)) as target:
+                db.backup(target)
+        with closing(sqlite3.connect(dest.as_uri() + "?mode=ro", uri=True)) as target:
             if target.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise RuntimeError("Backup integrity check failed")
 
 
-def checkpoint(root, src, folder):
+def snapshot_state(root, src, folder):
     snapshot(src / "control-plane.db", folder / "control-plane.db")
     with tarfile.open(folder / "state.tar", mode="x") as archive:
         for name in (
@@ -56,12 +60,24 @@ def checkpoint(root, src, folder):
                 archive.add(root / name, arcname=name)
         sessions = "compose/opencode/.local/share/opencode/opencode.db"
         if (root / sessions).is_file():
-            snapshot(root / sessions, folder / "opencode.db", check_idle=False)
+            snapshot(root / sessions, folder / "opencode.db", control_plane=False)
             archive.add(folder / "opencode.db", arcname=sessions)
             (folder / "opencode.db").unlink()
     with tarfile.open(folder / "state.tar") as archive:
         for required in ("compose/jwt", "node1/credential.json", "node1/node.env"):
             archive.getmember(required)
+    (folder / "complete").touch()
+
+
+def checkpoint(root, src, folder):
+    # Keep Docker metadata accessible to rollback. Use the same portable
+    # archive for checkpoints, scheduled backups and manual exports.
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        stage = Path(tmp)
+        snapshot_state(root, src, stage)
+        with tarfile.open(folder / "backup.tar.gz", "x:gz", compresslevel=3) as archive:
+            for name in ("control-plane.db", "state.tar", "complete"):
+                archive.add(stage / name, arcname=name)
     shutil.copyfile(
         Path(__file__).resolve().parents[2] / "docker-compose.production.yml",
         folder / "docker-compose.production.yml",

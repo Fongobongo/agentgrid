@@ -35,6 +35,7 @@ pub struct SupervisedRun {
 pub async fn supervise_adapter(
     req: SpawnRequest,
     monitor_managed: bool,
+    timeout_on_idle: bool,
     cancel_url: String,
     cancel_client: Client,
     sink: Arc<EventSink>,
@@ -105,7 +106,7 @@ pub async fn supervise_adapter(
         };
         tokio::pin!(guard_hit);
         tokio::select! {
-        exit = wait_bounded(&mut child, timeout, attempt_id, cancel_client, cancel_url) => {
+        exit = wait_bounded(&mut child, sink.run_limit(timeout, timeout_on_idle), attempt_id, cancel_client, cancel_url) => {
             match exit?
             {
         BoundedExit::Exited(c) => {
@@ -124,7 +125,7 @@ pub async fn supervise_adapter(
             crate::sandbox::remove_sandbox_container(attempt_id).await;
             (c, oom.map(|reason| format!("resource_limit:{reason}")))
         }
-        BoundedExit::TimedOut => {
+        BoundedExit::Limited(reason) => {
             terminate_group(pid);
             // Audit ND-6: killing the `docker run` client leaves the
             // container itself running — remove it by per-attempt name.
@@ -137,8 +138,8 @@ pub async fn supervise_adapter(
                 .ok()
                 .and_then(|r| r.ok());
             (
-                status.and_then(|s| s.code()).unwrap_or(-1),
-                Some("timeout".to_string()),
+                status.and_then(|s| s.code()).filter(|c| *c != 0).unwrap_or(-1),
+                Some(reason.to_string()),
             )
         }
         BoundedExit::Cancelled => {
@@ -292,6 +293,7 @@ mod guard_kill_tests {
         supervise_adapter(
             spawn_request(script, id),
             false,
+            false,
             format!("http://unused/v1/node/attempts/{id}/cancel"),
             Client::new(),
             sink,
@@ -304,13 +306,51 @@ mod guard_kill_tests {
     }
 
     #[tokio::test]
+    async fn progress_extends_only_idle_deadlines() {
+        use agentgrid_common::EventType;
+        let sink = test_sink("idle-progress");
+        let window = Duration::from_millis(250);
+        let idle = sink.run_limit(Some(window), true);
+        let fixed = sink.run_limit(Some(window), false);
+        tokio::pin!(idle, fixed);
+        let progress = async {
+            for _ in 0..4 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                sink.push(EventType::Tool, json!({"name":"build"})).await;
+            }
+        };
+        tokio::select! {
+            _ = &mut idle => panic!("progress must extend the deadline"),
+            _ = async { tokio::join!(&mut fixed, progress); } => {}
+        }
+        assert_eq!(tokio::time::timeout(window * 2, idle).await.unwrap(), "timeout");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disk_low_stops_even_monitored_adapters() {
+        let id = "disk-pressure";
+        let sink = test_sink(id);
+        let root = std::env::temp_dir();
+        sink.watch_disk(&root, &root, u64::MAX);
+        let run = supervise_adapter(
+            spawn_request("sleep 5", id), true, false,
+            format!("http://unused/v1/node/attempts/{id}/cancel"),
+            Client::new(), sink, vec![], None, id,
+            Arc::new(CommandGuard::new(vec![], vec![])),
+        ).await.unwrap();
+        assert_eq!(run.kill_reason.as_deref(), Some("disk_low"));
+        assert_ne!(run.code, 0);
+    }
+
+    #[tokio::test]
     async fn monitored_worker_outlives_the_legacy_timeout() {
         for managed in [false, true] {
             let id = if managed { "watch" } else { "timed" };
             let mut req = spawn_request("sleep 0.3", id);
             req.timeout = Duration::from_millis(40);
             let run = supervise_adapter(
-                req, managed, format!("http://unused/v1/node/attempts/{id}/cancel"),
+                req, managed, false, format!("http://unused/v1/node/attempts/{id}/cancel"),
                 Client::new(), test_sink(id), vec![], None, id,
                 Arc::new(CommandGuard::new(vec![], vec![])),
             ).await.unwrap();
@@ -326,6 +366,7 @@ mod guard_kill_tests {
         let run = supervise_adapter(
             spawn_request("sleep 5", id),
             true,
+            false,
             format!("http://unused/v1/node/attempts/{id}/cancel"),
             Client::new(),
             test_sink(id),

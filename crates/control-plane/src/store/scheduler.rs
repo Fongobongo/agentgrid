@@ -67,7 +67,10 @@ fn finish_assignment(
         prompt: f.prompt,
         adapter: f.adapter,
         number: number as u32,
-        timeout_secs: f.timeout_secs as u64,
+        // Zero in storage means no wall-clock cap. Keep a nonzero wire
+        // timeout for rolling upgrades of nodes that predate idle deadlines.
+        timeout_on_idle: f.timeout_secs == 0,
+        timeout_secs: if f.timeout_secs == 0 { 3600 } else { f.timeout_secs as u64 },
         git_url: f.git_url,
         default_branch: f.default_branch,
         validation_command: f.validation_command.filter(|_| !planning),
@@ -224,7 +227,7 @@ impl Store {
             "SELECT a.id FROM attempts a JOIN tasks t ON t.id=a.task_id \
              WHERE a.task_id=? AND a.number=? AND a.tokens_avoided_bytes IS NOT NULL \
              AND COALESCE(t.fallback_role,'') != 'front' \
-             AND NOT EXISTS (SELECT 1 FROM task_events e WHERE e.attempt_id=a.id \
+             AND NOT EXISTS (SELECT 1 FROM decoded_task_events e WHERE e.attempt_id=a.id \
                              AND json_extract(e.payload,'$.kind')='model_fallback')",
         )
         .bind(&assignment.task_id)

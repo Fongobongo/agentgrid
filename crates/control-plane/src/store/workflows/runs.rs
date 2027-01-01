@@ -374,9 +374,6 @@ impl Store {
         let budget = if req.auto_approve_plan && req.budget.is_none() {
             let mut budget = agentgrid_common::default_assembly_budget();
             budget.max_rounds = Self::assembly_step_limit(tx).await?;
-            if req.monitor_interval_secs > 0 && self.limits.assembly_worker_timeout_secs.is_none() {
-                budget.max_wall_seconds = None;
-            }
             Some(budget)
         } else {
             req.budget.clone()
@@ -1069,7 +1066,7 @@ impl Store {
                     continue;
                 };
                 let recent = sqlx::query(
-                    "SELECT type, created_at FROM task_events WHERE attempt_id = ? \
+                    "SELECT type, created_at FROM decoded_task_events WHERE attempt_id = ? \
                      AND type IN ('tool','stdout','result') ORDER BY sequence DESC LIMIT 1",
                 )
                 .bind(&aid)
@@ -1086,7 +1083,7 @@ impl Store {
                     // output, commands, credentials or file contents to the monitor.
                     let tools = sqlx::query(
                         "SELECT json_extract(payload,'$.name') AS name, \
-                         json_extract(payload,'$.error') AS failed, created_at FROM task_events \
+                         json_extract(payload,'$.error') AS failed, created_at FROM decoded_task_events \
                          WHERE attempt_id=? AND type='tool' ORDER BY sequence DESC LIMIT 8",
                     )
                     .bind(&aid)

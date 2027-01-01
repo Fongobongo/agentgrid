@@ -15,7 +15,7 @@ pub(crate) async fn latest_result_text(
     attempt_id: &str,
 ) -> Result<Option<String>> {
     let row = sqlx::query(
-        "SELECT payload FROM task_events WHERE attempt_id = ? AND type = 'result' \
+        "SELECT payload FROM decoded_task_events WHERE attempt_id = ? AND type = 'result' \
          ORDER BY sequence DESC LIMIT 1",
     )
     .bind(attempt_id)
@@ -42,7 +42,7 @@ pub(crate) async fn provider_failure_text(
     attempt_id: &str,
 ) -> Result<Option<(String, String)>> {
     let rows = sqlx::query(
-        "SELECT payload FROM task_events WHERE attempt_id = ? \
+        "SELECT payload FROM decoded_task_events WHERE attempt_id = ? \
          AND type IN ('error', 'stderr') ORDER BY sequence",
     )
     .bind(attempt_id)
@@ -183,7 +183,8 @@ impl Store {
             let id = Uuid::new_v4().to_string();
             let r = sqlx::query(
                 "INSERT INTO task_events (id, attempt_id, sequence, type, payload, created_at, ingest_id) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?1, ?2, ?3, ?4, CASE WHEN ?4 IN ('stdout','stderr','tool','log') \
+                     THEN ag_event_pack(?5) ELSE ?5 END, ?6, ?7) \
                  ON CONFLICT(attempt_id, sequence) DO NOTHING",
             )
             .bind(&id)

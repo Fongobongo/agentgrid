@@ -224,7 +224,7 @@ impl Store {
         // string or an object carrying `text` (same shapes the gateway's
         // answer watcher understands).
         let payload: Option<String> = sqlx::query_scalar(
-            "SELECT payload FROM task_events \
+            "SELECT payload FROM decoded_task_events \
              WHERE attempt_id = ? AND type = 'result' \
              ORDER BY sequence DESC LIMIT 1",
         )

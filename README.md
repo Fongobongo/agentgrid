@@ -628,15 +628,24 @@ completion reports which artifacts are still owed (`pending_artifacts`).
   unlinked and dangling metadata rows (no file) pruned. `--dry-run` reports
   `orphan_files`/`orphan_bytes`/`metadata_without_file`/`free_mb` without
   deleting. `ag storage disk` shows free space.
-- **Agent runtime:** a task with no explicit `timeout_secs` lives
-  `AGENTGRID_DEFAULT_TASK_TIMEOUT_SECS` seconds (default 3600, clamped to
-  60–86400). The Telegram gateway derives its answer-wait bound from the
-  task's own timeout; for a legacy CP that omits the field it uses
-  `AGENTGRID_GATEWAY_WAIT_DEFAULT_SECS` (default 3600).
-- **Disk watermark:** the control plane refuses NEW task assignments when the
-  artifact volume drops below `AGENTGRID_DISK_CRITICAL_MB` (default 512 MiB), so
-  queued work cannot drive the disk to zero. Node heartbeats independently flag
-  `degraded` nodes below `AGENTGRID_DISK_LOW_MB`.
+- By default tasks have no total time limit. New stdout, stderr, tool,
+  artifact or result events reset the one-hour inactivity timer. Status
+  updates and heartbeats do not. Monitored assembly workers and integrators
+  use the front monitor. A positive `timeout_secs` sets a fixed task limit.
+  `AGENTGRID_DEFAULT_TASK_TIMEOUT_SECS` defaults to 0 and accepts a fixed
+  default of 60–86400 seconds. The gateway also extends the answer wait
+  when it receives progress.
+- The control plane refuses new assignments below
+  `AGENTGRID_DISK_CRITICAL_MB` (default 512 MiB) on its artifact volume.
+  The node checks workspace and outbox space before launch. During execution
+  and validation, checks range from 30 seconds with ample space to 250 ms
+  near the critical floor. Rapid consumption shortens the interval. Heartbeat
+  warnings wake the disk check early. Sudden bursts can still fill a disk
+  between samples. Below
+  `AGENTGRID_DISK_LOW_MB` (default 1024 MiB), it stops the attempt with
+  `disk_low`. A full disk counts as zero free space. The node reserves 8 MiB
+  when possible to persist completion reports after ENOSPC. It retries
+  pending final reports every minute once the runner has exited.
 - **Backup:** `VACUUM INTO '<path>'` on the SQLite DB; back up the DB file plus
   the `AGENTGRID_ARTIFACT_ROOT` tree.
 - **Upgrade:** forward-only migrations run on startup (`sqlx::migrate`); restart

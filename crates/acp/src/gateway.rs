@@ -280,7 +280,7 @@ impl AcpAgent for GatewayAgent {
         let req = CreateTaskRequest {
             fallback_role: None,
             role_id: None,
-            timeout_secs: Some(3600),
+            timeout_secs: None,
             ..CreateTaskRequest::new(p.prompt, "*", meta.agent)
         };
         let task_id = self.create_task(&req).await?;

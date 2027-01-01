@@ -243,7 +243,7 @@ export default function NewTask({
         </label>
         <label>
           Timeout (seconds){" "}
-          <span className="muted">(optional, default 3600)</span>
+          <span className="muted">(optional, no time limit while progressing)</span>
           <input
             type="number"
             min={1}

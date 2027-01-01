@@ -3012,7 +3012,10 @@ components:
         timeout_secs:
           type: [integer, "null"]
           minimum: 0
-          description: Per-task timeout in seconds; server default when unset.
+          description: |
+            Positive values set a fixed duration in seconds. Zero selects
+            progress-based supervision. Omit to use the server default,
+            which is zero unless configured otherwise.
         validation_command:
           type: [string, "null"]
           description: Validation command overriding the repository default.

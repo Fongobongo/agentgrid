@@ -122,7 +122,7 @@ impl Store {
         let sha: Option<String> = sqlx::query_scalar(
             "SELECT a.commit_sha FROM workflow_steps s JOIN role_runs rr ON rr.step_run_id=s.id
              JOIN tasks t ON t.id=rr.task_id JOIN attempts a ON a.task_id=t.id
-             JOIN task_events e ON e.attempt_id=a.id
+             JOIN decoded_task_events e ON e.attempt_id=a.id
              JOIN workflow_runs w ON w.id=s.run_id
              WHERE s.run_id=? AND s.status='succeeded'
              AND ((w.post_merge_review=0 AND s.role='collector' AND s.step_id='collect')
@@ -131,7 +131,7 @@ impl Store {
              AND s.repair_round=(SELECT MAX(repair_round) FROM workflow_steps WHERE run_id=s.run_id AND role='verifier')))
              AND t.status='succeeded' AND a.status='succeeded'
              AND a.number=(SELECT MAX(number) FROM attempts WHERE task_id=t.id)
-             AND e.ingest_id=(SELECT MAX(ingest_id) FROM task_events WHERE attempt_id=a.id
+             AND e.ingest_id=(SELECT MAX(ingest_id) FROM decoded_task_events WHERE attempt_id=a.id
                   AND type='status' AND json_extract(payload,'$.kind')='assembly_publish')
              AND json_extract(e.payload,'$.status')='pushed' AND json_extract(e.payload,'$.branch')=?
              AND json_extract(e.payload,'$.sha')=a.commit_sha

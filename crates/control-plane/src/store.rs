@@ -99,6 +99,7 @@ mod audit;
 pub(crate) mod changeset;
 #[path = "store/internal/conversations.rs"]
 mod conversations;
+mod event_codec;
 mod events;
 #[path = "store/internal/fallbacks.rs"]
 pub(crate) mod fallbacks;
@@ -180,7 +181,7 @@ impl Default for StoreLimits {
             min_free_disk_mb: 2048,
             cpus_per_node: 0.0,
             max_load_per_cpu: 2.0,
-            default_task_timeout_secs: 3600,
+            default_task_timeout_secs: 0,
             assembly_worker_timeout_secs: None,
             reserve_front_slot: false,
             worker_memory_mb: 0,
@@ -221,11 +222,13 @@ impl StoreLimits {
                 .and_then(|v| v.parse::<u64>().ok())
                 .filter(|&secs| secs > 0)
                 .map(|secs| secs.clamp(60, 86_400)),
-            default_task_timeout_secs: u64_env(
+            default_task_timeout_secs: match u64_env(
                 "AGENTGRID_DEFAULT_TASK_TIMEOUT_SECS",
                 defaults.default_task_timeout_secs,
-            )
-            .clamp(60, 86_400),
+            ) {
+                0 => 0,
+                secs => secs.clamp(60, 86_400),
+            },
         }
     }
 }
@@ -851,6 +854,7 @@ impl Store {
             .foreign_keys(true);
         let pool = PoolOptions::<Sqlite>::new()
             .max_connections(4)
+            .after_connect(|conn, _| Box::pin(event_codec::register(conn)))
             .connect_with(opts)
             .await?;
         sqlx::migrate!("./migrations").run(&pool).await?;

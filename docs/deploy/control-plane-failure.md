@@ -39,7 +39,7 @@ Backups are produced by `VACUUM INTO` and are consistent single-file copies:
 
 - Manual: `POST /v1/admin/backup` with `{"path":"backup.db"}` (plain file
   name; lands in the data directory next to the artifact root).
-- Automatic: the maintenance loop takes `auto-backup-<unix-ts>.db` every
+- Automatic: the maintenance loop writes `auto-backup-<unix-ts>.db.zst` next to the live database every
   `AGENTGRID_BACKUP_EVERY_SECS` (default 86400) and keeps the newest
   `AGENTGRID_BACKUP_KEEP` (default 5). Watch
   `agentgrid_last_backup_age_seconds` (alert if it exceeds ~2× the cadence)
@@ -48,7 +48,9 @@ Backups are produced by `VACUUM INTO` and are consistent single-file copies:
 Restore procedure (validated end-to-end by `tests/e2e/run-restore.sh`):
 
 1. Copy the backup file to the new host as the CP database
-   (e.g. `cp backup.db cp.db`).
+   (e.g. `cp backup.db cp.db`). For compressed automatic snapshots, use
+   `zstd -d auto-backup-<unix-ts>.db.zst -o cp.db` with the actual filename
+   and a fresh destination. Rotation counts both formats.
 2. Start the CP with `AGENTGRID_DB` pointing at the copy. Users, tokens,
    tasks and attempts come back exactly as at backup time — log in with the
    pre-existing account (no setup-token bootstrap needed).

@@ -395,11 +395,8 @@ impl Store {
         Ok(rows.iter().map(row_to_task_view).collect())
     }
 
-    /// Competitor-gap feature: full-text search over past task events (agent
-    /// logs, tool calls, results) via the `events_fts` mirror (migration
-    /// 0063). Ranked by bm25; the payload comes from `task_events` (joined
-    /// through `attempts` for the owning task), so the contentless FTS index
-    /// never needs a back-join on its own.
+    /// Rank matches using the contentless FTS5 index and fetch the original
+    /// JSON through the stable ingest_id of each matching event.
     pub async fn search_events(
         &self,
         query: &str,
@@ -416,7 +413,7 @@ impl Store {
         let limit = page_limit(limit);
         let rows = sqlx::query(
             "SELECT a.task_id, te.attempt_id, te.sequence, te.type, te.payload \
-             FROM task_events te \
+             FROM decoded_task_events te \
              JOIN attempts a ON a.id = te.attempt_id \
              JOIN events_fts ON events_fts.rowid = te.ingest_id \
              WHERE events_fts.payload_text MATCH ? \
@@ -527,7 +524,7 @@ impl Store {
                 Some(
                     sqlx::query(
                         "SELECT e.attempt_id, e.sequence, e.type, e.payload, e.created_at, e.ingest_id \
-                         FROM task_events e \
+                         FROM decoded_task_events e \
                          JOIN attempts a ON a.id = e.attempt_id \
                          WHERE a.task_id = ? \
                          ORDER BY e.ingest_id DESC LIMIT ?",
@@ -547,7 +544,7 @@ impl Store {
         let rows = match after_ingest {
             Some(after) => sqlx::query(
                 "SELECT e.attempt_id, e.sequence, e.type, e.payload, e.created_at, e.ingest_id \
-                     FROM task_events e \
+                     FROM decoded_task_events e \
                      JOIN attempts a ON a.id = e.attempt_id \
                      WHERE a.task_id = ? AND e.ingest_id > ? \
                      ORDER BY e.ingest_id ASC LIMIT ?",
@@ -561,7 +558,7 @@ impl Store {
                 // Legacy per-attempt cursor: filter each attempt's sequence.
                 sqlx::query(
                     "SELECT e.attempt_id, e.sequence, e.type, e.payload, e.created_at, e.ingest_id \
-                     FROM task_events e \
+                     FROM decoded_task_events e \
                      JOIN attempts a ON a.id = e.attempt_id \
                      WHERE a.task_id = ? AND e.sequence > ? \
                      ORDER BY e.ingest_id ASC LIMIT ?",

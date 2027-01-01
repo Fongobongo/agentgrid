@@ -297,23 +297,19 @@ def backup(root, scheduled=False):
     folder = Path(run(HERE / "backup.py", "--root", root, capture=True))
     prefix = "daily-agentgrid-" if scheduled else "agentgrid-"
     dest = folder.with_name(prefix + folder.name + ".tar.gz")
-    temp = dest.with_suffix(".partial")
     try:
-        with os.fdopen(os.open(temp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
-            with tarfile.open(fileobj=stream, mode="w:gz", compresslevel=3) as archive:
-                for name in ("control-plane.db", "state.tar", "complete"):
-                    archive.add(folder / name, arcname=name)
+        archive = folder / "backup.tar.gz"
         if scheduled:
-            verify_backup(temp)
-        temp.rename(dest)
+            # A restore rehearsal needs room for two copies of the database.
+            verify_backup(archive, work_dir=folder)
+        os.link(archive, dest)
         print(dest)
     finally:
-        temp.unlink(missing_ok=True)
         shutil.rmtree(folder)
 
 
-def verify_backup(archive):
-    with tempfile.TemporaryDirectory() as tmp:
+def verify_backup(archive, work_dir=None):
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
         root = Path(tmp)
         restore(archive, root, root / "local", verify=True)
         print("Verified archive, database integrity and enrolled node identity.", file=sys.stderr)
@@ -322,6 +318,8 @@ def verify_backup(archive):
 def restore(archive, root, repo, verify=False):
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         folder = Path(tmp)
+        if archive.is_dir() and (archive / "backup.tar.gz").is_file():
+            archive = archive / "backup.tar.gz"
         if archive.is_dir():
             folder = archive
         else:

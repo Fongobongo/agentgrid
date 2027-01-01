@@ -113,29 +113,39 @@ pub fn read_mem_available_mb() -> u64 {
     0
 }
 
-/// Read free disk space in MB for `path`. Returns 0 on platforms without
-/// statvfs (Windows local dev) — the CP treats 0 as "unknown", matching the
-/// legacy-node behavior for the disk-pressure path.
-pub fn read_free_disk_mb(path: &Path) -> u64 {
+/// Wake sleeping attempts to recheck their own mounts on a pressure signal.
+pub(crate) static DISK_PRESSURE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A full filesystem is Some(0). None means no usable measurement.
+pub fn read_free_disk_mb(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     {
-        let cpath = match CString::new(path.to_string_lossy().as_bytes().to_vec()) {
-            Ok(p) => p,
-            Err(_) => return 0,
-        };
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: stat is a valid, zeroed statvfs and cpath lives through the call.
         let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        // SAFETY: stat is a valid, zeroed statvfs; cpath is a valid NUL-terminated path.
-        let free = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
-        if free != 0 || stat.f_frsize == 0 {
-            return 0;
+        if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 || stat.f_frsize == 0 {
+            return None;
         }
-        (stat.f_bavail as u64 * stat.f_frsize as u64) / (1024 * 1024)
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64) / (1024 * 1024))
     }
     #[cfg(not(unix))]
     {
         let _ = path;
-        0
+        None
     }
+}
+
+pub fn available_mb(workspace: &Path, outbox: &Path) -> Option<u64> {
+    [workspace, outbox].into_iter().filter_map(read_free_disk_mb).min()
+}
+
+pub fn critical_floor() -> u64 {
+    std::env::var("AGENTGRID_DISK_LOW_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1024)
+}
+
+pub fn below_floor(free: Option<u64>, floor: u64) -> bool {
+    free.is_some_and(|mb| mb < floor)
 }
 
 /// Check if unsafe/unattended mode is active via environment.
@@ -251,7 +261,7 @@ impl HeartbeatConfig {
         };
         Self {
             min_free_disk_mb: u64_env("AGENTGRID_MIN_FREE_DISK_MB", 5120),
-            hard_disk_low_mb: u64_env("AGENTGRID_DISK_LOW_MB", 1024),
+            hard_disk_low_mb: critical_floor(),
             max_load_per_cpu: std::env::var("AGENTGRID_MAX_LOAD_PER_CPU")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -290,6 +300,7 @@ pub fn spawn_heartbeat(
         // reading must not flap the node; only 3 consecutive bad beats
         // degrade it, and 5 consecutive good beats bring it back.
         let mut pressure = PressureState::default();
+        let mut previous_free: Option<u64> = None;
         loop {
             // Probe adapters and build capabilities list.
             let mut capabilities = Vec::new();
@@ -323,9 +334,10 @@ pub fn spawn_heartbeat(
             // CPU, both with hysteresis (3 consecutive bad beats degrade the
             // node; 5 consecutive good beats restore it). One-off spikes are
             // absorbed instead of flapping the fleet.
-            let free_disk = read_free_disk_mb(&cfg.workspace_root);
+            let measured = available_mb(&cfg.workspace_root, &cfg.outbox_root);
+            let free_disk = measured.unwrap_or(0);
             let min_disk_mb = limits.min_free_disk_mb;
-            let disk_bad = free_disk > 0 && free_disk < min_disk_mb;
+            let disk_bad = below_floor(measured, min_disk_mb);
             let load = read_load_avg();
             let cpu_count = read_cpu_count().max(1);
             let max_load_per_cpu = limits.max_load_per_cpu;
@@ -348,7 +360,16 @@ pub fn spawn_heartbeat(
             // as an immediate hard stop for a nearly-full disk — that one
             // must not wait for hysteresis (the next clone would ENOSPC).
             let hard_disk_low_mb = limits.hard_disk_low_mb;
-            let hard_disk_low = free_disk > 0 && free_disk < hard_disk_low_mb;
+            let hard_disk_low = below_floor(measured, hard_disk_low_mb);
+            // Reuse heartbeat measurements. Losing a quarter of the space
+            // above the floor in one beat merits an early check too.
+            let rapid_drop = previous_free.zip(measured).is_some_and(|(old, new)| {
+                old.saturating_sub(new) > old.saturating_sub(hard_disk_low_mb) / 4
+            });
+            previous_free = measured;
+            if disk_bad || hard_disk_low || rapid_drop {
+                DISK_PRESSURE.notify_waiters();
+            }
             if hard_disk_low {
                 tracing::warn!(
                     "free disk critically low on node {}: {} MB < {} MB threshold; marking degraded",
@@ -665,6 +686,15 @@ pub fn spawn_heartbeat(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disk_floor_distinguishes_full_and_unknown() {
+        assert!(below_floor(Some(0), 1024));
+        assert!(below_floor(Some(1023), 1024));
+        assert!(!below_floor(Some(1024), 1024));
+        assert!(!below_floor(None, 1024));
+        assert!(!below_floor(Some(0), 0));
+    }
 
     #[test]
     fn pressure_requires_three_consecutive_bad_beats() {

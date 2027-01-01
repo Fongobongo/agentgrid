@@ -188,18 +188,18 @@ pub async fn report_complete(
             );
             let _ = completion_outbox.ack(attempt_id);
         }
-        Ok(s) => tracing::error!("complete report got {s} for {attempt_id}; not retrying"),
+        Ok(s) => tracing::error!("complete report got {s} for {attempt_id}; leaving pending for redelivery"),
         Err(e) => tracing::error!("complete report failed for {attempt_id}: {e}"),
     }
 }
 
 /// Audit X-D4: shared bounded-wait core for supervised subprocesses (adapter
 /// runs and validation). The three-way select was duplicated verbatim; only
-/// the post-exit handling differs. On `TimedOut`/`Cancelled` the caller owns
+/// the post-exit handling differs. On `Limited`/`Cancelled` the caller owns
 /// group-kill + container cleanup, then reaps with a final `child.wait()`.
 pub enum BoundedExit {
     Exited(i32),
-    TimedOut,
+    Limited(&'static str),
     Cancelled,
 }
 
@@ -214,7 +214,7 @@ pub async fn deadline(timeout: Option<std::time::Duration>) {
 
 pub async fn wait_bounded(
     child: &mut tokio::process::Child,
-    timeout: Option<std::time::Duration>,
+    timeout: impl std::future::Future<Output = &'static str>,
     attempt_id: &str,
     cancel_client: reqwest::Client,
     cancel_url: String,
@@ -224,7 +224,7 @@ pub async fn wait_bounded(
             let code = status?.code().unwrap_or(-1);
             Ok(BoundedExit::Exited(code))
         }
-        _ = deadline(timeout) => Ok(BoundedExit::TimedOut),
+        reason = timeout => Ok(BoundedExit::Limited(reason)),
         _ = wait_for_cancel(attempt_id, cancel_client, cancel_url) => Ok(BoundedExit::Cancelled),
     }
 }

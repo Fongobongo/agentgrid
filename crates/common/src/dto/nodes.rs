@@ -211,7 +211,11 @@ pub struct Assignment {
     /// retain the finite timeout below when they ignore this field.
     #[serde(default)]
     pub monitor_managed: bool,
-    /// Seconds before the node should forcibly kill a timed attempt.
+    /// Reset the deadline on agent progress. Older nodes ignore this flag
+    /// and retain the finite fallback in timeout_secs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timeout_on_idle: bool,
+    /// Wall time or idle time in seconds, depending on timeout_on_idle.
     pub timeout_secs: u64,
     /// Git remote URL; empty when the task runs in a plain directory.
     #[serde(default)]

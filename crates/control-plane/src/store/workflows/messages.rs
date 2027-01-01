@@ -233,7 +233,7 @@ impl Store {
         let (tokens, cost): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(CAST(json_extract(te.payload, '$.tokens') AS INTEGER)), 0), \
                 COALESCE(SUM(CAST(json_extract(te.payload, '$.cost_cents') AS INTEGER)), 0) \
-         FROM task_events te \
+         FROM decoded_task_events te \
          JOIN attempts a ON a.id = te.attempt_id \
          JOIN role_runs rr ON rr.task_id = a.task_id \
          JOIN workflow_steps ws ON ws.id = rr.step_run_id \
@@ -253,7 +253,7 @@ impl Store {
         let (tokens, cost): (i64, i64) = sqlx::query_as(
             "SELECT COALESCE(SUM(CAST(json_extract(payload, '$.tokens') AS INTEGER)), 0), \
                 COALESCE(SUM(CAST(json_extract(payload, '$.cost_cents') AS INTEGER)), 0) \
-         FROM task_events WHERE type = 'metric'",
+         FROM decoded_task_events WHERE type = 'metric'",
         )
         .fetch_one(&self.pool)
         .await?;

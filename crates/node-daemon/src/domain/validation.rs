@@ -23,6 +23,7 @@ use crate::io::send_with_retry;
 pub struct ValidationOutcome {
     pub code: i32,
     pub timed_out: bool,
+    pub disk_low: bool,
     pub cancelled: bool,
 }
 
@@ -148,7 +149,7 @@ pub async fn run_validation(
         g2,
     ));
 
-    let verdict = wait_bounded(&mut child, Some(timeout), attempt_id, client.clone(), cancel_url).await?;
+    let verdict = wait_bounded(&mut child, sink.run_limit(Some(timeout), false), attempt_id, client.clone(), cancel_url).await?;
     if crate::sandbox::project_container().is_some() {
         crate::sandbox::remove_sandbox_container(attempt_id).await;
     }
@@ -163,12 +164,13 @@ pub async fn run_validation(
             .and_then(|s| s.code())
             .unwrap_or(-1)
     }
+    let disk_low = matches!(verdict, BoundedExit::Limited("disk_low"));
     let (code, timed_out, cancelled) = match verdict {
         BoundedExit::Exited(c) => (c, false, false),
-        BoundedExit::TimedOut => {
+        BoundedExit::Limited(_) => {
             terminate_group(pid);
             let code = reaped(&mut child).await;
-            (code, true, false)
+            (code, !disk_low, false)
         }
         BoundedExit::Cancelled => {
             sink.push(
@@ -187,6 +189,7 @@ pub async fn run_validation(
     Ok(ValidationOutcome {
         code,
         timed_out,
+        disk_low,
         cancelled,
     })
 }

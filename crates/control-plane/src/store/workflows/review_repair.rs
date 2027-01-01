@@ -26,7 +26,7 @@ pub(super) struct Review {
 
 async fn report(tx: &mut SqliteConnection, task: &str) -> Result<String> {
     let text: Option<String> = sqlx::query_scalar(
-        "SELECT json_extract(payload,'$.text') FROM task_events
+        "SELECT json_extract(payload,'$.text') FROM decoded_task_events
          WHERE attempt_id=(SELECT id FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1)
          AND type='result' AND COALESCE(json_extract(payload,'$.is_error'),0)=0
          AND length(trim(json_extract(payload,'$.text')))>0 ORDER BY sequence DESC LIMIT 1",

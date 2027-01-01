@@ -33,7 +33,7 @@ impl Store {
         tx: &mut sqlx::SqliteConnection,
     ) -> Result<Option<RouteFailure>> {
         let events = sqlx::query_as::<_, (String, String)>(
-            "SELECT type,payload FROM task_events WHERE attempt_id=(
+            "SELECT type,payload FROM decoded_task_events WHERE attempt_id=(
                 SELECT a.id FROM attempts a JOIN role_runs r ON r.task_id=a.task_id
                 JOIN workflow_steps s ON s.id=r.step_run_id JOIN workflow_runs w ON w.id=s.run_id
                 WHERE a.task_id=? AND w.assembly=1 ORDER BY a.number DESC LIMIT 1
@@ -147,7 +147,7 @@ impl Store {
             ).bind(&task_id).fetch_one(&mut *tx).await?
         {
             let result: Option<String> = sqlx::query_scalar(
-                "SELECT payload FROM task_events WHERE attempt_id=? AND type='result' ORDER BY sequence DESC LIMIT 1",
+                "SELECT payload FROM decoded_task_events WHERE attempt_id=? AND type='result' ORDER BY sequence DESC LIMIT 1",
             ).bind(attempt_id).fetch_optional(&mut *tx).await?;
             let result = result.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
             let approved = result.as_ref().is_some_and(|v| {
@@ -290,7 +290,7 @@ impl Store {
             .is_some_and(|sha| Some(sha) != base_sha);
         if task_target == TaskStatus::Succeeded && produced_new_commit {
             let result_events: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM task_events WHERE attempt_id = ? AND type = 'result'",
+                "SELECT COUNT(*) FROM decoded_task_events WHERE attempt_id = ? AND type = 'result'",
             )
             .bind(attempt_id)
             .fetch_one(&mut *tx)
@@ -891,7 +891,7 @@ impl Store {
     /// this guard every retry re-emits findings and re-pushes the operator.
     pub async fn completion_side_effects_done(&self, attempt_id: &str) -> Result<bool> {
         let n: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM task_events \
+            "SELECT COUNT(*) FROM decoded_task_events \
              WHERE attempt_id = ? \
                AND type = 'stdout' \
                AND json_extract(payload, '$.kind') IN ('diff_finding', 'scope_creep')",
@@ -1362,8 +1362,8 @@ impl Store {
         }
         let rows: Vec<(String, f64)> = sqlx::query_as(
             "SELECT json_extract(e.payload, '$.text'), bm25(events_fts) AS score \
-             FROM events_fts JOIN task_events e ON e.ingest_id = events_fts.rowid \
-             WHERE events_fts.attempt_id = ? AND payload_text MATCH ? \
+             FROM events_fts JOIN decoded_task_events e ON e.ingest_id = events_fts.rowid \
+             WHERE e.attempt_id = ? AND payload_text MATCH ? \
              AND e.type IN ('stdout','error','log') AND json_type(e.payload,'$.text')='text' \
              AND json_extract(e.payload,'$.kind') IS NULL ORDER BY score, e.ingest_id LIMIT 3",
         )
@@ -1411,7 +1411,7 @@ impl Store {
 
         // Total bytes of the previous attempt's task events (pre-ejection).
         let full_bytes: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM task_events WHERE attempt_id = ?",
+            "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM decoded_task_events WHERE attempt_id = ?",
         )
         .bind(&attempt_id)
         .fetch_one(&self.pool)
@@ -1581,7 +1581,7 @@ async fn insert_note(
     text: &str,
 ) -> Result<()> {
     let seq: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM task_events WHERE attempt_id = ?",
+        "SELECT COALESCE(MAX(sequence), 0) + 1 FROM decoded_task_events WHERE attempt_id = ?",
     )
     .bind(attempt_id)
     .fetch_one(&mut *tx)
@@ -1623,7 +1623,7 @@ impl Store {
     pub async fn append_audit_event(&self, attempt_id: &str, kind: &str, text: &str) -> Result<()> {
         let mut tx = self.fenced_txn().await?;
         let seq: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM task_events WHERE attempt_id = ?",
+            "SELECT COALESCE(MAX(sequence), 0) + 1 FROM decoded_task_events WHERE attempt_id = ?",
         )
         .bind(attempt_id)
         .fetch_one(&mut *tx)
@@ -1672,7 +1672,7 @@ impl Store {
             return Ok(None);
         };
         let rows = sqlx::query(
-            "SELECT type, payload FROM task_events \
+            "SELECT type, payload FROM decoded_task_events \
              WHERE attempt_id = ? AND type IN ('tool','stdout','stderr','error') \
              ORDER BY sequence",
         )

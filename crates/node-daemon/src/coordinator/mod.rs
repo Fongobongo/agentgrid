@@ -57,7 +57,15 @@ pub async fn run_transport(cfg: Config, cred: SavedCredential) -> Result<()> {
     {
         let rcfg = cfg.clone();
         let rclient = mk_client();
-        tokio::spawn(async move { recovery::startup_recovery(&rcfg, &rclient).await });
+        tokio::spawn(async move {
+            rcfg.completion_outbox.replenish_reserve();
+            recovery::startup_recovery(&rcfg, &rclient).await;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                dispatch::retry_completions(&rcfg, &rclient).await;
+                rcfg.completion_outbox.replenish_reserve();
+            }
+        });
     }
 
     // Heartbeat loop: publish status/load/capabilities periodically (runs on

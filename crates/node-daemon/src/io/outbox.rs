@@ -352,6 +352,9 @@ impl EventOutbox {
 pub struct CompletionOutbox {
     path: PathBuf,
     file: Mutex<()>,
+    // Anonymous file on the same filesystem. Its blocks are released
+    // immediately on ENOSPC, or automatically when the daemon exits.
+    reserve: Mutex<Option<std::fs::File>>,
 }
 
 /// Hardening P1 item 11: fsync the parent directory of `path` so a rename /
@@ -428,7 +431,33 @@ impl CompletionOutbox {
         Ok(Self {
             path: dir.join("completions.jsonl"),
             file: Mutex::new(()),
+            reserve: Mutex::new(None),
         })
+    }
+
+    pub fn replenish_reserve(&self) {
+        use std::io::Write;
+        let mut reserve = self.reserve.lock().unwrap();
+        if reserve.is_some() {
+            return;
+        }
+        let Some(dir) = self.path.parent() else { return };
+        if !crate::settings::heartbeat::read_free_disk_mb(dir).is_some_and(|mb| mb > 1024) {
+            return;
+        }
+        // Writing actual bytes also works on filesystems without fallocate.
+        let result = (|| -> std::io::Result<std::fs::File> {
+            let mut f = tempfile::tempfile_in(dir)?;
+            for _ in 0..128 {
+                f.write_all(&[0; 65536])?;
+            }
+            f.sync_data()?;
+            Ok(f)
+        })();
+        match result {
+            Ok(f) => *reserve = Some(f),
+            Err(e) => tracing::warn!("could not reserve completion space: {e}"),
+        }
     }
 
     /// Record a completion durably (idempotent: replaces any existing line
@@ -441,6 +470,19 @@ impl CompletionOutbox {
         fencing_token: &str,
     ) -> Result<()> {
         let _g = self.file.lock().unwrap();
+        let result = self.write_record(attempt_id, req, fencing_token);
+        if let Err(error) = &result {
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull)
+                && self.reserve.lock().unwrap().take().is_some()
+            {
+                tracing::warn!("released emergency completion space after ENOSPC");
+                return self.write_record(attempt_id, req, fencing_token);
+            }
+        }
+        result
+    }
+
+    fn write_record(&self, attempt_id: &str, req: &CompleteAttemptRequest, fencing_token: &str) -> Result<()> {
         let line = CompletionLine {
             attempt_id: attempt_id.to_string(),
             exit_code: req.exit_code,

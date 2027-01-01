@@ -193,8 +193,8 @@ impl Store {
                 // timestamp only advances on success.
                 if last_backup.elapsed() >= Duration::from_secs(backup_every) {
                     let ts = chrono::Utc::now().timestamp();
-                    let name = format!("auto-backup-{ts}.db");
-                    match store.backup_to(&name).await {
+                    let name = format!("auto-backup-{ts}.db.zst");
+                    match store.automatic_backup(ts).await {
                         Ok(()) => {
                             store
                                 .last_backup_at
@@ -217,20 +217,54 @@ impl Store {
         });
     }
 
-    /// Plan 0.2 item 4.2: keep only the newest `keep` automatic backup files
-    /// (`auto-backup-<unix-ts>.db`) in the data directory; unlink the rest.
-    /// Timestamps in the name make lexicographic order == newest first.
+    // Compose mounts the database directory and the artifact directory
+    // separately. The parent of the latter may be read-only or ephemeral.
+    fn automatic_backup_dir(&self) -> &std::path::Path {
+        let dir = self.data_dir();
+        if dir.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            dir
+        }
+    }
+
+    /// Publish only a finished, checksummed stream. Keep the uncompressed
+    /// SQLite snapshot private and off the rotation list while writing it.
+    async fn automatic_backup(&self, timestamp: i64) -> Result<()> {
+        let dir = self.automatic_backup_dir();
+        let dest = dir.join(format!("auto-backup-{timestamp}.db.zst"));
+        let stage = tempfile::tempdir_in(dir)?;
+        let db = stage.path().join("snapshot.db");
+        self.backup_db_to(
+            db.to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid backup path"))?,
+        )
+        .await?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut input = std::fs::File::open(db)?;
+            let mut output = tempfile::NamedTempFile::new_in(stage.path())?;
+            let mut encoder = zstd::stream::Encoder::new(output.as_file_mut(), 3)?;
+            encoder.include_checksum(true)?;
+            std::io::copy(&mut input, &mut encoder)?;
+            encoder.finish()?.sync_all()?;
+            output.persist_noclobber(dest)?;
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Apply the existing retention limit across old and compressed backups.
     async fn rotate_backups(&self, keep: usize) -> Result<()> {
-        let dir = self
-            .artifact_root
-            .parent()
-            .unwrap_or_else(|| std::path::Path::new("."))
-            .to_path_buf();
+        let dir = self.automatic_backup_dir();
         let mut names: Vec<String> = Vec::new();
         let mut rd = tokio::fs::read_dir(&dir).await?;
         while let Some(ent) = rd.next_entry().await? {
             let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with("auto-backup-") && name.ends_with(".db") {
+            if name
+                .strip_prefix("auto-backup-")
+                .and_then(|n| n.strip_suffix(".db").or_else(|| n.strip_suffix(".db.zst")))
+                .is_some_and(|ts| ts.parse::<u64>().is_ok())
+            {
                 names.push(name);
             }
         }
@@ -775,6 +809,30 @@ impl Store {
 #[cfg(test)]
 mod circuit_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn automatic_backup_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let s = Store::open_with_gate_and_root(
+            path.join("cp.db").to_str().unwrap(),
+            None,
+            Some(path.join("other/artifacts")),
+        )
+        .await
+        .unwrap();
+        s.automatic_backup(123).await.unwrap();
+        let backup = path.join("auto-backup-123.db.zst");
+        let bytes = zstd::decode_all(std::fs::File::open(&backup).unwrap()).unwrap();
+        let restored = path.join("restored.db");
+        std::fs::write(&restored, bytes).unwrap();
+        Store::verify_snapshot_file(&restored).await.unwrap();
+        assert!(s.automatic_backup(123).await.is_err());
+        let old = path.join("auto-backup-122.db");
+        std::fs::write(&old, []).unwrap();
+        s.rotate_backups(1).await.unwrap();
+        assert!(!old.exists() && backup.exists());
+    }
 
     #[test]
     fn breaker_opens_after_three_failures_and_recovers() {

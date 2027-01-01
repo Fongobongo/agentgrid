@@ -1624,7 +1624,7 @@ async fn assembly_publication_honors_project_policy_and_survives_redelivery() {
             .unwrap();
         let tpl = store.get_workflow_template(&run.template_id).await.unwrap().unwrap();
         let budget = tpl.budget.unwrap();
-        assert_eq!(budget.max_wall_seconds.is_none(), monitored && !timed);
+        assert_eq!(budget.max_wall_seconds, None);
         assert_eq!(budget.max_rounds, None);
         assert_eq!(run.post_merge_review, reviewed);
         store.set_project_push_settings("demo", mode, "automatic").await.unwrap();

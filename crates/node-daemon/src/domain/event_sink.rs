@@ -34,6 +34,8 @@ pub struct EventSink {
     // Counts events that came from the adapter's stdout/stderr. Used to warn on a
     // silent agent that exits 0 but produced no output.
     adapter_events: AtomicU64,
+    last_progress: std::sync::Mutex<tokio::time::Instant>,
+    disk: std::sync::OnceLock<(std::path::PathBuf, std::path::PathBuf, u64)>,
     attempt_id: String,
     client: Client,
     server: String,
@@ -241,6 +243,8 @@ impl EventSink {
             next: AtomicU64::new(1),
             notify: Notify::new(),
             adapter_events: AtomicU64::new(0),
+            last_progress: std::sync::Mutex::new(tokio::time::Instant::now()),
+            disk: std::sync::OnceLock::new(),
             attempt_id,
             fence,
             client,
@@ -427,7 +431,67 @@ impl EventSink {
             && self.plan.lock().is_ok_and(|plan| plan.is_none())
     }
 
+    pub fn watch_disk(&self, workspace: &std::path::Path, outbox: &std::path::Path, floor: u64) {
+        let _ = self.disk.set((workspace.to_owned(), outbox.to_owned(), floor));
+    }
+
+    async fn disk_low(&self) {
+        use crate::settings::heartbeat::{available_mb, below_floor};
+        let Some((workspace, outbox, floor)) = self.disk.get().filter(|d| d.2 > 0) else {
+            return std::future::pending().await;
+        };
+        let mut previous: Option<(u64, tokio::time::Instant)> = None;
+        loop {
+            // Subscribe before measuring so a concurrent warning cannot be lost.
+            let warning = crate::settings::heartbeat::DISK_PRESSURE.notified();
+            let free = available_mb(workspace, outbox);
+            if below_floor(free, *floor) {
+                tracing::warn!(attempt_id = %self.attempt_id, ?free, floor, "critical disk space, stopping attempt");
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            let delay = super::disk_watch::interval(
+                free,
+                *floor,
+                previous.map(|(mb, at)| (mb, now.duration_since(at))),
+            );
+            previous = free.map(|mb| (mb, now));
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = warning => {}
+            }
+        }
+    }
+
+    pub async fn run_limit(&self, timeout: Option<Duration>, idle: bool) -> &'static str {
+        tokio::select! {
+            _ = self.disk_low() => "disk_low",
+            _ = self.run_deadline(timeout, idle) => "timeout",
+        }
+    }
+
+    /// Only sample the latest progress when the timer expires. A stream
+    /// of tokens should not allocate a new timer per token.
+    pub async fn run_deadline(&self, timeout: Option<Duration>, idle: bool) {
+        let Some(window) = timeout.filter(|_| idle) else {
+            return crate::completion::deadline(timeout).await;
+        };
+        let mut start = tokio::time::Instant::now();
+        loop {
+            tokio::time::sleep_until(start + window).await;
+            let latest = *self.last_progress.lock().unwrap();
+            if latest <= start {
+                return;
+            }
+            start = latest;
+        }
+    }
+
     pub async fn push(&self, ty: EventType, payload: Value) {
+        if matches!(ty, EventType::Stdout | EventType::Stderr | EventType::Tool
+            | EventType::Artifact | EventType::Result) {
+            *self.last_progress.lock().unwrap() = tokio::time::Instant::now();
+        }
         if ty == EventType::Result {
             let approved = payload
                 .get("text")

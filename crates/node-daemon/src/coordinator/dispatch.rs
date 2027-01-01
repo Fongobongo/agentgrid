@@ -76,6 +76,17 @@ pub async fn wait_for_inflight(timeout: Duration) -> bool {
     }
 }
 
+/// Retry reports after the bounded HTTP retries run out. An active runner
+/// may have written a provisional record before collecting artifacts, so
+/// acquire the same guard as assignment delivery and reread the saved record.
+pub(super) async fn retry_completions(cfg: &Config, client: &Client) {
+    for line in cfg.completion_outbox.pending().unwrap_or_default() {
+        if let Some(_guard) = InFlightGuard::try_new(line.attempt_id.clone()) {
+            recovery::redeliver_completion(cfg, client, &line.attempt_id).await;
+        }
+    }
+}
+
 /// Final drain after the transport stops: finish attempts, then redeliver any
 /// durable completion records that did not reach the control plane.
 pub async fn graceful_drain(cfg: &Config, cred: &crate::config::SavedCredential) {
@@ -165,9 +176,14 @@ pub async fn dispatch_batch(
             // assignment.
             let aid = a.attempt_id.clone();
             let fence = a.fencing_token.clone();
-            if let Err(e) =
+            use crate::settings::heartbeat::{available_mb, below_floor, critical_floor};
+            let low = below_floor(available_mb(&cfg2.workspace_root, &cfg2.outbox_root), critical_floor());
+            let result = if low {
+                Err(anyhow::anyhow!("disk_low"))
+            } else {
                 crate::attempt_runner::run_attempt(cfg2.clone(), client2.clone(), a).await
-            {
+            };
+            if let Err(e) = result {
                 tracing::error!("attempt error: {e}");
                 // The attempt died before it started (workspace prep, mirror
                 // clone, upstream landing…): without a terminal completion
@@ -181,7 +197,7 @@ pub async fn dispatch_batch(
                     &aid,
                     1,
                     None,
-                    Some(crate::git::failure_code(&e)),
+                    Some(if low { "disk_low".into() } else { crate::git::failure_code(&e) }),
                     None,
                     None,
                     None,

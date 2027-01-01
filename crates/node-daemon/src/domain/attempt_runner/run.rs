@@ -321,6 +321,7 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
             assignment.fencing_token.clone(),
             outbox.clone(),
         );
+        sink.watch_disk(&ws.path, &cfg.outbox_root, crate::settings::heartbeat::critical_floor());
         sink.requeue(pending).await;
         if let Some(scan) = &plan_scan {
             sink.push(
@@ -472,6 +473,10 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
                 )
                 .await
                 {
+                    Ok(o) if o.disk_low => {
+                        exit_code = 1;
+                        error_code = Some("disk_low".into());
+                    }
                     Ok(o) if o.timed_out => {
                         exit_code = o.code.max(1);
                         error_code = Some("validation_timeout".into());
@@ -849,6 +854,7 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
         assignment.fencing_token.clone(),
         outbox.clone(),
     );
+    sink.watch_disk(&ws.path, &cfg.outbox_root, crate::settings::heartbeat::critical_floor());
     sink.requeue(pending).await;
     if let Some(scan) = &plan_scan {
         sink.push(
@@ -1299,6 +1305,7 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
         let run = match process_supervisor::supervise_adapter(
             req,
             assignment.monitor_managed,
+            assignment.timeout_on_idle,
             cancel_url.clone(),
             client.clone(),
             sink.clone(),
@@ -1404,7 +1411,7 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
         // spawned by a validation retry would be killed on its first tool call.
         if matches!(
             last_kill_reason.as_deref(),
-            Some("budget_exceeded") | Some("guard_blocked")
+            Some("budget_exceeded") | Some("guard_blocked") | Some("disk_low")
         ) {
             break false;
         }
@@ -1444,6 +1451,11 @@ async fn run_attempt_inner(cfg: Config, client: Client, mut assignment: Assignme
             let fail = match &v {
                 Ok(o) => {
                     // Timeout/cancel are terminal — no feedback retry loop.
+                    if o.disk_low {
+                        validation_verdict = Some("disk_low");
+                        last_code = 1;
+                        break false;
+                    }
                     if o.timed_out {
                         validation_verdict = Some("validation_timeout");
                         break false;

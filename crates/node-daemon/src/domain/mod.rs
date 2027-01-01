@@ -4,6 +4,7 @@
 pub(crate) mod attempt_runner;
 pub(crate) mod completion;
 pub(crate) mod ctx;
+pub(crate) mod disk_watch;
 pub(crate) mod evals;
 pub(crate) mod event_sink;
 pub(crate) mod process_supervisor;

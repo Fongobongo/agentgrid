@@ -54,7 +54,7 @@ pub(super) async fn collect(store: &Store, task: &str) -> Result<Option<Evidence
                 FROM json_each(payload,'$.result.content') block
                 WHERE CASE WHEN block.type='object' THEN json_extract(block.value,'$.type')='text' END)
              END,1,65536) AS output
-         FROM task_events
+         FROM decoded_task_events
          WHERE attempt_id=(SELECT id FROM attempts WHERE task_id=? ORDER BY number DESC LIMIT 1)
          AND type='tool' AND COALESCE(json_extract(payload,'$.error'),0)=0
          AND COALESCE(json_extract(payload,'$.result.isError'),0)=0

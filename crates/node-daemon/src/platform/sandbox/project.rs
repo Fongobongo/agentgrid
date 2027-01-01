@@ -265,7 +265,7 @@ pub(super) fn project_command(
 
 fn under_pressure(root: &std::path::Path, floor: u64) -> bool {
     let free = crate::settings::heartbeat::read_free_disk_mb(root);
-    free > 0 && free < floor
+    crate::settings::heartbeat::below_floor(free, floor)
 }
 
 fn leased(project: &str, slot: Option<usize>) -> bool {

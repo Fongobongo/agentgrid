@@ -464,3 +464,68 @@ async fn save_artifact_rejects_symlink_dir() {
     // The escape never reached the outside target.
     assert!(tokio::fs::read(outside.join("ok.txt")).await.is_err());
 }
+
+#[tokio::test]
+async fn compressed_events_round_trip_and_remain_searchable() {
+    use agentgrid_common::EventType;
+    let s = temp_store().await;
+    seed_task_attempt(&s, "t-codec", "a-codec").await;
+    sqlx::query("UPDATE attempts SET status='running' WHERE id='a-codec'")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    let payload = serde_json::json!({"text": "needle проверка ".repeat(512)});
+    let req = IngestEventsRequest {
+        events: [
+            EventType::Stdout,
+            EventType::Tool,
+            EventType::Stderr,
+            EventType::Status,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| IncomingEvent {
+            sequence: i as u64 + 1,
+            r#type: kind,
+            payload: if i == 3 {
+                serde_json::json!({"text":"small"})
+            } else {
+                payload.clone()
+            },
+        })
+        .collect(),
+    };
+    s.ingest_events("a-codec", &req).await.unwrap();
+    s.ingest_events("a-codec", &req).await.unwrap();
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM task_events WHERE typeof(payload)='blob' AND length(payload)<1024",
+    )
+    .fetch_one(s.pool())
+    .await
+    .unwrap();
+    assert_eq!(n, 3);
+    let events = s.get_events("t-codec", None, 0, None, None).await.unwrap();
+    assert_eq!(events.len(), 4);
+    for (event, expected) in events.iter().zip(&req.events) {
+        assert_eq!(event.payload, expected.payload);
+    }
+    let hits = s.search_events("needle", None).await.unwrap();
+    assert_eq!(hits.len(), 3);
+    assert_eq!(hits[0].payload, payload.to_string());
+    assert!(s
+        .resume_digest("a-codec", "needle")
+        .await
+        .unwrap()
+        .unwrap()
+        .contains("проверка"));
+    sqlx::query("UPDATE task_events SET payload='{}' WHERE sequence=1")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    assert_eq!(s.search_events("needle", None).await.unwrap().len(), 2);
+    sqlx::query("DELETE FROM task_events")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    assert!(s.search_events("needle", None).await.unwrap().is_empty());
+}

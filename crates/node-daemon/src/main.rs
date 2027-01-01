@@ -644,7 +644,7 @@ async fn drive_acp_session(
             .await;
             AcpResult { success: false, error_code: Some("cancelled".into()), session_id: Some(session_id.clone()), rate_limited: false }
         }
-        _ = completion::deadline((!assignment.monitor_managed).then_some(timeout)) => {
+        reason = sink.run_limit((!assignment.monitor_managed).then_some(timeout), assignment.timeout_on_idle) => {
             terminate_group(pid);
             sandbox::remove_sandbox_container(&assignment.attempt_id).await;
             // Bound the reap so a child that ignores SIGTERM (or a pidfd that
@@ -655,7 +655,7 @@ async fn drive_acp_session(
                 child.wait(),
             )
             .await;
-            AcpResult { success: false, error_code: Some("timeout".into()), session_id: Some(session_id.clone()), rate_limited: false }
+            AcpResult { success: false, error_code: Some(reason.into()), session_id: Some(session_id.clone()), rate_limited: false }
         }
         _ = &mut budget_hit => {
             let field = sink.budget_breach().unwrap_or("max_tokens");

@@ -221,7 +221,7 @@ impl Store {
                         let (result, publication) = if let Some(att) = att {
                             let outcome = latest_result_text(&self.pool, &att.id).await?;
                             let published: Option<String> = sqlx::query_scalar(
-                            "SELECT payload FROM task_events WHERE attempt_id=? AND type='status' \
+                            "SELECT payload FROM decoded_task_events WHERE attempt_id=? AND type='status' \
                              AND json_extract(payload,'$.kind')='assembly_publish' ORDER BY sequence DESC LIMIT 1",
                         )
                         .bind(&att.id)
@@ -430,7 +430,7 @@ impl Store {
         // Check under the same write lock as the cancellation request.
         let resumed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM workflow_steps s JOIN attempts a ON a.task_id=? \
-             JOIN task_events e ON e.attempt_id=a.id WHERE s.id=? AND a.status='running' \
+             JOIN decoded_task_events e ON e.attempt_id=a.id WHERE s.id=? AND a.status='running' \
              AND e.type IN ('tool','stdout','result') \
              AND julianday(e.created_at) >= julianday(s.last_monitored_at))",
         )

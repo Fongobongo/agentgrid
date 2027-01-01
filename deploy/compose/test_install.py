@@ -81,6 +81,29 @@ class Deployment(unittest.TestCase):
                 db.execute("SELECT * FROM attempts").fetchone(), (str(self.dest / "node1/work/a"),)
             )
 
+    def test_checkpoint_roundtrip(self):
+        folder = Path(install.run(install.HERE / "backup.py", "--root", self.root, capture=True))
+        self.assertEqual({p.name for p in folder.iterdir()},
+                         {"backup.tar.gz", "complete", "docker-compose.production.yml"})
+        self.assertEqual((folder / "backup.tar.gz").stat().st_mode & 0o777, 0o600)
+        install.restore(folder, self.dest, Path("/other"))
+        self.assertTrue((self.dest / self.db).is_file())
+
+    def test_legacy_checkpoint_roundtrip(self):
+        import backup
+
+        folder = self.root / "legacy"
+        folder.mkdir()
+        backup.snapshot_state(self.root, self.root / "compose/cp", folder)
+        install.restore(folder, self.dest, Path("/other"))
+        self.assertTrue((self.dest / self.db).is_file())
+
+    def test_scheduled_roundtrip(self):
+        install.backup(self.root, scheduled=True)
+        (archive,) = (self.root / "backups").iterdir()
+        self.assertTrue(archive.match("daily-agentgrid-*.tar.gz"))
+        install.verify_backup(archive)
+
     def test_no_partial_backup_during_work(self):
         with sqlite3.connect(self.root / self.db) as db:
             db.execute("INSERT INTO tasks VALUES('running')")

@@ -162,6 +162,7 @@ async fn orphan_row_detection_works() {
     let mut conn = sqlx::SqliteConnection::connect_with(&opts.clone())
         .await
         .unwrap();
+    crate::store::event_codec::register(&mut conn).await.unwrap();
     // Fresh file has no schema — run the migrations on it first.
     sqlx::migrate!("./migrations").run(&mut conn).await.unwrap();
     sqlx::query("PRAGMA foreign_keys = OFF")

@@ -1143,10 +1143,10 @@ steps:
     }
 
     #[test]
-    fn default_assembly_budget_only_bounds_wall_time() {
+    fn default_assembly_budget_has_no_wall_time_limit() {
         let b = default_assembly_budget();
         assert_eq!(b.max_rounds, None);
-        assert_eq!(b.max_wall_seconds, Some(4 * 3600));
+        assert_eq!(b.max_wall_seconds, None);
     }
 
     #[test]
@@ -1419,7 +1419,7 @@ pub fn default_assembly_budget() -> WorkflowBudget {
         max_bytes: None,
         max_tokens: None,
         max_cost_cents: None,
-        max_wall_seconds: Some(4 * 3600),
+        max_wall_seconds: None,
         max_repeated_handoffs: None,
     }
 }
