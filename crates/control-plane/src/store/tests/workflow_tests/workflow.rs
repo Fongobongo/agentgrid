@@ -2986,12 +2986,17 @@ async fn output_split_plain_worker_does_not_repeat_or_recurse() {
 #[tokio::test]
 async fn partial_review_progress_splits_issues_and_cannot_reuse_a_pass() {
     for nested in [false, true] {
-        check_tool_evidence(nested, false).await;
-        check_tool_evidence(nested, true).await;
+        check_tool_evidence(nested, false, false).await;
+        check_tool_evidence(nested, true, false).await;
     }
 }
 
-async fn check_tool_evidence(nested: bool, error: bool) {
+#[tokio::test]
+async fn review_progress_distinguishes_new_regressions_from_repeated_passes() {
+    check_tool_evidence(false, false, true).await;
+}
+
+async fn check_tool_evidence(nested: bool, error: bool, new_regression: bool) {
     let store = temp_store().await;
     let tpl = store
         .create_workflow_template(
@@ -3021,18 +3026,24 @@ async fn check_tool_evidence(nested: bool, error: bool) {
         })
         .await
         .unwrap();
-    for round in 1..=3 {
+    let last = if new_regression { 4 } else { 3 };
+    for round in 1..=last {
         store.tick_workflow_run(&run.id).await.unwrap();
         let a = store.try_assign("node").await.unwrap().unwrap();
         assert!(a.read_only && a.publication.is_none());
         store.ack_attempt(&a.attempt_id).await.unwrap();
-        let patch = format!("+++ b/lib.rs\n+fn retry_job() {{\n+  persist({round});\n+++ b/tests/retry.rs\n+fn test_restart() {{\n+  retry_job({round});\n");
+        let mut patch = format!("+++ b/lib.rs\n+fn retry_job() {{\n+  persist({round});\n+++ b/tests/retry.rs\n+fn test_restart() {{\n+  retry_job({round});\n");
+        let output = if new_regression && round >= 3 {
+            patch.push_str("+fn retry_job_cancelled() {\n+  assert!(retry_job(0));\n");
+            "test persistence::retry_job_cancelled ... ok"
+        } else {
+            "test persistence::test_restart ... ok"
+        };
         store
             .save_artifact_bytes(&a.attempt_id, "changes.patch", patch.as_bytes(), None, None)
             .await
             .unwrap();
         let report = format!("REJECT {round}\n### Recovery\nretry_job still fails on restart\n### Persistence\nmissing state");
-        let output = "test persistence::test_restart ... ok";
         let result = if nested {
             serde_json::json!({"content":[{"type":"text","text":"running tests"},{"type":"text","text":output}]})
         } else {
@@ -3056,7 +3067,7 @@ async fn check_tool_evidence(nested: bool, error: bool) {
         let outcome = store
             .operator_recovery(&run.id, &a.task_id, "auto-fix", r#"{"starts":[1]}"#, 45)
             .await;
-        if round == 3 || (round == 2 && error) {
+        if round == last || (round == 2 && error) {
             assert_eq!(options["review_checks"], serde_json::json!([]));
             assert!(outcome.is_err());
             break;
@@ -3064,8 +3075,12 @@ async fn check_tool_evidence(nested: bool, error: bool) {
         if round == 2 {
             assert_eq!(options["review_checks"], serde_json::json!(["retry_job"]));
         }
-        assert_eq!(outcome.unwrap()["repair_tasks"], round);
-        for part in 0..round {
+        if round == 3 {
+            assert_eq!(options["review_checks"], serde_json::json!(["retry_job::retry_job_cancelled"]));
+        }
+        let expected = round.min(2);
+        assert_eq!(outcome.unwrap()["repair_tasks"], expected);
+        for part in 0..expected {
             store.tick_workflow_run(&run.id).await.unwrap();
             let fix = store.try_assign("node").await.unwrap().unwrap();
             assert!(!fix.github_push && fix.publication.is_none());

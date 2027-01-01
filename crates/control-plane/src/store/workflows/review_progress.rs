@@ -81,7 +81,8 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
         .filter(|w| w.len() >= 5 && w.len() <= 120)
 }
 
-fn passed(outputs: &[String]) -> BTreeSet<&str> {
+fn passed(outputs: &[String]) -> (BTreeSet<&str>, BTreeSet<&str>) {
+    let mut named = BTreeSet::new();
     let mut names = BTreeSet::new();
     for output in outputs {
         let mut command = None;
@@ -137,11 +138,12 @@ fn passed(outputs: &[String]) -> BTreeSet<&str> {
             {
                 if let Some(last) = words(name).last() {
                     names.insert(last);
+                    named.insert(last);
                 }
             }
         }
     }
-    names
+    (names, named)
 }
 
 // Index added lines by file and enclosing function. A changed helper in the
@@ -230,13 +232,15 @@ fn additions(patch: &str) -> BTreeMap<Section<'_>, BTreeSet<String>> {
 }
 
 fn changed_checks(old: &str, new: &str, outputs: &[String]) -> BTreeSet<String> {
-    let successful = passed(outputs);
+    let (successful, named) = passed(outputs);
     if successful.is_empty() {
         return BTreeSet::new();
     }
     let prior = additions(old);
     let mut code = BTreeSet::new();
     let mut tests = BTreeSet::new();
+    let mut changed_functions = BTreeSet::new();
+    let mut regressions = BTreeSet::new();
     for (key, lines) in additions(new) {
         let (_, is_test, scope) = key;
         if !lines
@@ -245,6 +249,15 @@ fn changed_checks(old: &str, new: &str, outputs: &[String]) -> BTreeSet<String> 
         {
             continue;
         }
+        if !is_test {
+            changed_functions.insert(scope);
+        }
+        let new_regression = is_test
+            && named.contains(scope)
+            && !prior.contains_key(&key)
+            && lines
+                .iter()
+                .any(|line| line.starts_with("assert") || line.starts_with("self.assert"));
         // A named test may exercise a differently named production function.
         // Match actual calls in that test, or a filter shared with the code.
         for symbol in lines
@@ -265,13 +278,29 @@ fn changed_checks(old: &str, new: &str, outputs: &[String]) -> BTreeSet<String> 
                     || successful.contains(symbol) && scope.contains(symbol)
                 {
                     tests.insert(symbol.to_owned());
+                    // A previously credited function may have several distinct
+                    // regressions. Require a *new* named test that directly calls
+                    // the function and passed by name, never a suite total.
+                    if new_regression
+                        && scope
+                            .strip_prefix(symbol)
+                            .is_some_and(|tail| tail.starts_with('_'))
+                    {
+                        regressions.insert((symbol.to_owned(), scope));
+                    }
                 }
             } else {
                 code.insert(symbol.to_owned());
             }
         }
     }
-    tests.intersection(&code).cloned().collect()
+    let mut checks: BTreeSet<_> = tests.intersection(&code).cloned().collect();
+    for (symbol, test) in regressions {
+        if changed_functions.contains(symbol.as_str()) {
+            checks.insert(format!("{symbol}::{test}"));
+        }
+    }
+    checks
 }
 
 #[cfg(test)]
@@ -302,6 +331,30 @@ mod tests {
         ] {
             assert!(checks(&new, &bad).is_empty());
         }
+    }
+
+    #[test]
+    fn new_named_regression_on_an_already_credited_function() {
+        let old = "+++ b/src/lib.rs\n+fn resume_work() {\n+    lookup(1);";
+        let new = format!(
+            "{}\n+#[test]\n+fn resume_work_cancelled() {{\n+    assert!(resume_work());",
+            old.replace("(1)", "(2)")
+        );
+        let pass = "test tests::resume_work_cancelled ... ok".to_string();
+        let key = "resume_work::resume_work_cancelled";
+        assert!(changed_checks(old, &new, std::slice::from_ref(&pass)).contains(key));
+        for other in [
+            new.replace("(2)", "(1)"),
+            new.replace("resume_work()", "unrelated()"),
+            new.replace("assert!", "log!"),
+        ] {
+            assert!(!changed_checks(old, &other, std::slice::from_ref(&pass)).contains(key));
+        }
+        assert!(
+            !changed_checks(old, &new, &["test result: ok. 17 passed; 0 failed;".into()])
+                .contains(key)
+        );
+        assert!(!changed_checks(&new, &new.replace("(2)", "(3)"), &[pass]).contains(key));
     }
 
     #[test]

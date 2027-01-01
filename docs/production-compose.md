@@ -199,8 +199,20 @@ patches and the latest verifier's tool output. A changed implementation and
 a changed test with a matching passing result can show partial progress
 when both reports mention the affected symbol. The architect checks relevance
 and can request a split by report headings without citing a fully resolved
-finding. Each symbol can support this decision once per review step, even
-across restarts. A passing test alone never approves the changes.
+finding. Each symbol counts once per review step. A new named regression
+test can provide further evidence for a previously credited function if the
+implementation changed again, the test calls that function and contains an
+assertion, and the verifier recorded the named test passing. The test name
+must start with the function name and an underscore. The audit log prevents
+reusing that evidence after a restart. Passing checks alone never approve
+the changes.
+
+The gateway saves the stop reason with the failed task for the recovery
+notification and `/why`. The architect can flag conflicting requirements,
+unsafe changes, missing prerequisites, a required user decision, lack of
+progress or unrelated checks. A bare `PAUSE` is reported as unexplained.
+The gateway reports invalid plans, rejected citations and service failures
+separately. It never forwards arbitrary model text as a diagnosis.
 
 If the patch is unavailable, exceeds 8 MiB, or the test output is unrecognized,
 the architect must cite a resolved finding and confirmation in the new report.

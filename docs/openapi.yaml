@@ -1646,6 +1646,11 @@ paths:
         auto-approved assembly stopped by max_rounds. The current CP step limit
         must permit the review. The previous results and other limits are retained.
         For switch, guidance must match the provider/model returned by options.
+        Options include auto_block for scheduling restrictions, review_stop
+        for review-specific stops and review_checks for verified partial progress.
+        A rejected automatic correction can return a short reason code in
+        the HTTP 409 body, including missing_citation, repeated_evidence,
+        unresolved_blocker, unrelated_evidence, invalid_plan and invalid_boundary.
       requestBody:
         required: true
         content:
@@ -1655,7 +1660,7 @@ paths:
               required: [task, action, chat]
               properties:
                 task: { type: string }
-                action: { type: string, enum: [lookup, options, refresh, resume, resume-rounds, switch, cancel] }
+                action: { type: string, enum: [lookup, options, refresh, resume, resume-rounds, switch, cancel, auto-fix, auto-retry, auto-switch, auto-split] }
                 chat: { type: integer, format: int64 }
                 guidance: { type: string, maxLength: 3500 }
       responses:

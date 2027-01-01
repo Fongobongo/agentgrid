@@ -1076,12 +1076,16 @@ impl ControlPlane {
                 self.add_step_routes(&mut proj).await;
                 if matches!(st, "failed" | "blocked") {
                     if let Some((_, url, chat)) = progress {
-                        if self.recover_automatically(*chat, run_id, &proj, url, false).await {
-                            last_update = tokio::time::Instant::now();
-                            continue;
+                        match self.recover_automatically(*chat, run_id, &proj, url, false).await {
+                            Ok(()) => {
+                                last_update = tokio::time::Instant::now();
+                                continue;
+                            }
+                            Err(reason) => {
+                                let cid = pending_run::conversation(self, run_id, *chat).unwrap_or_default();
+                                self.remember_failure(*chat, run_id, &proj, &cid, Some(reason));
+                            }
                         }
-                        let cid = pending_run::conversation(self, run_id, *chat).unwrap_or_default();
-                        self.remember_failure(*chat, run_id, &proj, &cid);
                     }
                 }
                 return Ok(fmt_run_summary(run_id, st, &proj, &self.base, None));
@@ -4337,7 +4341,7 @@ impl Telegram {
                 if matches!(status.as_str(), "failed" | "blocked") {
                     report.text.push('\n');
                     report.text.push_str(&failures::explain(&report.run_id, &projection, false));
-                    ctl.remember_failure(report.chat_id, &report.run_id, &projection, "");
+                    ctl.remember_failure(report.chat_id, &report.run_id, &projection, "", None);
                     recovery_projection = Some(projection);
                 }
             }
@@ -4371,7 +4375,8 @@ impl Telegram {
                 let ctl = ctl.clone();
                 let url = self.url("sendMessage");
                 tokio::spawn(async move {
-                    if !ctl.recover_automatically(report.chat_id, &report.run_id, &projection, &url, true).await {
+                    if let Err(reason) = ctl.recover_automatically(report.chat_id, &report.run_id, &projection, &url, true).await {
+                        ctl.remember_failure(report.chat_id, &report.run_id, &projection, "", Some(reason));
                         ctl.offer(report.chat_id, &report.run_id, &url).await;
                     }
                 });

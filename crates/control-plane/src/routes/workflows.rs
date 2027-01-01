@@ -533,25 +533,44 @@ pub struct RecoveryRequest {
     guidance: String,
 }
 
+// Keep SQL, provider responses and untrusted model text out of the API.
+fn recovery_conflict(error: anyhow::Error) -> (StatusCode, &'static str) {
+    let code = match error.to_string().as_str() {
+        "missing progress citation" | "progress evidence required" => "missing_citation",
+        "repeated progress evidence" => "repeated_evidence",
+        "cited blocker still present" => "unresolved_blocker",
+        "unrelated progress evidence" => "unrelated_evidence",
+        "invalid repair boundaries" | "repair boundary outside report" | "empty repair group" => {
+            "invalid_boundary"
+        }
+        "delivery pending" => "delivery_pending",
+        "unsafe or exhausted recovery" | "not safe to replay" => "policy",
+        "workflow budget exhausted" => "budget",
+        _ if error.is::<serde_json::Error>() => "invalid_plan",
+        _ => "conflict",
+    };
+    (StatusCode::CONFLICT, code)
+}
+
 pub async fn recover_assembly(
     State(state): State<Arc<AppState>>,
     Extension(user): Extension<AuthedUser>,
     Path(id): Path<String>,
     Json(req): Json<RecoveryRequest>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<Json<serde_json::Value>, (StatusCode, &'static str)> {
     if user.role != "admin" {
-        return Err(StatusCode::FORBIDDEN);
+        return Err((StatusCode::FORBIDDEN, "forbidden"));
     }
     let result = state.store.operator_recovery(&id, &req.task, &req.action, &req.guidance, req.chat)
-        .await.map_err(|_| StatusCode::CONFLICT)?;
+        .await.map_err(recovery_conflict)?;
     if req.action == "refresh" {
         let ids: Vec<i64> = serde_json::from_value(result["probe_ids"].clone())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "probe_failed"))?;
         if !ids.is_empty() {
             crate::model_check::probe_free_fallbacks(&state, &ids).await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "probe_failed"))?;
             return state.store.operator_recovery(&id, &req.task, "options", "", req.chat)
-                .await.map(Json).map_err(|_| StatusCode::CONFLICT);
+                .await.map(Json).map_err(recovery_conflict);
         }
     } else if !matches!(req.action.as_str(), "lookup" | "options") {
         let _ = state.store.audit("user", Some(&user.username), "workflow.recovery", Some(&id), Some(&format!("{} {}", req.action, req.task))).await;

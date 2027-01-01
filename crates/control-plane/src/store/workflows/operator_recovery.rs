@@ -146,22 +146,33 @@ impl Store {
             AND json_extract(e.payload,'$.status')='pushed')").bind(task).fetch_one(&mut *tx).await?;
         let stopped = row.try_get::<String, _>("run_status")? == "blocked"
             && row.try_get::<Option<String>, _>("finished_at")?.is_some();
-        let eligible = !published
-            && !stopped
-            && !row.try_get::<bool, _>("legacy")?
-            && !row.try_get::<bool, _>("github_push")?
-            && !row.try_get::<bool, _>("github_create")?
-            && matches!(
-                row.try_get::<String, _>("task_status")?.as_str(),
-                "failed" | "cancelled"
-            )
-            && !matches!(
-                code.as_str(),
-                "approval_timeout" | "permission_denied" | "budget_exceeded"
-            )
-            && series
-                .as_ref()
-                .is_none_or(|(_, status, policy)| status == if internal { "running" } else { "stopped" } && *policy);
+        let replay_block = if published {
+            Some("published")
+        } else if stopped {
+            Some("stopped")
+        } else if row.try_get::<bool, _>("legacy")?
+            || row.try_get::<bool, _>("github_push")?
+            || row.try_get::<bool, _>("github_create")?
+        {
+            Some("publication")
+        } else if !matches!(
+            row.try_get::<String, _>("task_status")?.as_str(),
+            "failed" | "cancelled"
+        ) {
+            Some("task_state")
+        } else if matches!(
+            code.as_str(),
+            "approval_timeout" | "permission_denied" | "budget_exceeded"
+        ) {
+            Some(code.as_str())
+        } else if series.as_ref().is_some_and(|(_, status, policy)| {
+            status != if internal { "running" } else { "stopped" } || !*policy
+        }) {
+            Some("series_policy")
+        } else {
+            None
+        };
+        let eligible = replay_block.is_none();
         let rejected = role == "verifier" && code == "verification_rejected";
         let mut review = if rejected && action != "cancel" {
             super::review_repair::Review::load(&mut tx, &id, task, evidence).await?
@@ -274,21 +285,32 @@ impl Store {
                 JOIN model_catalog_check_settings c ON c.id=1 WHERE q.step=? AND c.route_retry_limit>0
                 AND q.rounds>=c.route_retry_limit)").bind(&id).fetch_one(&mut *tx).await?
         } else { false };
-        if eligible && !over_budget && !limit_reached && (automatic.is_some() || action == "options")
-            && row.try_get::<String, _>("task_status")? == "failed"
-            // A generated review may change provider on an outage. A rejection
-            // still requires a correction and a fresh read-only review.
-            && (row.try_get::<Option<bool>, _>("retryable")? != Some(false)
-                || ((rejected || (route_failed && role == "verifier")) && {
-                    let step = row.try_get::<String, _>("step_id")?;
-                    let round = row.try_get::<i64, _>("repair_round")?;
-                    step == "verify" || (round > 0 && step == format!("verify-r{round}"))
-                }))
-            && !sqlx::query_scalar::<_, bool>(
+        // A generated review may change provider on an outage. A rejection
+        // still requires a correction and a fresh read-only review.
+        let generated_review = (rejected || (route_failed && role == "verifier")) && {
+            let step = row.try_get::<String, _>("step_id")?;
+            let round = row.try_get::<i64, _>("repair_round")?;
+            step == "verify" || (round > 0 && step == format!("verify-r{round}"))
+        };
+        let auto_block = if !eligible {
+            replay_block
+        } else if over_budget {
+            Some("budget")
+        } else if limit_reached {
+            Some("route_limit")
+        } else if row.try_get::<String, _>("task_status")? != "failed" {
+            Some("task_state")
+        } else if row.try_get::<Option<bool>, _>("retryable")? == Some(false) && !generated_review {
+            Some("non_retryable")
+        } else if sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM attempts a JOIN decoded_task_events e ON e.attempt_id=a.id
                  WHERE a.task_id=? AND e.type='status' AND json_extract(e.payload,'$.kind')='assembly_publish')"
-            ).bind(task).fetch_one(&mut *tx).await?
-        {
+            ).bind(task).fetch_one(&mut *tx).await? {
+            Some("publication_attempt")
+        } else {
+            None
+        };
+        if auto_block.is_none() && (automatic.is_some() || action == "options") {
             match code.split(':').next().unwrap_or("") {
                 "verification_rejected" if rejected => allowed.push("fix"),
                 "verification_missing" => allowed.push("retry"),
@@ -370,7 +392,7 @@ impl Store {
                 tx.commit().await?;
             }
             return Ok(
-                json!({"eligible":eligible && !over_budget && !matches!(review.stop, Some("budget" | "missing_report")),"series":ordered,"repair":rejected, "automatic":allowed,"payment_required":payment_required,"output_limit":output_limit,"route_unavailable":unavailable,
+                json!({"eligible":eligible && !over_budget && !matches!(review.stop, Some("budget" | "missing_report")),"series":ordered,"repair":rejected, "automatic":allowed,"auto_block":auto_block,"payment_required":payment_required,"output_limit":output_limit,"route_unavailable":unavailable,
                 "timeout_resume":timed_out,"checkpoint":checkpoint.is_some() || row.try_get::<Option<String>, _>("resume_attempt_id")?.is_some(),
                 "report":review.report,"previous_report":review.previous,
                 "review_round":review.rounds+1,"review_stop":review.stop,"review_checks":review.checks,

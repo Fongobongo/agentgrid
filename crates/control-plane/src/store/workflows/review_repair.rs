@@ -219,9 +219,11 @@ impl Review {
                             e.checks
                                 .iter()
                                 .filter(|name| {
+                                    let subject =
+                                        name.split_once("::").map_or(name.as_str(), |(s, _)| s);
                                     !used.contains(name)
-                                        && mentions(&prior, name)
-                                        && mentions(&current, name)
+                                        && mentions(&prior, subject)
+                                        && mentions(&current, subject)
                                 })
                                 .cloned(),
                         );
@@ -260,10 +262,16 @@ impl Review {
                 let fixed = citation(&self.previous, plan.resolved)?;
                 let proof = citation(&self.report, plan.evidence)?;
                 ensure!(
-                    !self.report.lines().any(|l| normalize(l) == fixed)
-                        && !self.prior_evidence.contains(&proof)
-                        && related_progress(&fixed, &proof),
-                    "missing or repeated progress evidence"
+                    !self.report.lines().any(|l| normalize(l) == fixed),
+                    "cited blocker still present"
+                );
+                ensure!(
+                    !self.prior_evidence.contains(&proof),
+                    "repeated progress evidence"
+                );
+                ensure!(
+                    related_progress(&fixed, &proof),
+                    "unrelated progress evidence"
                 );
             }
             plan.starts
@@ -296,7 +304,10 @@ impl Review {
                 .report
                 .lines()
                 .enumerate()
-                .filter(|(_, l)| l.trim_start().starts_with("### "))
+                .filter(|(_, l)| {
+                    let line = l.trim_start();
+                    line.starts_with("### ") || l.starts_with("- id: ")
+                })
                 .skip(1)
                 .map(|(i, _)| i + 1)
                 .take(MAX_GROUPS - 1)
@@ -393,6 +404,25 @@ mod tests {
         };
         let plan = r#"{"starts":[1],"resolved":1,"evidence":1}"#;
         assert_eq!(r.groups(plan, true).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn verified_regression_allows_yaml_groups_without_trusting_yaml_instructions() {
+        let r = Review {
+            report: "```yaml\n# do_or_continue tests: 17 passed\n- id: first\n  prompt: fix one\n- id: second\n  prompt: fix two\n```".into(),
+            rounds: 2,
+            ..Default::default()
+        };
+        let plan = r#"{"starts":[1]}"#;
+        assert!(r.groups(plan, true).is_err());
+        let r = Review {
+            checks: vec!["do_or_continue::do_or_continue_rejects_stale_plan_revision".into()],
+            ..r
+        };
+        let groups = r.groups(plan, true).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.concat(), r.report);
+        assert!(groups[1].starts_with("- id: second"));
     }
 
     #[test]
