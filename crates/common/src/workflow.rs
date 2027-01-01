@@ -1143,9 +1143,9 @@ steps:
     }
 
     #[test]
-    fn default_assembly_budget_bounds_rounds_and_wall() {
+    fn default_assembly_budget_only_bounds_wall_time() {
         let b = default_assembly_budget();
-        assert_eq!(b.max_rounds, Some(50));
+        assert_eq!(b.max_rounds, None);
         assert_eq!(b.max_wall_seconds, Some(4 * 3600));
     }
 
@@ -1410,13 +1410,12 @@ pub fn default_watchdog_after() -> u32 {
     100
 }
 
-/// Conservative default budget stamped onto auto-approved assembly runs that
-/// arrive without one: 50 step-rounds, 4h wall clock. Explicit budgets
-/// always win; manual (non-auto) assembly gets none.
+/// Base defaults for auto-approved assemblies. The control plane applies
+/// its configured step limit only when the caller supplied no budget.
 pub fn default_assembly_budget() -> WorkflowBudget {
     WorkflowBudget {
         max_messages: None,
-        max_rounds: Some(50),
+        max_rounds: None,
         max_bytes: None,
         max_tokens: None,
         max_cost_cents: None,

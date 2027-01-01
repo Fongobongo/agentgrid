@@ -119,6 +119,12 @@ fn role_model(
 }
 
 impl Store {
+    pub(super) async fn assembly_step_limit(tx: &mut sqlx::SqliteConnection) -> Result<Option<u32>> {
+        Ok(sqlx::query_scalar::<_, u32>(
+            "SELECT assembly_step_limit FROM model_catalog_check_settings WHERE id=1",
+        ).fetch_optional(tx).await?.filter(|limit| *limit != 0))
+    }
+
     pub(super) async fn task_result_text(&self, task_id: &str) -> Result<Option<String>> {
         match self.latest_attempt_id(task_id).await? {
             Some(attempt) => events::latest_result_text(&self.pool, &attempt).await,
@@ -365,19 +371,21 @@ impl Store {
             max_attempts: None,
             expandable: Some(true),
         };
+        let budget = if req.auto_approve_plan && req.budget.is_none() {
+            let mut budget = agentgrid_common::default_assembly_budget();
+            budget.max_rounds = Self::assembly_step_limit(tx).await?;
+            if req.monitor_interval_secs > 0 && self.limits.assembly_worker_timeout_secs.is_none() {
+                budget.max_wall_seconds = None;
+            }
+            Some(budget)
+        } else {
+            req.budget.clone()
+        };
         let tpl = Self::insert_template(
             tx,
             &format!("assembly-{}", &Uuid::new_v4().to_string()[..8]),
             &[front, arch],
-            &if req.auto_approve_plan && req.budget.is_none() {
-                let mut budget = agentgrid_common::default_assembly_budget();
-                if req.monitor_interval_secs > 0 && self.limits.assembly_worker_timeout_secs.is_none() {
-                    budget.max_wall_seconds = None;
-                }
-                Some(budget)
-            } else {
-                req.budget.clone()
-            },
+            &budget,
         )
         .await?;
         let run = Self::insert_run(

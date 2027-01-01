@@ -1613,6 +1613,9 @@ paths:
         describes the proposed replacement. The refresh action can recheck
         configured free routes after throttling once per failed task and returns
         current options without resuming work.
+        For resume-rounds, supply the cancelled final verifier task of a standalone
+        auto-approved assembly stopped by max_rounds. The current CP step limit
+        must permit the review. The previous results and other limits are retained.
         For switch, guidance must match the provider/model returned by options.
       requestBody:
         required: true
@@ -1623,7 +1626,7 @@ paths:
               required: [task, action, chat]
               properties:
                 task: { type: string }
-                action: { type: string, enum: [lookup, options, refresh, resume, switch, cancel] }
+                action: { type: string, enum: [lookup, options, refresh, resume, resume-rounds, switch, cancel] }
                 chat: { type: integer, format: int64 }
                 guidance: { type: string, maxLength: 3500 }
       responses:
@@ -2707,10 +2710,10 @@ paths:
     get:
       summary: Model checks and assembly route retries
       responses:
-        '200': { description: '{ check_free, check_paid, probe_daily, route_retry_limit }' }
+        '200': { description: '{ check_free, check_paid, probe_daily, route_retry_limit, assembly_step_limit }' }
         '403': { description: Admin only }
     put:
-      summary: Configure daily checks and the number of free route retry rounds
+      summary: Configure daily checks, route retries and assembly step limits
       requestBody:
         required: true
         content:
@@ -2721,6 +2724,12 @@ paths:
                 check_free: { type: boolean, default: true }
                 check_paid: { type: boolean, default: false }
                 probe_daily: { type: boolean, default: true }
+                assembly_step_limit:
+                  type: integer
+                  minimum: 0
+                  maximum: 4294967295
+                  default: 0
+                  description: New auto-approved assemblies without an explicit budget use this step limit. Zero disables it.
                 route_retry_limit:
                   type: integer
                   minimum: 0

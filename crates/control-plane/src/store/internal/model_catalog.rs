@@ -153,6 +153,7 @@ pub struct CheckSettings {
     pub check_paid: bool,
     pub probe_daily: bool,
     pub route_retry_limit: u32,
+    pub assembly_step_limit: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -161,6 +162,7 @@ pub struct CheckSettingsPatch {
     pub check_paid: Option<bool>,
     pub probe_daily: Option<bool>,
     pub route_retry_limit: Option<u32>,
+    pub assembly_step_limit: Option<u32>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -536,14 +538,15 @@ impl Store {
     }
 
     pub async fn check_settings(&self) -> Result<CheckSettings> {
-        let row: Option<(i64, i64, i64, u32)> = sqlx::query_as(
-            "SELECT check_free, check_paid, probe_daily, route_retry_limit \
+        let row: Option<(i64, i64, i64, u32, u32)> = sqlx::query_as(
+            "SELECT check_free, check_paid, probe_daily, route_retry_limit, assembly_step_limit \
              FROM model_catalog_check_settings WHERE id = 1",
         )
         .fetch_optional(&self.pool)
         .await?;
         Ok(match row {
-            Some((f, p, d, route_retry_limit)) => CheckSettings {
+            Some((f, p, d, route_retry_limit, assembly_step_limit)) => CheckSettings {
+                assembly_step_limit,
                 route_retry_limit,
                 check_free: f != 0,
                 check_paid: p != 0,
@@ -551,6 +554,7 @@ impl Store {
             },
             None => CheckSettings {
                 route_retry_limit: 0,
+                assembly_step_limit: 0,
                 check_free: true,
                 check_paid: false,
                 probe_daily: true,
@@ -561,6 +565,7 @@ impl Store {
     pub async fn set_check_settings(&self, patch: CheckSettingsPatch) -> Result<CheckSettings> {
         let cur = self.check_settings().await?;
         let next = CheckSettings {
+            assembly_step_limit: patch.assembly_step_limit.unwrap_or(cur.assembly_step_limit),
             route_retry_limit: patch.route_retry_limit.unwrap_or(cur.route_retry_limit),
             check_free: patch.check_free.unwrap_or(cur.check_free),
             check_paid: patch.check_paid.unwrap_or(cur.check_paid),
@@ -568,17 +573,19 @@ impl Store {
         };
         self.write_one(
             sqlx::query(
-                "INSERT INTO model_catalog_check_settings (id, check_free, check_paid, probe_daily, route_retry_limit) \
-                 VALUES (1, ?, ?, ?, ?) \
+                "INSERT INTO model_catalog_check_settings (id, check_free, check_paid, probe_daily, route_retry_limit, assembly_step_limit) \
+                 VALUES (1, ?, ?, ?, ?, ?) \
                  ON CONFLICT(id) DO UPDATE SET \
                     check_free = excluded.check_free, \
                     check_paid = excluded.check_paid, \
-                    probe_daily = excluded.probe_daily, route_retry_limit = excluded.route_retry_limit",
+                    probe_daily = excluded.probe_daily, route_retry_limit = excluded.route_retry_limit, \
+                    assembly_step_limit = excluded.assembly_step_limit",
             )
             .bind(next.check_free as i64)
             .bind(next.check_paid as i64)
             .bind(next.probe_daily as i64)
-            .bind(next.route_retry_limit),
+            .bind(next.route_retry_limit)
+            .bind(next.assembly_step_limit),
         )
         .await?;
         Ok(next)

@@ -32,8 +32,8 @@ collection and optional publish.
    without an adapter inherit the run default (legacy runs: NULL → `"mock"`
    at activation, byte-identical behavior).
 4. **Autopilot guardrails**: `auto_approve_plan` without an explicit budget
-   gets a conservative default template budget (50 rounds, 4h wall) — an
-   unattended run cannot iterate forever. Manual assembly gets none (the
+   uses the CP assembly step limit (unlimited by default) and the configured
+   wall-time policy. Manual assembly gets none (the
    human gates). Every auto-expansion audits (`workflow.plan_auto_approved`).
 5. **Entries**: `ag assemble <goal> [--repo/--adapter/--auto-approve/
    --github-*]` (CLI), `/assemble <adapter> <goal...>` (Telegram gateway:

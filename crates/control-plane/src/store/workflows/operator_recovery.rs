@@ -14,7 +14,54 @@ impl Store {
         guidance: &str,
         chat: i64,
     ) -> Result<Value> {
+        if action == "resume-rounds" {
+            return self.resume_round_limited_review(run, task).await;
+        }
         self.recovery_decision(run, task, action, guidance, chat, None).await
+    }
+
+    /// Explicit admin action only. A budget stop leaves the step running but
+    /// cancels its task. Never repeat work that could have already published.
+    async fn resume_round_limited_review(&self, run: &str, task: &str) -> Result<Value> {
+        let mut tx = self.write_txn().await?;
+        let (template, step): (String, String) = sqlx::query_as(
+            "SELECT w.template_id,s.id FROM workflow_runs w
+             JOIN workflow_steps s ON s.run_id=w.id JOIN role_runs r ON r.step_run_id=s.id
+             JOIN tasks t ON t.id=r.task_id
+             WHERE w.id=? AND w.assembly=1 AND w.auto_approve_plan=1 AND w.status='blocked'
+               AND w.finished_at IS NOT NULL AND w.github_push=0 AND w.github_create=0
+               AND s.role='verifier' AND s.status='running' AND r.status='running'
+               AND (s.step_id='verify' OR (s.repair_round>0 AND s.step_id='verify-r'||s.repair_round))
+               AND t.id=? AND t.status='cancelled' AND t.github_push=0 AND t.github_create=0
+               AND NOT EXISTS(SELECT 1 FROM workflow_steps x WHERE x.run_id=w.id
+                              AND x.id<>s.id AND x.status<>'succeeded')
+               AND NOT EXISTS(SELECT 1 FROM workflow_runs x WHERE x.template_id=w.template_id AND x.id<>w.id)
+               AND NOT EXISTS(SELECT 1 FROM assembly_series WHERE run_id=w.id)
+               AND NOT EXISTS(SELECT 1 FROM attempts a JOIN task_events e ON e.attempt_id=a.id
+                              WHERE a.task_id=t.id AND e.type='status'
+                              AND json_extract(e.payload,'$.kind')='assembly_publish')",
+        ).bind(run).bind(task).fetch_one(&mut *tx).await?;
+        let mut snapshot = self.workflow_run_budget_snapshot(run).await?
+            .ok_or_else(|| anyhow::anyhow!("missing budget"))?;
+        ensure!(snapshot.breach.as_ref().is_some_and(|b| b.field == "max_rounds"),
+            "step limit was not breached");
+        let previous = snapshot.limits.max_rounds;
+        snapshot.limits.max_rounds = Self::assembly_step_limit(&mut tx).await?;
+        ensure!(snapshot.limits.check(&snapshot.usage).is_none(), "budget still exceeded");
+        sqlx::query("UPDATE workflow_templates SET budget_json=? WHERE id=?")
+            .bind(serde_json::to_string(&snapshot.limits)?).bind(template).execute(&mut *tx).await?;
+        sqlx::query("UPDATE role_runs SET status='pending',task_id=NULL WHERE step_run_id=? AND task_id=?")
+            .bind(&step).bind(task).execute(&mut *tx).await?;
+        sqlx::query("UPDATE workflow_steps SET status='pending',started_at=NULL,finished_at=NULL,
+                    monitor_task_id=NULL,triage_task_id=NULL,last_monitored_at=NULL WHERE id=?")
+            .bind(&step).execute(&mut *tx).await?;
+        sqlx::query("UPDATE workflow_runs SET status='running',finished_at=NULL WHERE id=?")
+            .bind(run).execute(&mut *tx).await?;
+        let detail = json!({"task":task,"previous":previous,"max_rounds":snapshot.limits.max_rounds});
+        self.audit_tx(&mut tx, "operator", None, "workflow.resume_rounds",
+            Some(run), Some(&detail.to_string())).await?;
+        tx.commit().await?;
+        Ok(json!({"resumed":true,"max_rounds":snapshot.limits.max_rounds}))
     }
 
     // Only the CP ticker can start a wait or reuse a previously failed route.

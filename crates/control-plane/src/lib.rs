@@ -846,6 +846,7 @@ fn start_background(state: Arc<AppState>) {
                             check_paid: false,
                             probe_daily: true,
                             route_retry_limit: 0,
+                            assembly_step_limit: 0,
                         },
                     );
                     let options = model_check::CheckOptions {

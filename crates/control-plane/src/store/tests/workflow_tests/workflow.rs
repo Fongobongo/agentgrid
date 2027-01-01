@@ -1625,7 +1625,7 @@ async fn assembly_publication_honors_project_policy_and_survives_redelivery() {
         let tpl = store.get_workflow_template(&run.template_id).await.unwrap().unwrap();
         let budget = tpl.budget.unwrap();
         assert_eq!(budget.max_wall_seconds.is_none(), monitored && !timed);
-        assert_eq!(budget.max_rounds, Some(50));
+        assert_eq!(budget.max_rounds, None);
         assert_eq!(run.post_merge_review, reviewed);
         store.set_project_push_settings("demo", mode, "automatic").await.unwrap();
         for step in ["front", "arch", "worker", "collect", "verify"] {
@@ -3185,4 +3185,51 @@ async fn route_wait_is_durable_free_only_and_obeys_live_retry_limit() {
             assert_eq!(s.get_workflow_run(&run.id).await.unwrap().unwrap().status, WorkflowRunStatus::Running);
         }
     }
+}
+
+#[tokio::test]
+async fn assembly_step_limit_and_recovery_only_requeue_the_cancelled_review() {
+    use crate::store::model_catalog::CheckSettingsPatch;
+    let s = temp_store().await;
+    assert_eq!(s.check_settings().await.unwrap().assembly_step_limit, 0);
+    s.set_check_settings(CheckSettingsPatch {
+        assembly_step_limit: Some(1), route_retry_limit: Some(7), ..Default::default()
+    }).await.unwrap();
+    let mut req = agentgrid_common::AssemblyRequest {
+        goal: "test limits".into(), auto_approve_plan: true, ..Default::default()
+    };
+    let run = s.create_assembly_run(&req, 65536).await.unwrap();
+    let budget = s.get_workflow_template(&run.template_id).await.unwrap().unwrap().budget.unwrap();
+    assert_eq!(budget.max_rounds, Some(1));
+    req.budget = Some(WorkflowBudget { max_rounds: Some(19), ..Default::default() });
+    let other = s.create_assembly_run(&req, 65536).await.unwrap();
+    assert_eq!(s.get_workflow_template(&other.template_id).await.unwrap().unwrap().budget, req.budget);
+
+    // Reproduce a final check that starts one step over the configured budget.
+    let task = s.create_task(&CreateTaskRequest::new("check", "demo", "mock")).await.unwrap();
+    sqlx::query("UPDATE workflow_steps SET status='succeeded' WHERE run_id=?")
+        .bind(&run.id).execute(&s.pool).await.unwrap();
+    sqlx::query("UPDATE workflow_steps SET status='running',role='verifier',step_id='verify' WHERE run_id=? AND step_id='arch'")
+        .bind(&run.id).execute(&s.pool).await.unwrap();
+    sqlx::query("UPDATE role_runs SET status='running',role='verifier',task_id=? WHERE step_run_id IN
+                 (SELECT id FROM workflow_steps WHERE step_id='verify' AND run_id=?)")
+        .bind(&task.id).bind(&run.id).execute(&s.pool).await.unwrap();
+    s.tick_workflow_run(&run.id).await.unwrap();
+    let resume = || s.operator_recovery(&run.id,&task.id,"resume-rounds","",0);
+    assert!(resume().await.is_err());
+    let saved = s.set_check_settings(CheckSettingsPatch {
+        assembly_step_limit: Some(0), ..Default::default()
+    }).await.unwrap();
+    assert_eq!(saved.route_retry_limit, 7);
+    assert!(s.operator_recovery(&run.id,"stale","resume-rounds","",0).await.is_err());
+    assert_eq!(resume().await.unwrap()["resumed"], true);
+    assert!(resume().await.is_err());
+    let p = s.get_workflow_run_projection(&run.id).await.unwrap().unwrap();
+    assert_eq!(p.run.status, WorkflowRunStatus::Running);
+    let limits = p.budget.unwrap().limits;
+    assert_eq!(limits.max_rounds, None);
+    assert_eq!(limits.max_wall_seconds, budget.max_wall_seconds);
+    assert!(p.steps.iter().any(|step| step.step_id=="front" && step.status==WorkflowStepStatus::Succeeded));
+    assert!(p.steps.iter().any(|step| step.step_id=="verify" && step.status==WorkflowStepStatus::Pending && step.task_id.is_none()));
+    assert_eq!(s.tick_workflow_run(&run.id).await.unwrap().len(), 1);
 }

@@ -135,6 +135,21 @@ plane excludes routes already tried on this step, including after a restart.
 Workers, integrators and collectors without a configured chain can inherit
 the front chain. An explicitly empty chain disables inheritance.
 
+### Assembly step limit
+
+In **Model catalog**, set **Assembly step limit** and click **Save limits**.
+Zero (the default) leaves the number of steps unlimited. A positive value
+counts started steps including repairs and verification. The setting is
+stored as `assembly_step_limit` on `/v1/model-catalog/check/settings`.
+New auto-approved assemblies inherit it unless they specify their own budget.
+Existing budgets and the separate timer and cost settings are preserved.
+
+An administrator can explicitly apply the current step limit to a standalone
+assembly stopped by `max_rounds` during its final review. Use `resume-rounds`
+on the workflow recovery endpoint with the cancelled verifier task ID.
+The review must be the only unfinished step and publication must not have
+started. The scheduler repeats the review with the original dependencies.
+
 ### Waiting for free routes
 
 In Control Plane, open **Model catalog** and set **Free route retry limit**.

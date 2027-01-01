@@ -159,7 +159,7 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
     }
   };
 
-  const toggleSetting = (key: Exclude<keyof CheckSettings, "route_retry_limit">) =>
+  const toggleSetting = (key: Exclude<keyof CheckSettings, "route_retry_limit" | "assembly_step_limit">) =>
     settings && saveSettings({ [key]: !settings[key] });
 
   const saveSettings = async (patch: Partial<CheckSettings>) => {
@@ -511,8 +511,11 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
       {settings && (
         <form className="form" onSubmit={(event) => {
           event.preventDefault();
-          const value = new FormData(event.currentTarget).get("route_retry_limit");
-          if (value !== null) void saveSettings({ route_retry_limit: Number(value) });
+          const form = new FormData(event.currentTarget);
+          void saveSettings({
+            route_retry_limit: Number(form.get("route_retry_limit")),
+            assembly_step_limit: Number(form.get("assembly_step_limit")),
+          });
         }}>
           <label>
             Free route retry limit
@@ -523,7 +526,16 @@ export default function ModelCatalog({ onError }: { onError?: (e: unknown) => vo
             0 waits indefinitely (default). One attempt checks the configured free routes
             for a blocked assembly step. Waiting uses no worker slot.
           </p>
-          <button type="submit" disabled={busy}>Save retry limit</button>
+          <label>
+            Assembly step limit
+            <input key={settings.assembly_step_limit} type="number" name="assembly_step_limit"
+              min={0} max={4294967295} step={1} required defaultValue={settings.assembly_step_limit} />
+          </label>
+          <p className="muted">
+            0 allows unlimited steps (default). Counts repairs and verification.
+            Applies to new auto-approved assemblies without an explicit budget.
+          </p>
+          <button type="submit" disabled={busy}>Save limits</button>
         </form>
       )}
       <button type="button" disabled={busy} onClick={checkNow}>

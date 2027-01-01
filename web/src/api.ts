@@ -1777,6 +1777,7 @@ export interface CatalogCheckSummary {
 }
 
 export interface CheckSettings {
+  assembly_step_limit: number;
   route_retry_limit: number;
   check_free: boolean;
   check_paid: boolean;
