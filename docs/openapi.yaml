@@ -946,6 +946,25 @@ paths:
       description: |
         One row per apply (ws_push | error_threshold | interval | startup).
         Useful for the dashboard "who's on which profile" view.
+  /v1/maintenance/update:
+    post:
+      summary: Pause or resume new assignments across all nodes (admin only)
+      description: |
+        Use a new owner UUID per deployment. Send pause=true again with the same
+        owner to renew the 30-minute lease. Manual node drains remain in effect.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner, pause]
+              properties:
+                owner: { type: string, format: uuid }
+                pause: { type: boolean }
+      responses:
+        '200': { description: Pause acquired, renewed or released }
+        '409': { description: Another owner holds the pause or no matching pause exists }
   /v1/nodes/{id}/drain:
     parameters:
       - name: id
@@ -1354,6 +1373,13 @@ paths:
   /v1/node/heartbeat:
     post:
       summary: Publish node status/load/capabilities (node credentials)
+      responses:
+        '200':
+          description: Heartbeat accepted
+          headers:
+            x-agentgrid-update-pending:
+              description: Present with value 1 during a cluster update pause
+              schema: { type: string }
       security: [{ nodeAuth: [] }]
   /v1/node/poll:
     post:
@@ -1522,6 +1548,9 @@ paths:
                 conversation_id: { type: string }
                 goals: { type: array, items: { type: string }, minItems: 1, uniqueItems: true }
                 request: { type: object, description: Assembly request with auto_push and auto_approve_plan enabled }
+  /v1/assembly-series/workers:
+    get:
+      summary: List active assembly runs and their current worker tasks
   /v1/assembly-series/reports:
     get:
       summary: List pending Telegram reports and active series runs (admin)

@@ -526,3 +526,61 @@ async fn a_corrupt_delivery_blob_does_not_break_the_node_list() {
     let n = all.iter().find(|x| x.id == node_id).expect("node listed");
     assert_eq!(n.adapter_env_delivery, None);
 }
+
+#[tokio::test]
+async fn update_pause_covers_new_nodes_and_preserves_manual_drains() {
+    let (s, first) = fresh().await;
+    s.heartbeat(&first, &hb(4096)).await.unwrap();
+    let task = CreateTaskRequest {
+        repository: "r".into(),
+        prompt: "p".into(),
+        adapter: "mock".into(),
+        ..Default::default()
+    };
+    s.create_task(&task).await.unwrap();
+    let running = s.try_assign(&first).await.unwrap().unwrap();
+    assert!(s.update_pause("a", true).await.unwrap());
+    assert!(s.update_pause("a", true).await.unwrap());
+    assert!(!s.update_pause("b", true).await.unwrap());
+    assert!(!s.update_pause("b", false).await.unwrap());
+    assert!(s.update_pending().await.unwrap());
+    assert_eq!(
+        s.unacked_assignments(&first).await.unwrap()[0].attempt_id,
+        running.attempt_id
+    );
+    let (token, _) = s.create_enrollment_token().await.unwrap();
+    let second = s
+        .enroll_node(&EnrollRequest {
+            token,
+            name: "second".into(),
+            adapters: vec!["mock".into()],
+            repositories: vec!["*".into()],
+            max_concurrency: 4,
+            agent_version: "t".into(),
+            protocol_version: None,
+            permission_interception: "none".into(),
+            public_key: None,
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .node_id;
+    let mut beat = hb(4096);
+    beat.name = "second".into();
+    s.heartbeat(&second, &beat).await.unwrap();
+    s.create_task(&task).await.unwrap();
+    assert!(s.try_assign(&first).await.unwrap().is_none());
+    assert!(s.try_assign(&second).await.unwrap().is_none());
+    s.set_node_drained(&first, true).await.unwrap();
+    assert!(s.update_pause("a", false).await.unwrap());
+    assert!(s.try_assign(&first).await.unwrap().is_none());
+    assert!(s.try_assign(&second).await.unwrap().is_some());
+    assert!(s.update_pause("a", true).await.unwrap());
+    sqlx::query("UPDATE update_pause SET expires_at=0")
+        .execute(&s.pool)
+        .await
+        .unwrap();
+    assert!(!s.update_pending().await.unwrap());
+    assert!(s.update_pause("b", true).await.unwrap());
+    assert!(!s.update_pause("a", false).await.unwrap());
+}

@@ -518,6 +518,10 @@ pub fn router(state: std::sync::Arc<crate::AppState>) -> axum::Router {
             axum::routing::get(nodes::get_node).delete(nodes::revoke_node),
         )
         .route(
+            "/v1/maintenance/update",
+            axum::routing::post(nodes::update_pause),
+        )
+        .route(
             "/v1/nodes/{id}/drain",
             axum::routing::post(nodes::drain_node_handler),
         )

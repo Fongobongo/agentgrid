@@ -381,23 +381,23 @@ impl Store {
                 return Ok(Vec::new());
             }
         }
-        // Hardening P2 item 37: a drained node stops receiving NEW assignments
-        // (in-flight attempts keep running; heartbeat stays online).
-        {
-            let drained: i64 = sqlx::query_scalar("SELECT drained FROM nodes WHERE id = ?")
-                .bind(node_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .unwrap_or(0);
-            if drained != 0 {
-                tracing::info!(node_id, "node is drained; skipping assignment");
-                return Ok(Vec::new());
-            }
-        }
         if limit == 0 {
             return Ok(Vec::new());
         }
         let mut tx = self.write_txn().await?;
+        // Serialize both barriers with assignment. Once a pause is acknowledged
+        // no poll or WS push can race the updater's idle check, even on new nodes.
+        let paused: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM update_pause WHERE expires_at > unixepoch()) \
+             OR EXISTS(SELECT 1 FROM nodes WHERE id = ? AND drained != 0)",
+        )
+        .bind(node_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if paused {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
         // "Retry on a new node": a task whose last attempt was lost carries
         // `avoid_node_id` — the node it died on — and that node must not get
         // the retry. The skip is lifted when it is the only node online, or

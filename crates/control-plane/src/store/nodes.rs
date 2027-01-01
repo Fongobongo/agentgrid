@@ -8,6 +8,31 @@ use sqlx::Row;
 use uuid::Uuid;
 
 impl Store {
+    /// A renewable lease survives CP restart but cannot strand the fleet
+    /// permanently if the deployment process dies. Only its owner may release it.
+    pub async fn update_pause(&self, owner: &str, pause: bool) -> Result<bool> {
+        let sql = if pause {
+            "INSERT INTO update_pause VALUES (1, ?, unixepoch() + 1800) \
+             ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner, expires_at=excluded.expires_at \
+             WHERE owner=excluded.owner OR expires_at <= unixepoch()"
+        } else {
+            "DELETE FROM update_pause WHERE owner=?"
+        };
+        Ok(self
+            .write_one(sqlx::query(sql).bind(owner))
+            .await?
+            .rows_affected()
+            == 1)
+    }
+
+    pub async fn update_pending(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM update_pause WHERE expires_at > unixepoch())",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     // ----- enrollment + node auth (Stage 2.3) -----
 
     /// Issue a one-time enrollment token (TTL 10 min). Only its hash is stored.

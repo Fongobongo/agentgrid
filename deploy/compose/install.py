@@ -19,7 +19,6 @@ import tempfile
 import urllib.request
 from urllib.parse import urlsplit
 
-from backup import require_idle
 
 REPO = Path(__file__).resolve().parents[2]
 HERE = REPO / "deploy/compose"
@@ -608,15 +607,23 @@ def main():
         rollback(dc, args.rollback.resolve(), root, cfg)
     elif not args.doctor:
         if args.update:
-            run(HERE / "checkpoint.sh", root)
-        if args.update or (root / "compose/.build-pending").exists():
-            build(args, cfg, dc)
-        if args.update:
-            # Work may have arrived during a long source build.
-            path = root / "compose/cp/control-plane.db"
-            with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-                require_idle(db)
-        start(dc, root, base)
+            import update_cp
+
+            update = update_cp.Update(json.loads(dc("config", "--format", "json", capture=True)),
+                                      [], None, 150)
+
+            def activate(check_idle):
+                run(HERE / "checkpoint.sh", root, env=dict(os.environ, AG_UPDATE_CHECKPOINT="1"))
+                build(args, cfg, dc)
+                check_idle()
+                start(dc, root, base)
+
+            with update_cp.locked_state(update) as db:
+                update_cp.coordinated_update(db, update, activate)
+        else:
+            if (root / "compose/.build-pending").exists():
+                build(args, cfg, dc)
+            start(dc, root, base)
     dc("ps", "--format", "table {{.Service}}\t{{.Status}}")
     print("Panel:", base + "/#/admin")
     if cfg.get("AG_PANEL_URL"):

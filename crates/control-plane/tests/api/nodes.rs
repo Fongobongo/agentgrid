@@ -1896,3 +1896,35 @@ async fn the_observed_hop_count_is_echoed_back_on_the_response() {
         "an absent header must read as an observation, not as an old control plane"
     );
 }
+
+#[tokio::test]
+async fn update_pause_is_admin_only_and_announced_on_heartbeat() {
+    let app = build_router(AppState::open_temp().await.unwrap());
+    let token = test_token(&app).await;
+    let (_, cred) = enroll(&app, "updating", vec!["mock".into()], vec!["*".into()]).await;
+    let owner = uuid::Uuid::new_v4().to_string();
+    let request = |pause: bool, auth: &str| {
+        post_auth(
+            "/v1/maintenance/update",
+            serde_json::json!({"owner":owner, "pause":pause}).to_string(),
+            auth,
+        )
+    };
+    let denied = app.clone().oneshot(request(true, &cred)).await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    for pause in [true, false] {
+        let response = app.clone().oneshot(request(pause, &token)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let beat = post_auth(
+            "/v1/node/heartbeat",
+            serde_json::json!({"status":"online", "name":"updating"}).to_string(),
+            &cred,
+        );
+        let response = app.clone().oneshot(beat).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().contains_key("x-agentgrid-update-pending"),
+            pause
+        );
+    }
+}

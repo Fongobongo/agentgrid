@@ -12,6 +12,19 @@ import tarfile
 import tempfile
 
 
+def update_barrier(db):
+    if os.environ.get("AG_UPDATE_CHECKPOINT") != "1":
+        return None
+    if db.execute("SELECT 1 FROM tasks WHERE status IN ('assigned','running','validating')").fetchone():
+        raise SystemExit("Active attempts during update checkpoint")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='update_pause'").fetchone():
+        if db.execute("SELECT 1 FROM update_pause WHERE expires_at > unixepoch()").fetchone():
+            return "cluster"
+    elif db.execute("SELECT drained FROM nodes WHERE status != 'revoked'").fetchall() == [(1,)]:
+        return "legacy"
+    raise SystemExit("Update checkpoint requires a scheduling pause")
+
+
 def require_idle(db):
     if db.execute("""
         SELECT EXISTS (SELECT 1 FROM tasks WHERE status IN ('queued','assigned','running','validating'))
@@ -24,13 +37,22 @@ def require_idle(db):
 def snapshot(database, dest, control_plane=True):
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
         if control_plane:
-            require_idle(db)
+            if not update_barrier(db):
+                require_idle(db)
             # Skip free pages left by event compression and FTS rebuilds.
             db.execute("VACUUM INTO ?", (str(dest),))
         else:
             with closing(sqlite3.connect(dest)) as target:
                 db.backup(target)
-        with closing(sqlite3.connect(dest.as_uri() + "?mode=ro", uri=True)) as target:
+        with closing(sqlite3.connect(dest.as_uri() + "?mode=rw", uri=True)) as target:
+            # A restored checkpoint must not inherit the updater's pause.
+            if control_plane:
+                barrier = update_barrier(target)
+                if barrier == "cluster":
+                    target.execute("DELETE FROM update_pause")
+                elif barrier == "legacy":
+                    target.execute("UPDATE nodes SET drained=0 WHERE status != 'revoked'")
+                target.commit()
             if target.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise RuntimeError("Backup integrity check failed")
 

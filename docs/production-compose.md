@@ -445,7 +445,7 @@ in any order, so the gateway bridge reconnects and the node retries CP access.
 
 ### Updating Control Plane while workers are busy
 
-For a single-node installation with a verified backup and a schema compatible
+For an installation with a verified backup and a schema compatible
 with both releases, stage the release with `prepare.sh` as shown below. Start
 the updater from the repository root.
 
@@ -460,18 +460,31 @@ replaces their tags. Omit it only for prebuilt images with the previous
 images still available locally. If an old image ID has disappeared, supply
 `--rollback-tag TAG` for trusted local images rebuilt from the prior release.
 The updater checks their binaries against the running containers.
-For a paired release, append `--with-gateway` to the updater command. To run in the foreground, execute
+Append `--with-gateway` or `--with-node` to include those local services.
+Use `--node-only` for just the local Compose node. Add `--checkpoint` to
+save a compressed backup after active work finishes and before activation. Remote nodes participate
+in the scheduling pause and retain their installed binaries. To run in the foreground, execute
 `deploy/compose/update_cp.py --build` directly. The updater uses the Compose environment
 selected by `production.sh`. With systemd, pass a custom environment path using
 `--setenv=AG_COMPOSE_ENV=/absolute/path` before the executable. Supply
 `--credentials FILE` for a custom private file containing `ADMIN_USER` and
 `ADMIN_PASS` (default `$AG_ROOT/credentials.env` for the standard layout).
 
-The updater waits indefinitely for assigned, running and validating tasks to
-finish. Queued work may remain. It checks the container and image IDs again,
-drains the node, rechecks activity, and activates only the selected services.
-It verifies readiness and binary hashes, attempts image rollback on failure
-and restores scheduling. The configurable `--startup-timeout` (900 seconds,
+Both `./install.sh --update` and the staged updater request an administrative
+scheduling pause from the CP. The CP blocks new assignments transactionally
+on all nodes, including nodes joining during the pause. It informs nodes in
+heartbeat responses. Existing assignments finish normally, queued work stays
+queued, and manual drains are preserved. The updater waits without a task
+deadline. The pause survives CP restarts and expires 30 minutes after its
+last renewal if the updater dies. Renewals run every five minutes.
+A pre-0137 CP needs a single enrolled, connected and undrained node for
+the first automated upgrade. It uses that node's legacy drain.
+
+The full installer checkpoints the paused deployment before building.
+The staged updater builds first, checks the container and image IDs again
+after the wait, verifies readiness and binary hashes, and attempts image
+rollback on failure. Both release the pause on exit.
+The configurable `--startup-timeout` (900 seconds,
 0 for unlimited) applies only to readiness after restart. Monitor the journal
 until scheduling is restored. The transient unit requires a running user
 manager and does not survive a host reboot.

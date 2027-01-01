@@ -219,12 +219,55 @@ pub async fn enroll(
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct UpdatePause {
+    owner: String,
+    pause: bool,
+}
+
+pub async fn update_pause(
+    State(state): State<Arc<AppState>>,
+    auth: Option<Extension<crate::auth::AuthedUser>>,
+    Json(req): Json<UpdatePause>,
+) -> StatusCode {
+    if uuid::Uuid::parse_str(&req.owner).is_err() {
+        return StatusCode::BAD_REQUEST;
+    }
+    match state.store.update_pause(&req.owner, req.pause).await {
+        Ok(true) => {
+            if !req.pause {
+                state.assignment_notify.notify_waiters();
+            }
+            let _ = state
+                .store
+                .audit(
+                    "user",
+                    auth.as_ref().map(|e| e.0.username.as_str()),
+                    if req.pause {
+                        "update.pause"
+                    } else {
+                        "update.resume"
+                    },
+                    Some(&req.owner),
+                    None,
+                )
+                .await;
+            StatusCode::OK
+        }
+        Ok(false) => StatusCode::CONFLICT,
+        Err(e) => {
+            tracing::error!("update pause failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
 pub async fn heartbeat(
     State(state): State<Arc<AppState>>,
     Extension(auth): Extension<AuthedNode>,
     headers: axum::http::HeaderMap,
     Json(mut req): Json<HeartbeatRequest>,
-) -> StatusCode {
+) -> impl axum::response::IntoResponse {
     // ADR 0026: a relay stamps how many relays this request has crossed. The
     // node cannot fake a *lower* number (every relay replaces the header with
     // its own count), so this is the one place that can answer "is this node
@@ -250,7 +293,7 @@ pub async fn heartbeat(
             tracing::warn!(node = %auth.node_id, "could not store the node's public key: {e}");
         }
     }
-    match state.store.heartbeat(&auth.node_id, &req).await {
+    let status = match state.store.heartbeat(&auth.node_id, &req).await {
         Ok(true) => {
             // Plan 1.8 (#15): stash per-account usage for the usage endpoint
             // (memory-only; survives only while the CP runs).
@@ -307,7 +350,15 @@ pub async fn heartbeat(
             tracing::error!("heartbeat failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         }
+    };
+    let mut headers = axum::http::HeaderMap::new();
+    if status == StatusCode::OK && state.store.update_pending().await.unwrap_or(false) {
+        headers.insert(
+            "x-agentgrid-update-pending",
+            axum::http::HeaderValue::from_static("1"),
+        );
     }
+    (status, headers)
 }
 
 pub async fn revoke_node(

@@ -300,6 +300,7 @@ pub fn spawn_heartbeat(
         // reading must not flap the node; only 3 consecutive bad beats
         // degrade it, and 5 consecutive good beats bring it back.
         let mut pressure = PressureState::default();
+        let mut update_pending = false;
         let mut previous_free: Option<u64> = None;
         loop {
             // Probe adapters and build capabilities list.
@@ -636,7 +637,16 @@ pub fn spawn_heartbeat(
                         ),
                     }
                 }
-                Ok(Ok(_)) => {
+                Ok(Ok(r)) => {
+                    // The CP gates new work atomically for both WS and polling.
+                    // Keep the channels alive to finish already assigned work.
+                    if r.status().is_success() {
+                        let pending = r.headers().contains_key("x-agentgrid-update-pending");
+                        if pending != update_pending {
+                            update_pending = pending;
+                            tracing::info!(update_pending, "cluster update scheduling pause changed");
+                        }
+                    }
                     // Reached the control plane: whatever the previous answers
                     // were, this endpoint works.
                     cfg.endpoints.note_success();
